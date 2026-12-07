@@ -6,9 +6,12 @@ Agent Session, Pipeline Stages, Validation Rules, and Export) to the desktop IDE
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import io
 import binascii
 import hashlib
+import html
 import hmac
 import io
 import logging
@@ -20,16 +23,21 @@ from uuid import uuid4
 import json
 import mimetypes
 import os
+import re
+from tempfile import mkdtemp
+from threading import Lock as ThreadLock
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from anyio import Lock
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from anyio import Lock, to_thread
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 import plotly
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 from .. import (
     drilldown,
@@ -83,6 +91,10 @@ class Workspace:
     dataset_id: str | None = None
     preferences: dict[str, str] = field(default_factory=dict)
     saved_dataset: dict[str, Any] = field(default_factory=dict)
+    jobs: dict[str, Any] = field(default_factory=dict)
+    import_settings: dict[str, dict] = field(default_factory=dict)
+    source_options: dict[str, dict] = field(default_factory=dict)
+    analyses: dict[str, Any] = field(default_factory=dict)
     conversations: dict[str, Session] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -91,6 +103,8 @@ class Workspace:
             self.saved_dataset = stored.get("dataset") or {}
             self.session_turns = stored.get("turns") or []
             self.preferences = stored.get("preferences") or {}
+            self.analyses = stored.get("analyses") or {}
+            self.import_settings = stored.get("import_settings") or {}
             self.conversation_id = stored.get("conversation_id")
 
 
@@ -170,8 +184,11 @@ async def select_workspace(request: Request, call_next):
     workspace = _workspaces[workspace_id]
     token = _current.set(workspace)
     try:
-        async with workspace.lock:
+        if request.url.path.startswith("/api/jobs/") and request.method in {"GET", "DELETE"}:
             response = await call_next(request)
+        else:
+            async with workspace.lock:
+                response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         if new_cookie:
             response.set_cookie(COOKIE, workspace_id, httponly=True, samesite="strict",
@@ -197,7 +214,7 @@ def workspace_file(path: str) -> Path:
 DATASET_FIELDS = (
     "active_dataset_name", "active_table_name", "active_file_path", "active_snapshot_id",
     "validation_status", "row_count", "col_count", "quality_score", "profile_summary",
-    "candidate_joins", "latest_pipeline", "validation", "dictionary", "source_paths", "dataset_id",
+    "candidate_joins", "latest_pipeline", "validation", "dictionary", "source_paths", "dataset_id", "source_options",
 )
 
 
@@ -210,11 +227,14 @@ def persist_workspace() -> None:
         state.saved_dataset = dataset_metadata()
     write_json(state.root / "workspace.json", {
         "version": 1, "dataset": state.saved_dataset, "turns": state.session_turns,
-        "preferences": state.preferences, "conversation_id": state.conversation_id,
+        "preferences": state.preferences, "conversation_id": state.conversation_id, "analyses": state.analyses,
+        "import_settings": state.import_settings,
     })
 
 
 def answer_file(answer_id: str, extension: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", answer_id):
+        raise HTTPException(404, "Answer not found.")
     return state.root / "answers" / f"{answer_id}.{extension}"
 
 
@@ -228,17 +248,17 @@ def _get_model(wh: warehouse.Warehouse | None = None):
     return client.select_model(catalog=cat)
 
 
-def prepare_dataset(sources: list[tuple[bytes, str]]):
+def prepare_dataset(sources: list[tuple[bytes, str]], options: dict[str, dict] | None = None):
     if len(sources) == 1:
         content, filename = sources[0]
-        result = ingest.ingest_tabular(content, filename)
+        result = ingest.ingest_tabular(content, filename, **(options or {}).get(filename, {}))
         return result.warehouse, result.table_name, {result.table_name: result}, []
-    result = ingest.ingest_multiple_tabular(sources)
+    result = ingest.ingest_multiple_tabular(sources, options=options)
     return result.warehouse, result.primary_table, result.results, result.candidate_joins
 
 
 def activate_dataset(prepared, paths: list[str], snapshot_id: str | None = None,
-                     preferred_table: str | None = None) -> None:
+                     preferred_table: str | None = None, options: dict[str, dict] | None = None) -> None:
     wh, primary, tables, joins = prepared
     cells = sum(t.profile.n_cells for t in tables.values())
     missing = sum(t.profile.n_missing_cells for t in tables.values())
@@ -249,6 +269,7 @@ def activate_dataset(prepared, paths: list[str], snapshot_id: str | None = None,
     state.active_dataset_name = paths[0].rsplit("/", 1)[-1] if len(paths) == 1 else f"{len(paths)} tables"
     state.active_snapshot_id = snapshot_id
     state.source_paths = paths
+    state.source_options = options or {}
     state.row_count = sum(t.profile.n_rows for t in tables.values())
     state.col_count = sum(t.profile.n_cols for t in tables.values())
     state.quality_score = round(100 * (cells - missing) / cells, 1) if cells else None
@@ -303,8 +324,13 @@ def replace_warehouse(wh: warehouse.Warehouse) -> None:
 
 
 def restore_snapshot(snapshot_id: str, metadata: dict[str, Any]) -> None:
-    target = state.root / "snapshots" / snapshot_id
+    root = state.root / "snapshots"
+    target = root / snapshot_id
+    if target.resolve().parent != root.resolve():
+        raise ValueError("Invalid snapshot ID.")
     manifest = versioning.read_manifest(target)
+    if any((target / table.file).resolve().parent != target.resolve() for table in manifest.tables):
+        raise ValueError("Invalid snapshot table path.")
     tables = {table.table: table.file for table in manifest.tables}
     primary = metadata.get("active_table_name")
     if primary not in tables:
@@ -358,8 +384,9 @@ def initialize_default_dataset() -> None:
                 restore_snapshot(saved["active_snapshot_id"], saved)
             else:
                 targets = [workspace_file(path) for path in saved["source_paths"]]
-                activate_dataset(prepare_dataset([(p.read_bytes(), p.name) for p in targets]),
-                                 saved["source_paths"], preferred_table=saved.get("active_table_name"))
+                options = saved.get("source_options", {})
+                activate_dataset(prepare_dataset([(p.read_bytes(), p.name) for p in targets], options),
+                                 saved["source_paths"], preferred_table=saved.get("active_table_name"), options=options)
                 for name in ("dataset_id", "validation", "validation_status", "latest_pipeline"):
                     setattr(state, name, saved[name])
             state.conversation_id = previous_conversation
@@ -621,6 +648,7 @@ def format_size(bytes_num: int) -> str:
 class AskRequest(BaseModel):
     question: str
     conversation_id: str | None = None
+    plan: dict[str, Any] | None = None
 
 
 class LoadWorkspaceRequest(BaseModel):
@@ -870,8 +898,9 @@ def load_workspace_dataset(payload: LoadWorkspaceRequest) -> dict[str, Any]:
     """Load a dataset from the workspace into active DuckDB Warehouse."""
     target = workspace_file(payload.path)
     try:
-        prepared = prepare_dataset([(target.read_bytes(), target.name)])
-        activate_dataset(prepared, [payload.path])
+        options = {target.name: state.import_settings[target.name]} if target.name in state.import_settings else {}
+        prepared = prepare_dataset([(target.read_bytes(), target.name)], options)
+        activate_dataset(prepared, [payload.path], options=options)
         persist_workspace()
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -910,45 +939,57 @@ def validate_dataset(tables: dict[str, Any]) -> validate.ValidationReport:
 
 @app.post("/api/pipeline/run")
 def run_pipeline(payload: PipelineRunRequest) -> dict[str, Any]:
+    return execute_pipeline(payload)
+
+
+def execute_pipeline(payload: PipelineRunRequest, prepared=None, job=None) -> dict[str, Any]:
     initialize_default_dataset()
     paths = list(state.source_paths)
     if not paths:
         raise HTTPException(status_code=409, detail="Open a dataset before running the pipeline.")
     if payload.stop_after not in {None, "clean", "validate", "snapshot", "dictionary", "monitor"}:
         raise HTTPException(status_code=400, detail="Unknown pipeline stage.")
-    run_id = uuid4().hex
+    run_id = job.id if job else uuid4().hex
     outcome: dict[str, Any] = {"run_id": run_id, "sources": paths, "version_id": None,
                                "active_snapshot_id": state.active_snapshot_id, "stages": []}
     try:
-        targets = [workspace_file(path) for path in paths]
-        prepared = prepare_dataset([(target.read_bytes(), target.name) for target in targets])
+        options = state.source_options
+        if prepared is None:
+            targets = [workspace_file(path) for path in paths]
+            prepared = prepare_dataset([(target.read_bytes(), target.name) for target in targets], options)
+        if job:
+            job.checkpoint("Validating columns")
         wh, _, tables, _ = prepared
         outcome["stages"].append({"name": "clean", "ok": True})
         if payload.stop_after == "clean":
             wh.close()
             outcome.update(ok=True, verdict="Cleaning complete. Validation has not run.")
         else:
-            report = validate_dataset(tables)
+            report = job.validation if job and job.validation is not None else validate_dataset(tables)
             validation = validate.to_payload(report)
             outcome["stages"].append({"name": "validate", "ok": report.ok})
             if payload.stop_after != "validate" and (report.ok or payload.force):
-                snapshot_id = f"{versioning.new_version_id()}-{run_id[:8]}"
+                if job:
+                    job.checkpoint("Writing snapshot")
+                snapshot_id = job.snapshot[1].version_id if job and job.snapshot else f"{versioning.new_version_id()}-{run_id[:8]}"
                 staging = state.root / "staging" / run_id
                 snapshots = state.root / "snapshots"
                 try:
-                    target, manifest = versioning.write_snapshot(
+                    target, manifest = job.snapshot if job and job.snapshot else versioning.write_snapshot(
                         {name: table.df for name, table in tables.items()},
                         source_dir=Path(paths[0]).parent, versions_dir=staging,
                         validation={**validation, "forced": not report.ok}, version_id=snapshot_id,
                         notes=", ".join(paths),
                     )
                     snapshots.mkdir(parents=True, exist_ok=True)
+                    if job:
+                        job.checkpoint("Publishing snapshot", final=True)
                     target.rename(snapshots / snapshot_id)
                 finally:
                     shutil.rmtree(staging, ignore_errors=True)
                 previous = state.warehouse.manifest if state.active_snapshot_id else None
                 wh.manifest = manifest
-                activate_dataset(prepared, paths, snapshot_id, preferred_table=state.active_table_name)
+                activate_dataset(prepared, paths, snapshot_id, preferred_table=state.active_table_name, options=options)
                 outcome.update(version_id=snapshot_id, active_snapshot_id=snapshot_id)
                 outcome["stages"].append({"name": "snapshot", "ok": True})
                 if payload.stop_after != "snapshot":
@@ -962,6 +1003,8 @@ def run_pipeline(payload: PipelineRunRequest) -> dict[str, Any]:
             state.validation = validation
             state.validation_status = ("warning" if report.warnings else "passed") if report.ok else "failed"
             outcome.update(ok=report.ok, verdict=report.verdict(), validation=validation)
+    except JobCancelled:
+        raise
     except (HTTPException, ValueError) as exc:
         detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
         outcome.update(ok=False, verdict=f"Pipeline failed: {detail}")
@@ -1063,10 +1106,28 @@ def get_prompts() -> dict[str, Any]:
 
 
 @app.post("/api/upload")
-def upload_files(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+def upload_files(files: list[UploadFile] = File(...), options: str = Form("{}")) -> dict[str, Any]:
+    sources, choices = read_import_files(files, options)
+    return save_import(sources, choices)
+
+
+def read_import_files(files, options: str):
     if not files or len(files) > 10:
         raise HTTPException(status_code=400, detail="Choose between 1 and 10 files.")
     sources = []
+    try:
+        choices = json.loads(options)
+        if not isinstance(choices, dict) or any(
+            not isinstance(config, dict) or set(config) - {"sheet_name", "column_types"}
+            or not isinstance(config.get("column_types", {}), dict)
+            or not all(isinstance(value, str) and value in {"text", "number", "date"} for value in config.get("column_types", {}).values())
+            or not isinstance(config.get("sheet_name"), (str, type(None)))
+            for config in choices.values()
+        ):
+            raise ValueError
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, "Invalid import choices.") from exc
+    selected = {}
     uploads = state.root / "uploads"
     names = set()
     remaining = MAX_UPLOAD_BYTES
@@ -1078,12 +1139,20 @@ def upload_files(files: list[UploadFile] = File(...)) -> dict[str, Any]:
         remaining -= len(content)
         if remaining < 0:
             raise HTTPException(status_code=413, detail="Uploads must total 50 MB or less.")
+        original_name = name
         if name.casefold() in names or (uploads / name).exists():
             name = f"{Path(name).stem}-{uuid4().hex[:8]}{Path(name).suffix}"
         names.add(name.casefold())
         sources.append((content, name))
+        if original_name in choices:
+            selected[name] = choices[original_name]
+    return sources, selected
+
+
+def save_import(sources, options=None, prepared=None):
+    uploads = state.root / "uploads"
     try:
-        prepared = prepare_dataset(sources)
+        prepared = prepared or prepare_dataset(sources, options)
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if any(not t.profile.is_ready for t in prepared[2].values()):
@@ -1102,9 +1171,508 @@ def upload_files(files: list[UploadFile] = File(...)) -> dict[str, Any]:
             target.unlink(missing_ok=True)
         prepared[0].close()
         raise HTTPException(status_code=500, detail="Cipher could not save the uploaded files.")
-    activate_dataset(prepared, [f"data/raw/{target.name}" for target in saved])
+    state.import_settings.update(options or {})
+    activate_dataset(prepared, [f"data/raw/{target.name}" for target in saved], options=options)
     persist_workspace()
     return dataset_response()
+
+
+class JobCancelled(Exception):
+    pass
+
+
+@dataclass
+class WorkspaceJob:
+    id: str = field(default_factory=lambda: uuid4().hex)
+    status: str = "running"
+    stage: str = "Queued"
+    cancelled: bool = False
+    committing: bool = False
+    result: dict | None = None
+    detail: str | None = None
+    validation: validate.ValidationReport | None = None
+    snapshot: tuple | None = None
+    staging: Path | None = None
+    lock: Any = field(default_factory=ThreadLock, repr=False)
+
+    def checkpoint(self, stage: str, final: bool = False):
+        with self.lock:
+            if self.cancelled:
+                raise JobCancelled
+            self.stage = stage
+            self.committing = final
+
+    def payload(self):
+        with self.lock:
+            return {"id": self.id, "status": self.status, "stage": self.stage,
+                    "can_cancel": self.status == "running" and not self.committing and not self.cancelled,
+                    "result": self.result, "detail": self.detail}
+
+
+_JOB_TASKS: set = set()
+
+
+def start_job(prepare, commit):
+    ws = _current.get()
+    if any(job.status == "running" for job in ws.jobs.values()):
+        raise HTTPException(409, "Wait for the current background job to finish.")
+    if len(ws.jobs) >= 20:
+        ws.jobs.pop(next(iter(ws.jobs)))
+    job = WorkspaceJob()
+    ws.jobs[job.id] = job
+
+    async def process():
+        prepared = None
+        try:
+            job.checkpoint("Reading and cleaning files")
+            prepared = await to_thread.run_sync(lambda: prepare(job))
+            job.checkpoint("Ready to update the workspace")
+            async with ws.lock:
+                job.checkpoint("Updating the workspace")
+                job.result = await to_thread.run_sync(lambda: commit(job, prepared))
+            job.status, job.stage = "completed", "Complete"
+        except JobCancelled:
+            job.status, job.stage = "cancelled", "Cancelled"
+        except (HTTPException, ValueError, OSError) as exc:
+            job.detail = str(exc.detail if isinstance(exc, HTTPException) else exc)
+            job.status, job.stage = "failed", "Failed"
+        except Exception:
+            log.exception("Background workspace job failed")
+            job.detail = "Cipher could not complete the job."
+            job.status, job.stage = "failed", "Failed"
+        finally:
+            if job.staging:
+                shutil.rmtree(job.staging, ignore_errors=True)
+            if prepared and prepared[0] is not ws.warehouse:
+                try:
+                    prepared[0].close()
+                except Exception:
+                    log.exception("Unable to release background warehouse")
+
+    task = asyncio.create_task(process())
+    _JOB_TASKS.add(task)
+    task.add_done_callback(_JOB_TASKS.discard)
+    return job.payload()
+
+
+@app.post("/api/jobs/import", status_code=202)
+async def background_import(files: list[UploadFile] = File(...), options: str = Form("{}")):
+    sources, choices = await to_thread.run_sync(lambda: read_import_files(files, options))
+
+    def commit(job, prepared):
+        job.checkpoint("Saving imported files", final=True)
+        return save_import(sources, choices, prepared)
+
+    return start_job(lambda _: prepare_dataset(sources, choices), commit)
+
+
+@app.post("/api/jobs/pipeline", status_code=202)
+async def background_pipeline(payload: PipelineRunRequest):
+    await to_thread.run_sync(initialize_default_dataset)
+    if not state.source_paths:
+        raise HTTPException(409, "Open a dataset before running the pipeline.")
+    if payload.stop_after not in {None, "clean", "validate", "snapshot", "dictionary", "monitor"}:
+        raise HTTPException(400, "Unknown pipeline stage.")
+    source_paths, dataset_id, options = list(state.source_paths), state.dataset_id, dict(state.source_options)
+
+    def prepare(job):
+        files = [workspace_file(path) for path in source_paths]
+        bundle = prepare_dataset([(target.read_bytes(), target.name) for target in files], options)
+        try:
+            if payload.stop_after != "clean":
+                job.checkpoint("Validating columns")
+                job.validation = validate_dataset(bundle[2])
+                if payload.stop_after != "validate" and (job.validation.ok or payload.force):
+                    job.checkpoint("Writing snapshot")
+                    job.staging = state.root / "staging" / job.id
+                    job.snapshot = versioning.write_snapshot(
+                        {name: table.df for name, table in bundle[2].items()},
+                        source_dir=Path(source_paths[0]).parent, versions_dir=job.staging,
+                        validation={**validate.to_payload(job.validation), "forced": not job.validation.ok},
+                        version_id=f"{versioning.new_version_id()}-{job.id[:8]}", notes=", ".join(source_paths),
+                    )
+            return bundle
+        except Exception:
+            bundle[0].close()
+            raise
+
+    def commit(job, prepared):
+        if state.dataset_id != dataset_id:
+            raise HTTPException(409, "The active dataset changed. Start validation again.")
+        return execute_pipeline(payload, prepared, job)
+
+    return start_job(prepare, commit)
+
+
+def find_job(job_id: str):
+    job = state.jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found.")
+    return job
+
+
+@app.get("/api/jobs/{job_id}")
+def job_status(job_id: str):
+    return find_job(job_id).payload()
+
+
+@app.delete("/api/jobs/{job_id}")
+def cancel_job(job_id: str):
+    job = find_job(job_id)
+    with job.lock:
+        if job.status == "running":
+            if job.committing:
+                raise HTTPException(409, "The job is already committing its result.")
+            job.cancelled = True
+    return job.payload()
+
+
+@app.post("/api/import/preview")
+def preview_import(file: UploadFile = File(...), options: str = Form("{}")):
+    sources, choices = read_import_files([file], options)
+    content, filename = sources[0]
+    try:
+        sheets = []
+        if filename.lower().endswith(".xlsx"):
+            with pd.ExcelFile(io.BytesIO(content)) as book:
+                sheets = book.sheet_names
+        example = ingest.ingest_tabular(content, filename, **choices.get(filename, {}))
+        try:
+            return {"sheets": sheets, "rows": example.profile.n_rows, "columns": list(example.df.columns),
+                    "warnings": example.warnings,
+                    "before": json.loads(example.raw_preview.to_json(orient="records", date_format="iso")),
+                    "after": json.loads(example.df.head(8).to_json(orient="records", date_format="iso"))}
+        finally:
+            example.warehouse.close()
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def explain_answer(wh, answer) -> dict[str, Any]:
+    query = answer.plan
+    if query is None or query.kind != "aggregate":
+        return {"notes": ["The funnel combines access-log and order counts. Row accounting is not comparable across these sources."]}
+    catalog = wh.catalog
+    table = warehouse._ident(catalog.name)
+    filters, params = query.filters().clauses(catalog)
+    predicate = " WHERE " + " AND ".join(filters) if filters else ""
+    columns = set(wh.manifest.table(catalog.name).dtypes)
+    inputs = {key: key.split("_", 1)[1] for key in query.metrics
+              if key.startswith(("sum_", "avg_", "min_", "max_", "distinct_")) and key.split("_", 1)[1] in columns}
+    counts = ["count(*)"] + [f"count({warehouse._ident(column)})" for column in inputs.values()]
+    counts = wh.sql(f"SELECT {', '.join(counts)} FROM {table}{predicate}", **params).iloc[0]
+    total = wh.manifest.table(catalog.name).rows
+    matched = int(counts.iloc[0])
+    nulls = {key: matched - int(counts.iloc[i]) for i, key in enumerate(inputs, 1)}
+    represented = int(answer.frame["n_lines"].sum()) if "n_lines" in answer.frame else None
+    notes = [f"{matched:,} of {total:,} source rows matched. {total - matched:,} were outside the filters."]
+    if represented is not None and represented < matched:
+        notes.append(f"The returned groups represent {represented:,} matched rows. The group threshold or row limit excluded {matched - represented:,}.")
+    if query.limit:
+        notes.append(f"The query can return at most {query.limit} result rows. Headline totals use all matching rows.")
+    if answer.figure and answer.figure.data and answer.chart in {"bar", "scatter"}:
+        points = answer.figure.data[0].x
+        visible = len(points) if points is not None else 0
+        if visible < len(answer.frame):
+            notes.append(f"The chart shows {visible:,} of {len(answer.frame):,} result rows. Use the result export for all returned rows.")
+    for key, count in nulls.items():
+        if count:
+            notes.append(f"{catalog.metrics[key].label} ignores {count:,} missing input values.")
+    return {"source_rows": total, "matched_rows": matched, "filtered_rows": total - matched,
+            "represented_rows": represented, "missing_inputs": nulls, "limit": query.limit, "notes": notes}
+
+
+class JoinRequest(BaseModel):
+    left: str
+    right: str
+    left_key: str
+    right_key: str
+    kind: str = "left"
+
+
+def join_source(payload: JoinRequest):
+    initialize_default_dataset()
+    wh = state.warehouse
+    if not wh or payload.left not in wh.tables or payload.right not in wh.tables or payload.left == payload.right:
+        raise HTTPException(422, "Choose two different tables from this workspace.")
+    if payload.kind not in ("left", "inner"):
+        raise HTTPException(422, "Choose left or inner join.")
+    for table, key in ((payload.left, payload.left_key), (payload.right, payload.right_key)):
+        if key not in wh.manifest.table(table).dtypes:
+            raise HTTPException(422, f'Column "{key}" is unavailable.')
+    return wh, *(warehouse._ident(v) for v in (payload.left, payload.right, payload.left_key, payload.right_key))
+
+
+@app.post("/api/joins/preview")
+def preview_join(payload: JoinRequest):
+    wh, left, right, lk, rk = join_source(payload)
+    # Match exact text representations. Never let implicit numeric casts merge 001 and 1.
+    sql = f"""
+        WITH a AS (SELECT CAST({lk} AS VARCHAR) AS k, COUNT(*) AS n FROM {left} GROUP BY 1),
+             b AS (SELECT CAST({rk} AS VARCHAR) AS k, COUNT(*) AS n FROM {right} GROUP BY 1)
+        SELECT coalesce(sum(a.n),0) AS left_rows, coalesce(sum(b.n),0) AS right_rows,
+               coalesce(sum(a.n) FILTER (WHERE b.n IS NULL),0) AS unmatched_left,
+               coalesce(sum(b.n) FILTER (WHERE a.n IS NULL),0) AS unmatched_right,
+               count(*) FILTER (WHERE a.n > 1) AS duplicate_left_keys,
+               count(*) FILTER (WHERE b.n > 1) AS duplicate_right_keys,
+               count(*) FILTER (WHERE a.n > 1 AND b.n > 1) AS many_to_many_keys,
+               coalesce(sum(a.n * b.n),0) AS inner_rows
+        FROM a FULL OUTER JOIN b ON a.k = b.k
+    """
+    stats = {k: int(v) for k, v in wh.sql(sql).iloc[0].items()}
+    stats["output_rows"] = stats["inner_rows"] + (stats["unmatched_left"] if payload.kind == "left" else 0)
+    stats["left_rows_repeated"] = stats["output_rows"] > stats["left_rows"] - (
+        stats["unmatched_left"] if payload.kind == "inner" else 0)
+    return stats
+
+
+@app.post("/api/joins/apply")
+def apply_join(payload: JoinRequest):
+    stats = preview_join(payload)
+    if not 0 < stats["output_rows"] <= 250_000:
+        raise HTTPException(422, "Join must produce between 1 and 250,000 rows.")
+    wh, left, right, lk, rk = join_source(payload)
+    frame = wh.sql(f"SELECT * FROM {left} a {payload.kind.upper()} JOIN {right} b "
+                   f"ON CAST(a.{lk} AS VARCHAR) = CAST(b.{rk} AS VARCHAR)")
+    name = f"joined-{uuid4().hex[:8]}.csv"
+    content = frame.to_csv(index=False).encode("utf-8")
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "The resulting dataset exceeds 50 MB.")
+    return save_import([(content, name)])
+
+
+def member_allowed(name: str) -> bool:
+    parts = name.split("/")
+    if any(not part or part.endswith((".", " ")) or any(c in part for c in '<>:"\\|?*\x00')
+           or re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", part, re.I)
+           for part in parts):
+        return False
+    if name == "workspace.json":
+        return True
+    if len(parts) == 2 and parts[0] == "uploads":
+        return Path(parts[1]).suffix.lower() in SUPPORTED_FILES
+    if len(parts) == 2 and parts[0] == "answers":
+        return bool(re.fullmatch(r"[a-f0-9]{32}\.(csv|md|html|json)", parts[1]))
+    return (len(parts) == 3 and parts[0] == "snapshots"
+            and bool(re.fullmatch(r"\d{8}T\d{6}(?:-[a-f0-9]{8})?", parts[1]))
+            and (parts[2] in {"manifest.json", "dataset.json"} or parts[2].endswith(".parquet")))
+
+
+def workspace_inventory():
+    root = state.root
+    for group in ("uploads", "snapshots", "answers"):
+        base = root / group
+        if not base.is_dir():
+            continue
+        for entry in sorted(base.iterdir()):
+            if entry.resolve().parent != base.resolve():
+                continue
+            files = ([entry] if entry.is_file() else sorted(entry.iterdir()) if group == "snapshots" and entry.is_dir() else [])
+            valid = [p for p in files if p.is_file() and p.resolve().parent == p.parent.resolve()
+                     and member_allowed(p.relative_to(root).as_posix())]
+            if valid:
+                yield group, entry, valid
+
+
+@app.get("/api/workspace/storage")
+def storage_usage():
+    initialize_default_dataset()
+    items = []
+    for group, path, files in workspace_inventory():
+        dependencies = []
+        if group == "snapshots":
+            dependencies += [item["name"] for item in state.analyses.values()
+                             if item["baseline"].get("snapshot_id") == path.name]
+        if group == "uploads":
+            reference = f"data/raw/{path.name}"
+            dependencies += [item["name"] for item in state.analyses.values() if reference in item["sources"]]
+        active = (group == "snapshots" and path.name == state.active_snapshot_id) or (
+            group == "uploads" and f"data/raw/{path.name}" in state.source_paths)
+        items.append({"group": group, "name": path.name, "bytes": sum(p.stat().st_size for p in files),
+                      "active": bool(active), "dependencies": dependencies})
+    return {"items": items, "bytes": sum(item["bytes"] for item in items)}
+
+
+@app.delete("/api/workspace/storage/{group}/{name}")
+def delete_storage_item(group: str, name: str):
+    item = next((item for item in storage_usage()["items"] if item["group"] == group and item["name"] == name), None)
+    if item is None:
+        raise HTTPException(404, "Workspace item not found.")
+    if item["active"] or item["dependencies"]:
+        raise HTTPException(409, "This item is in use by the active dataset or a saved analysis.")
+    path = state.root / group / name
+    if group == "snapshots":
+        if path.resolve().parent != (state.root / group).resolve():
+            raise HTTPException(404, "Snapshot not found.")
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+        if group == "uploads":
+            state.import_settings.pop(path.name, None)
+            persist_workspace()
+        if group == "answers":
+            extension = path.suffix.removeprefix(".")
+            format_name = "markdown" if extension == "md" else extension
+            for turn in state.session_turns:
+                if turn["id"] == path.stem and turn.get("result"):
+                    result = turn["result"]
+                    result["exports"] = [f for f in result.get("exports", ["csv", "markdown", "html"])
+                                         if f != format_name]
+            persist_workspace()
+    return {"ok": True}
+
+
+BACKUP_LIMIT = 512 * 1024 * 1024
+
+
+@app.get("/api/workspace/backup")
+def backup_workspace():
+    initialize_default_dataset()
+    persist_workspace()
+    root = state.root
+    private = Path(mkdtemp(prefix="cipher-backup-", dir=root.parent))
+    target = private / "Cipher-workspace.zip"
+    files = [root / "workspace.json"] + [path for _, _, paths in workspace_inventory() for path in paths]
+    if sum(path.stat().st_size for path in files) > BACKUP_LIMIT:
+        shutil.rmtree(private)
+        raise HTTPException(413, "Workspace is too large for a single backup.")
+    try:
+        with ZipFile(target, "w", ZIP_DEFLATED) as backup:
+            for path in files:
+                backup.write(path, path.relative_to(root).as_posix())
+    except Exception:
+        shutil.rmtree(private, ignore_errors=True)
+        raise
+    return FileResponse(target, filename=target.name, media_type="application/zip",
+                        background=BackgroundTask(shutil.rmtree, private, ignore_errors=True))
+
+
+@app.post("/api/workspace/restore")
+def restore_workspace(backup: UploadFile = File(...)):
+    ws = _current.get()
+    if any(job.status == "running" for job in ws.jobs.values()):
+        raise HTTPException(409, "Wait for the background job before restoring.")
+    root = ws.root
+    root.parent.mkdir(parents=True, exist_ok=True)
+    staged = Path(mkdtemp(prefix="cipher-restore-", dir=root.parent))
+    prior = staged / "previous"
+    candidate = staged / "workspace"
+    candidate.mkdir()
+    try:
+        with ZipFile(backup.file) as archive:
+            members = archive.infolist()
+            names = [member.filename.casefold() for member in members]
+            if (len(members) > 10_000 or len(names) != len(set(names))
+                or sum(member.file_size for member in members) > BACKUP_LIMIT
+                or not all(member_allowed(member.filename) for member in members)):
+                raise ValueError("The archive contains unsupported workspace files.")
+            for member in members:
+                target = candidate / member.filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member) as source, target.open("xb") as dest:
+                    shutil.copyfileobj(source, dest)
+        journal = read_json(candidate / "workspace.json")
+        if (journal.get("version") != 1 or not isinstance(journal.get("turns"), list)
+            or not all(isinstance(journal.get(key, {}), dict)
+                       for key in ("dataset", "preferences", "analyses", "import_settings"))
+            or not all(isinstance(turn, dict) and isinstance(turn.get("id"), str)
+                       and re.fullmatch(r"[0-9a-f]{32}", turn["id"]) for turn in journal["turns"])):
+            raise ValueError("The archive is missing a supported workspace journal.")
+        if root.exists():
+            root.rename(prior)
+        try:
+            candidate.rename(root)
+        except OSError:
+            if prior.exists():
+                prior.rename(root)
+            raise
+        fresh = Workspace(root)
+        if ws.warehouse:
+            ws.warehouse.close()
+        ws.__dict__.update({k: v for k, v in fresh.__dict__.items() if k != "lock"})
+    except (BadZipFile, ValueError, OSError, RuntimeError) as exc:
+        raise HTTPException(400, "Could not restore a valid Cipher workspace backup.") from exc
+    finally:
+        if not prior.exists() or root.exists():
+            shutil.rmtree(staged, ignore_errors=True)
+    return {"ok": True}
+
+
+@app.get("/api/analysis/catalog")
+def analysis_catalog() -> dict[str, Any]:
+    initialize_default_dataset()
+    if not state.warehouse:
+        raise HTTPException(409, "Open a dataset first.")
+    cat = state.warehouse.catalog
+    return {"table": state.active_table_name, "metrics": {k: v.label for k, v in cat.metrics.items()},
+            "dimensions": {k: v.label for k, v in cat.dimensions.items()}}
+
+
+class PinRequest(BaseModel):
+    answer_id: str
+    name: str = ""
+
+
+class RefreshRequest(BaseModel):
+    table_name: str
+
+
+@app.get("/api/analyses")
+def list_analyses():
+    return {"analyses": list(state.analyses.values())}
+
+
+@app.post("/api/analyses")
+def pin_analysis(payload: PinRequest):
+    result = next((turn["result"] for turn in state.session_turns
+                   if turn["id"] == payload.answer_id and turn.get("result")), None)
+    if result is None:
+        raise HTTPException(404, "Completed answer not found.")
+    baseline = read_json(answer_file(payload.answer_id, "json"))
+    if not baseline or result["plan"].get("kind", "aggregate") != "aggregate":
+        raise HTTPException(409, "Save a completed aggregate with an available JSON export.")
+    item = {"id": uuid4().hex, "name": (payload.name.strip() or result["question"])[:120],
+            "question": result["question"], "table": result["table_name"], "plan": result["plan"],
+            "sources": result.get("sources", []), "baseline": baseline, "chart": result.get("figure")}
+    state.analyses[item["id"]] = item
+    persist_workspace()
+    return {"id": item["id"], "name": item["name"]}
+
+
+@app.delete("/api/analyses/{item_id}")
+def unpin_analysis(item_id: str):
+    if state.analyses.pop(item_id, None) is None:
+        raise HTTPException(404, "Saved analysis not found.")
+    persist_workspace()
+    return {"ok": True}
+
+
+@app.post("/api/analyses/{item_id}/refresh")
+def refresh_analysis(item_id: str, payload: RefreshRequest | None = None):
+    initialize_default_dataset()
+    item = state.analyses.get(item_id)
+    if item is None:
+        raise HTTPException(404, "Saved analysis not found.")
+    requested = payload.table_name if payload else item["table"]
+    if state.active_table_name != requested:
+        raise HTTPException(409, f'Choose the "{requested}" table before refreshing.')
+    current = ask_question(AskRequest(question=item["question"], plan=item["plan"]))
+    if not current["ok"]:
+        return current
+    baseline = item["baseline"]
+    latest = read_json(answer_file(current["id"], "json"))
+    keys = plan.from_tool_input(item["plan"]).dims()
+    metrics = item["plan"].get("metrics", [])
+    before = {tuple(row.get(k) for k in keys): row for row in baseline.get("records", [])}
+    after = {tuple(row.get(k) for k in keys): row for row in latest.get("records", [])}
+    changes = []
+    for group in sorted(before.keys() | after.keys(), key=str):
+        for metric in metrics:
+            a, b = before.get(group, {}).get(metric), after.get(group, {}).get(metric)
+            changes.append({"group": dict(zip(keys, group)), "metric": metric, "baseline": a, "current": b,
+                            "change": b - a if isinstance(a, (float, int)) and isinstance(b, (float, int)) else None})
+    return {"ok": True, "answer": current, "baseline_snapshot": baseline.get("snapshot_id"),
+            "current_snapshot": current.get("snapshot_id"), "changes": changes}
 
 
 @app.post("/api/ask")
@@ -1119,7 +1687,8 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
     if not q:
         raise HTTPException(status_code=400, detail="Empty question provided.")
 
-    conversation_id = payload.conversation_id or state.conversation_id or uuid4().hex
+    conversation_id = (payload.conversation_id or state.conversation_id) if payload.plan is None else None
+    conversation_id = conversation_id or uuid4().hex
     session = state.conversations.get(conversation_id)
     if session is None:
         history = [turn for turn in state.session_turns if turn["conversation_id"] == conversation_id]
@@ -1130,7 +1699,7 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
         ):
             raise HTTPException(status_code=409, detail="Open the original dataset or start a new session.")
         try:
-            session = Session(state.warehouse, _get_model(state.warehouse), state.active_snapshot_id)
+            session = Session(state.warehouse, _get_model(state.warehouse) if payload.plan is None else client.KeywordModel(), state.active_snapshot_id)
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         last_plan = next((turn["result"]["plan"] for turn in reversed(history) if turn.get("result")), None)
@@ -1139,7 +1708,7 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
         state.conversations[conversation_id] = session
     state.conversation_id = conversation_id
     state.session = session
-    answer = session.ask(q)
+    answer = session.ask(q) if payload.plan is None else session.run_plan(q, payload.plan)
     answer_id = uuid4().hex
     session_title_str = q[:1].upper() + q[1:56]
 
@@ -1234,6 +1803,7 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
     filters = [f"{field}: {', '.join(values)}" for field, values in plan_dict.get("where", {}).items()]
     plan_summary = " · ".join([f"Metrics: {metrics_str}", f"Grouped by: {by_str}", date_range, *filters])
 
+    evidence = explain_answer(session.wh, answer)
     result_payload = {
         "ok": True,
         "id": answer_id,
@@ -1241,6 +1811,7 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
         "dataset_name": state.active_dataset_name,
         "table_name": state.active_table_name,
         "result_rows": len(answer.frame) if answer.frame is not None else 0,
+        "evidence": evidence,
         "exports": ["csv", "markdown", "html", "json"] if answer.frame is not None else ["markdown", "html", "json"],
         "question": q,
         "subject": session_title_str,
@@ -1256,6 +1827,7 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
         "plan_summary": plan_summary,
         "model": getattr(answer, "model", "DuckDB Engine"),
         "snapshot_id": state.active_snapshot_id,
+        "sources": state.source_paths,
         "withheld": getattr(answer, "withheld", None),
         "anomalies": anomalies,
         "narratives": narratives,
@@ -1279,14 +1851,14 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
     }
     dataset_name = state.active_dataset_name
     with M.catalog_context(session.wh.catalog):
-        write_file(answer_file(answer_id, "md"), export.generate_markdown_report(answer, session.wh, dataset_name).encode("utf-8"))
-        write_file(answer_file(answer_id, "html"), export.generate_html_report(answer, session.wh, dataset_name).encode("utf-8"))
+        write_file(answer_file(answer_id, "md"), (export.generate_markdown_report(answer, session.wh, dataset_name) + "\n\n## Calculation details\n\n" + "\n".join(f"- {line}" for line in evidence["notes"])).encode("utf-8"))
+        write_file(answer_file(answer_id, "html"), export.generate_html_report(answer, session.wh, dataset_name).replace("</body>", "<section><h2>Calculation details</h2><ul>" + "".join(f"<li>{html.escape(line)}</li>" for line in evidence["notes"]) + "</ul></section></body>").encode("utf-8"))
     if answer.frame is not None:
         write_file(answer_file(answer_id, "csv"), export.export_dataframe_to_csv(answer.frame))
     write_json(answer_file(answer_id, "json"), {
         key: result_payload[key] for key in (
             "question", "dataset_name", "table_name", "snapshot_id", "model",
-            "plan", "summary", "tiles", "columns", "result_rows",
+            "plan", "summary", "tiles", "columns", "result_rows", "evidence",
         )
     } | {"records": json.loads(answer.frame.to_json(orient="records", date_format="iso", double_precision=15))
          if answer.frame is not None else []})
@@ -1349,6 +1921,18 @@ def export_csv(answer_id: str | None = None) -> Response:
 @app.get("/api/export/json")
 def export_json(answer_id: str | None = None) -> Response:
     return download_answer(answer_id, "json", "application/json")
+
+
+@app.get("/api/export/data-bundle")
+def export_data_bundle(answer_id: str) -> Response:
+    csv_response = download_answer(answer_id, "csv", "text/csv")
+    json_response = download_answer(answer_id, "json", "application/json")
+    stream = io.BytesIO()
+    with ZipFile(stream, "w", ZIP_DEFLATED) as bundle:
+        bundle.writestr("result.csv", csv_response.body)
+        bundle.writestr("calculation.json", json_response.body)
+    return Response(stream.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="cipher-{answer_id[:8]}-data.zip"'})
 
 
 @app.get("/", include_in_schema=False)

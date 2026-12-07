@@ -110,6 +110,7 @@ class IngestionResult:
     schema: DatasetSchema
     cleaning: CleaningSummary
     warnings: list[str] = field(default_factory=list)
+    raw_preview: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 def sanitize_table_name(filename: str) -> str:
@@ -176,7 +177,7 @@ def sanitize_column_headers(columns: list[Any]) -> tuple[list[str], dict[str, st
     return sanitized, renamed
 
 
-def clean_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningSummary]:
+def clean_dataframe(df: pd.DataFrame, preserve_text: set[str] | None = None) -> tuple[pd.DataFrame, CleaningSummary]:
     """Clean DataFrame: strip whitespace, replace sentinel nulls, coerce formatted numbers."""
     cleaned = df.copy()
     summary = CleaningSummary()
@@ -207,7 +208,7 @@ def clean_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningSummary]:
             cleaned[col] = series.map(clean_val)
 
             # Never coerce an identifier or discard nonempty values to make a measure.
-            if _identifier_header(col):
+            if _identifier_header(col) or col in (preserve_text or set()):
                 continue
             non_null = cleaned[col].dropna()
             if non_null.empty or len(non_null) < min(len(cleaned) * 0.3, 5):
@@ -305,6 +306,7 @@ def ingest_tabular(
     source: Any,
     filename: str,
     sheet_name: str | None = None,
+    column_types: dict[str, str] | None = None,
 ) -> IngestionResult:
     """End-to-end ingestion pipeline:
     
@@ -316,6 +318,15 @@ def ingest_tabular(
     """
     warnings: list[str] = []
     table_name = sanitize_table_name(filename)
+    column_types = column_types or {}
+    if any(value not in {"text", "number", "date"} for value in column_types.values()):
+        raise ValueError("Column types must be text, number, or date.")
+
+    def read_types(columns):
+        cleaned_names, _ = sanitize_column_headers(list(columns))
+        return _identifier_dtypes(columns) | {
+            raw: "string" for raw, cleaned in zip(columns, cleaned_names) if cleaned in column_types
+        }
 
     # 1. Ingest into raw DataFrame
     if isinstance(source, pd.DataFrame):
@@ -330,7 +341,7 @@ def ingest_tabular(
                     sheet = sheet_name if sheet_name is not None else 0
                     columns = pd.read_excel(workbook, sheet_name=sheet, nrows=0).columns
                     raw_df = pd.read_excel(workbook, sheet_name=sheet, na_filter=False,
-                                           dtype=_identifier_dtypes(columns))
+                                           dtype=read_types(columns))
             except Exception as exc:
                 raise ValueError(f"Failed to read Excel workbook {filename}: {exc}") from exc
         else:
@@ -362,12 +373,24 @@ def ingest_tabular(
                 options = {"sep": delimiter, "encoding": encoding, "encoding_errors": "replace"}
                 columns = pd.read_csv(io.BytesIO(raw_bytes), nrows=0, **options).columns
                 raw_df = pd.read_csv(io.BytesIO(raw_bytes), **options, low_memory=False,
-                                     dtype=_identifier_dtypes(columns))
+                                     dtype=read_types(columns))
             except Exception as exc:
                 raise ValueError(f"Failed to parse delimited file {filename}: {exc}") from exc
 
     # 2. Clean
-    cleaned_df, cleaning = clean_dataframe(raw_df)
+    cleaned_df, cleaning = clean_dataframe(raw_df, {key for key, value in column_types.items() if value == "text"})
+    for column, datatype in column_types.items():
+        if column not in cleaned_df:
+            raise ValueError(f'Column "{column}" no longer exists.')
+        values = cleaned_df[column]
+        if datatype == "text":
+            cleaned_df[column] = values.astype("string")
+            continue
+        converted = pd.to_numeric(values, errors="coerce") if datatype == "number" else pd.to_datetime(values, errors="coerce", format="mixed")
+        if (values.notna() & converted.isna()).any():
+            raise ValueError(f'Column "{column}" contains values that cannot be read as {datatype}.')
+        cleaned_df[column] = converted
+
     if cleaning.sentinel_nulls_replaced > 0:
         warnings.append(f"Normalized {cleaning.sentinel_nulls_replaced} sentinel null cells")
     if cleaning.whitespace_cells_trimmed > 0:
@@ -382,6 +405,22 @@ def ingest_tabular(
 
     # 3. Discover Schema
     schema = discover_schema(cleaned_df, table_name=table_name)
+    for column, datatype in column_types.items():
+        for group in (schema.id_columns, schema.time_columns, schema.bool_columns, schema.dimension_columns):
+            if column in group:
+                group.remove(column)
+        schema.measure_columns.pop(column, None)
+        if datatype == "number":
+            from .schema_discovery import infer_unit
+            schema.measure_columns[column] = infer_unit(column)
+            schema.column_types[column] = "measure"
+        elif datatype == "date":
+            schema.time_columns.append(column)
+            schema.column_types[column] = "time"
+        else:
+            schema.dimension_columns.append(column)
+            schema.column_types[column] = "dimension"
+
 
     # 4. Profile Dataset
     profile = profile_dataset(
@@ -412,6 +451,7 @@ def ingest_tabular(
         schema=schema,
         cleaning=cleaning,
         warnings=warnings,
+        raw_preview=raw_df.head(8),
     )
 
 
@@ -430,6 +470,7 @@ class MultiIngestionResult:
 
 def ingest_multiple_tabular(
     sources: list[tuple[Any, str]],
+    options: dict[str, dict] | None = None,
 ) -> MultiIngestionResult:
     """Ingest multiple tabular datasets into a unified multi-table DuckDB session."""
     if not sources:
@@ -439,7 +480,7 @@ def ingest_multiple_tabular(
     tables_dict: dict[str, pd.DataFrame] = {}
 
     for source, filename in sources:
-        res = ingest_tabular(source, filename)
+        res = ingest_tabular(source, filename, **(options or {}).get(filename, {}))
         # Ensure unique table names
         base_name = res.table_name
         tbl_name = base_name

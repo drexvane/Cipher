@@ -1,0 +1,147 @@
+"""Known-answer benchmarks for the desktop workbench and its file workflows."""
+
+import io
+import time
+from threading import Event
+from zipfile import ZipFile
+
+import pytest
+from fastapi.testclient import TestClient
+from openpyxl import Workbook
+
+from dtp.api.server import app
+
+
+@pytest.fixture
+def workbench(tmp_path, monkeypatch):
+    monkeypatch.setenv("CIPHER_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setenv("DTP_AGENT_PROVIDER", "keyword")
+    monkeypatch.delenv("CIPHER_WORKSPACE_USERS", raising=False)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        assert client.get("/").status_code == 200
+        yield client
+
+
+def wait_for_job(client, response):
+    assert response.status_code == 202, response.text
+    job = response.json()
+    until = time.monotonic() + 10
+    while job["status"] == "running" and time.monotonic() < until:
+        time.sleep(0.02)
+        job = client.get("/api/jobs/" + job["id"]).json()
+    assert job["status"] == "completed", job
+    return job["result"]
+
+
+def test_saved_calculation_repeats_known_filters_and_keeps_snapshot_provenance(workbench):
+    a = b"region,order_date,amount\nEast,2025-01-01,10\nEast,2025-01-02,\nEast,2025-02-01,100\nWest,2025-01-03,40\n"
+    b = b"region,order_date,amount\nEast,2025-01-01,25\nEast,2025-01-02,\nEast,2025-02-01,100\nWest,2025-01-03,40\n"
+    fields = {"metrics": ["sum_amount"], "by": ["region"], "where": {"region": ["East"]},
+              "date_from": "2025-01-01", "date_to": "2025-01-31", "limit": 1}
+    assert workbench.post("/api/upload", files={"files": ("sales.csv", a)}).json()["success"]
+    first = wait_for_job(workbench, workbench.post("/api/jobs/pipeline", json={}))["version_id"]
+    answer = workbench.post("/api/ask", json={"question": "January East", "plan": fields}).json()
+    assert answer["ok"], answer
+    assert answer["records"][0]["sum_amount"] == 10
+    assert answer["evidence"]["matched_rows"] == 2
+    assert answer["evidence"]["filtered_rows"] == 2
+    assert answer["evidence"]["missing_inputs"] == {"sum_amount": 1}
+    assert "Calculation details" in workbench.get("/api/export/markdown", params={"answer_id": answer["id"]}).text
+    pinned = workbench.post("/api/analyses", json={"answer_id": answer["id"]}).json()
+    imported = wait_for_job(workbench, workbench.post("/api/jobs/import", files={"files": ("sales.csv", b)}))
+    second = workbench.post("/api/pipeline/run", json={}).json()["version_id"]
+    result = workbench.post(f'/api/analyses/{pinned["id"]}/refresh', json={"table_name": imported["table_name"]}).json()
+    assert result["ok"], result
+    assert (result["baseline_snapshot"], result["current_snapshot"]) == (first, second)
+    assert result["changes"] == [{"group": {"region": "East"}, "metric": "sum_amount",
+                                  "baseline": 10, "current": 25, "change": 15}]
+    assert workbench.delete(f"/api/workspace/storage/snapshots/{first}").status_code == 409
+
+
+def test_join_preview_matches_independent_row_counts(workbench):
+    files = [
+        ("files", ("orders.csv", b"product_id,amount\nA,5\nA,7\nB,9\nC,11\n")),
+        ("files", ("products.csv", b"product_id,category\nA,Red\nA,Blue\nB,Green\nD,Gold\n")),
+    ]
+    assert workbench.post("/api/upload", files=files).status_code == 200
+    request = {"left": "orders", "right": "products", "left_key": "product_id",
+               "right_key": "product_id", "kind": "left"}
+    result = workbench.post("/api/joins/preview", json=request).json()
+    assert result["inner_rows"] == 5 and result["output_rows"] == 6
+    assert result["unmatched_left"] == result["unmatched_right"] == 1
+    assert result["many_to_many_keys"] == 1 and result["left_rows_repeated"]
+    joined = workbench.post("/api/joins/apply", json=request).json()
+    assert joined["row_count"] == result["output_rows"]
+
+
+def test_import_review_sheet_and_type_are_used_by_later_validation(workbench):
+    workbook = Workbook()
+    workbook.active.append(["ignored", "price"])
+    workbook.active.append(["x", 30])
+    sheet = workbook.create_sheet("Budget")
+    sheet.append(["category", "cost"])
+    sheet.append([" East ", 5])
+    sheet.append(["West", 20])
+    content = io.BytesIO()
+    workbook.save(content)
+    options = '{"start.xlsx":{"sheet_name":"Budget","column_types":{"cost":"text"}}}'
+    file = ("start.xlsx", content.getvalue())
+    preview = workbench.post("/api/import/preview", files={"file": file}, data={"options": options}).json()
+    assert preview["sheets"] == ["Sheet", "Budget"]
+    assert preview["before"][0]["category"] == " East "
+    assert preview["after"][0] == {"category": "East", "cost": "5"}
+    assert workbench.post("/api/upload", files={"files": file}, data={"options": options}).json()["success"]
+    snapshot = workbench.post("/api/pipeline/run", json={}).json()
+    assert snapshot["ok"], snapshot
+    assert workbench.get("/api/table/data").json()["rows"][0]["cost"] == "5"
+
+
+def test_backup_roundtrip_includes_reports_snapshots_and_analyses(workbench):
+    files = {"files": ("small.csv", b"region,amount\nEast,10\nWest,30\n")}
+    assert workbench.post("/api/upload", files=files).json()["success"]
+    snapshot = workbench.post("/api/pipeline/run", json={}).json()["version_id"]
+    answer = workbench.post("/api/ask", json={"question": "total amount by region"}).json()
+    pin = workbench.post("/api/analyses", json={"answer_id": answer["id"]}).json()
+    backup = workbench.get("/api/workspace/backup")
+    assert backup.status_code == 200
+    workbench.post("/api/reset")
+    workbench.delete(f'/api/analyses/{pin["id"]}')
+    assert workbench.post("/api/workspace/restore", files={"backup": ("backup.zip", backup.content)}).status_code == 200
+    assert workbench.get("/api/status?compact=true").json()["snapshot_id"] == snapshot
+    assert workbench.get("/api/analyses").json()["analyses"][0]["id"] == pin["id"]
+    assert workbench.get("/api/export/json", params={"answer_id": answer["id"]}).status_code == 200
+    unsafe = io.BytesIO()
+    with ZipFile(unsafe, "w") as archive:
+        archive.writestr("../outside", "reject")
+    assert workbench.post("/api/workspace/restore", files={"backup": ("bad.zip", unsafe.getvalue())}).status_code == 400
+    assert workbench.get("/api/export/json", params={"answer_id": answer["id"]}).status_code == 200
+
+
+
+def test_cancelling_a_background_validation_keeps_previous_snapshot_readable(workbench, monkeypatch):
+    from dtp.api import server
+
+    assert workbench.post("/api/upload", files={"files": ("sales.csv", b"region,amount\nEast,10\nWest,20\n")}).status_code == 200
+    prior = workbench.post("/api/pipeline/run", json={}).json()["version_id"]
+    started, release = Event(), Event()
+    original = server.prepare_dataset
+
+    def held(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(server, "prepare_dataset", held)
+    job = workbench.post("/api/jobs/pipeline", json={}).json()
+    try:
+        assert started.wait(5)
+        assert workbench.get("/api/status?compact=true").json()["snapshot_id"] == prior
+        assert workbench.delete("/api/jobs/" + job["id"]).status_code == 200
+    finally:
+        release.set()
+    until = time.monotonic() + 5
+    while job["status"] == "running" and time.monotonic() < until:
+        time.sleep(0.02)
+        job = workbench.get("/api/jobs/" + job["id"]).json()
+    assert job["status"] == "cancelled"
+    assert [item["id"] for item in workbench.get("/api/snapshots").json()["snapshots"]] == [prior]

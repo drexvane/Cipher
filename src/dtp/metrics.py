@@ -347,7 +347,7 @@ class Filters:
             primary_col = catalog.primary_date_col if catalog else "order_date"
             date_col = self.date_col or primary_col
             if date_col:
-                date_expr = f'"{date_col}"' if not date_col.startswith('"') and not date_col.isalnum() else date_col
+                date_expr = f'TRY_CAST("{date_col}" AS TIMESTAMP)'
                 if self.date_from:
                     sql.append(f"{date_expr} >= $date_from::TIMESTAMP")
                     params["date_from"] = self.date_from
@@ -455,7 +455,8 @@ def date_bounds(wh: Warehouse, catalog: Catalog | None = None) -> tuple[pd.Times
     date_col = cat.primary_date_col if cat and cat.primary_date_col else "order_date"
     date_expr = f'"{date_col}"' if not date_col.startswith('"') and not date_col.isalnum() else date_col
     from_expr = f'"{table_name}"' if not table_name.startswith('"') and not table_name.isalnum() else table_name
-    df = wh.sql(f"SELECT min({date_expr}) AS lo, max({date_expr}) AS hi FROM {from_expr}")
+    stamp = f"TRY_CAST({date_expr} AS TIMESTAMP)"
+    df = wh.sql(f"SELECT min({stamp}) AS lo, max({stamp}) AS hi FROM {from_expr}")
     return pd.Timestamp(df.iat[0, 0]), pd.Timestamp(df.iat[0, 1])
 
 

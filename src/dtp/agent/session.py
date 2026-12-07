@@ -171,7 +171,12 @@ class Session:
         with M.catalog_context(getattr(self.wh, "catalog", None) or M.get_active_catalog()):
             return self._ask(question)
 
-    def _ask(self, question: str) -> Answer:
+    def run_plan(self, question: str, fields: dict[str, Any]) -> Answer:
+        """Run a user-selected calculation through the same validator as Ask."""
+        with M.catalog_context(getattr(self.wh, "catalog", None) or M.get_active_catalog()):
+            return self._ask(question, fields)
+
+    def _ask(self, question: str, fields: dict[str, Any] | None = None) -> Answer:
         question = (question or "").strip()
         if not question:
             return self._refuse(question, Refusal(
@@ -183,7 +188,7 @@ class Session:
 
         plan: P.Plan | None = None
         try:
-            plan = self._resolve(question)
+            plan = self._resolve(question) if fields is None else P.validate(P.from_tool_input(fields), self.wh)
             frame = P.execute(self.wh, plan)
         except PlanError as exc:
             # A refusal keeps the previous plan: "no, by region" after a refused

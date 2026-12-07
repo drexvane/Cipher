@@ -1,6 +1,10 @@
 name: Cipher app
 
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
 
 concurrency:
   group: cipher-app-${{ github.ref }}
@@ -15,7 +19,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -e ".[api,dashboard,dev,agent]"
-      - run: python -m pytest
+      - run: python -m pytest --ignore=tests/test_workbench.py
+      - run: python -m pytest tests/test_workbench.py
 
   windows-app:
     needs: regression
@@ -37,3 +42,23 @@ jobs:
           name: Cipher-Windows
           path: dist/Cipher-Windows.zip
           if-no-files-found: error
+
+  release-preview:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: regression
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e ".[api,desktop]"
+      - run: choco install innosetup --version=6.5.4 -y --no-progress
+      - run: ./scripts/build-windows.ps1 -Zip -Installer -Version $env:GITHUB_REF_NAME.Substring(1)
+      - run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          gh release create $env:GITHUB_REF_NAME "dist/Cipher-$version-Windows.zip" "dist/Cipher-$version-Windows-Setup.exe" --draft --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}

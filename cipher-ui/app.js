@@ -332,6 +332,19 @@ document.addEventListener('DOMContentLoaded', () => {
         const summary = document.createElement('p');
         summary.textContent = result.plan_summary || '';
         target.append(summary);
+        if (result.evidence?.notes?.length) {
+            const details = document.createElement('details');
+            const label = document.createElement('summary');
+            label.textContent = 'How this was calculated';
+            const notes = document.createElement('ul');
+            result.evidence.notes.forEach(text => {
+                const note = document.createElement('li');
+                note.textContent = text;
+                notes.append(note);
+            });
+            details.append(label, notes);
+            target.append(details);
+        }
 
         if (columns.length) {
             const details = document.createElement('details');
@@ -361,6 +374,24 @@ document.addEventListener('DOMContentLoaded', () => {
             anchor.textContent = 'Export ' + format.toUpperCase();
             exports.append(anchor);
         });
+        if (result.evidence && result.exports.includes('csv') && result.exports.includes('json')) {
+            const bundle = document.createElement('a');
+            bundle.href = apiBase + '/' + link('data-bundle');
+            bundle.textContent = 'CSV with calculation details';
+            exports.append(bundle);
+        }
+        const pin = document.createElement('button');
+        pin.type = 'button';
+        pin.textContent = 'Save analysis';
+        pin.addEventListener('click', async () => {
+            const name = window.prompt('Name this analysis', result.question);
+            if (name === null) return;
+            try {
+                await api('POST', '/api/analyses', { answer_id: result.id, name });
+                showNotice('Analysis saved. Open Workspace → Analysis tools to refresh it.');
+            } catch (error) { showNotice(error.message); }
+        });
+        exports.append(pin);
         target.append(exports);
     }
 
@@ -704,16 +735,49 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function closeMenus() { settingsMenu.hidden = true; profileMenu.hidden = true; settingsButton.setAttribute('aria-expanded', 'false'); profileButton.setAttribute('aria-expanded', 'false'); }
+    let activeJob = null;
+
+    async function runWorkspaceJob(endpoint, body) {
+        if (activeJob) throw new Error('Wait for the current job.');
+        const panel = $('#background-job');
+        const cancel = $('#cancel-background-job');
+        const status = $('#background-job-status');
+        activeJob = { id: null };
+        panel.hidden = false;
+        cancel.disabled = true;
+        status.textContent = 'Submitting…';
+        try {
+            let job = await api('POST', endpoint, body);
+            activeJob.id = job.id;
+            while (job.status === 'running') {
+                status.textContent = job.stage;
+                cancel.disabled = !job.can_cancel;
+                await new Promise(resolve => window.setTimeout(resolve, 300));
+                job = await api('GET', '/api/jobs/' + job.id);
+            }
+            if (job.status !== 'completed') throw new Error(job.detail || job.stage);
+            return job.result;
+        } finally {
+            activeJob = null;
+            panel.hidden = true;
+        }
+    }
+
+    $('#cancel-background-job').addEventListener('click', async event => {
+        if (!activeJob?.id) return;
+        event.target.disabled = true;
+        try { await api('DELETE', '/api/jobs/' + activeJob.id); }
+        catch (error) { showNotice(error.message); }
+    });
+
     async function runPipeline() {
-        if (!workspaceReady || workInProgress) return;
+        if (!workspaceReady || workInProgress || activeJob) return;
         closeMenus();
-        workInProgress = true;
-        showLoading();
         const dialog = $('#pipeline-dialog');
         const summary = $('#pipeline-outcome');
         const checks = $('#pipeline-checks');
         try {
-            const result = await api('POST', '/api/pipeline/run', {});
+            const result = await runWorkspaceJob('/api/jobs/pipeline', {});
             if (result.version_id) resetStage();
             await refreshStatus();
             summary.textContent = [result.verdict, (result.sources || []).join(', '),
@@ -740,7 +804,7 @@ document.addEventListener('DOMContentLoaded', () => {
             summary.textContent = error.message;
             checks.replaceChildren();
             dialog.showModal();
-        } finally { workInProgress = false; hideLoading(); }
+        }
     }
     async function clearSessions() {
         if (!workspaceReady || workInProgress || !window.confirm('Clear all saved questions and exports in this workspace?')) return;
@@ -882,21 +946,19 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#reset-button').addEventListener('click', clearSessions);
     promptForm.addEventListener('submit', event => { event.preventDefault(); const question = promptInput.value; if (!workspaceReady || workInProgress) return; promptInput.value = ''; submitQuestion(question); });
     togglePlan.addEventListener('click', () => { const visible = planOutput.hidden; planOutput.hidden = !visible; togglePlan.textContent = visible ? 'HIDE PLAN' : 'QUERY PLAN'; togglePlan.setAttribute('aria-expanded', String(visible)); });
-    async function importFiles(selected) {
+    async function importFiles(selected, options = {}) {
         const files = [...selected];
-        if (!workspaceReady || workInProgress || !files.length) return;
+        if (!workspaceReady || workInProgress || !files.length || activeJob) return;
         if (files.length > 10 || files.reduce((bytes, file) => bytes + file.size, 0) > 50 * 1024 * 1024 ||
             files.some(file => !/\.(csv|tsv|xlsx)$/i.test(file.name))) {
             showNotice('Choose up to 10 CSV, TSV, or XLSX files totaling 50 MB or less.');
             return;
         }
-        workInProgress = true;
         const body = new FormData();
         files.forEach(file => body.append('files', file));
-        showLoading();
-        showNotice('Importing ' + files.map(file => file.name).join(', ') + '…');
+        body.append('options', JSON.stringify(options));
         try {
-            const result = await api('POST', '/api/upload', body);
+            const result = await runWorkspaceJob('/api/jobs/import', body);
             await refreshStatus();
             resetStage();
             state.workspace = null;
@@ -906,7 +968,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } catch (error) {
             showNotice('Import failed: ' + error.message);
-        } finally { workInProgress = false; hideLoading(); }
+        }
     }
     fileUploadInput.addEventListener('change', async event => {
         try { await importFiles(event.target.files); }
@@ -919,6 +981,285 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!event.dataTransfer.files.length) return;
         event.preventDefault();
         importFiles(event.dataTransfer.files);
+    });
+
+    const toolsDialog = $('#analysis-tools-dialog');
+    const toolsStatus = $('#analysis-tools-status');
+    const optionsFor = (select, entries, emptyLabel) => {
+        select.replaceChildren();
+        if (emptyLabel !== undefined) select.add(new Option(emptyLabel, ''));
+        entries.forEach(([value, label]) => select.add(new Option(label, value)));
+    };
+
+    async function renderSavedAnalyses() {
+        const target = $('#saved-analyses-list');
+        const { analyses } = await api('GET', '/api/analyses');
+        target.replaceChildren();
+        if (!analyses.length) target.textContent = 'Save an answer to compare it with a newer snapshot.';
+        for (const item of analyses) {
+            const row = document.createElement('article');
+            row.className = 'snapshot-row';
+            const title = document.createElement('p');
+            title.textContent = item.name + ' · ' + item.table;
+            const refresh = document.createElement('button');
+            refresh.textContent = 'Refresh and compare';
+            refresh.addEventListener('click', async () => {
+                const table = state.status?.table_name;
+                if (!table || (table !== item.table && !window.confirm('Compare ' + item.table + ' against ' + table + '?'))) return;
+                refresh.disabled = true;
+                try {
+                    const result = await api('POST', '/api/analyses/' + item.id + '/refresh', { table_name: table });
+                    if (!result.ok) throw new Error(result.refusal);
+                    const comparison = $('#analysis-comparison-label');
+                    comparison.replaceChildren();
+                    for (const [caption, snapshot] of [['Baseline', result.baseline_snapshot], ['Current', result.current_snapshot]]) {
+                        if (!snapshot) {
+                            comparison.append(document.createTextNode(caption + ': live import  '));
+                            continue;
+                        }
+                        const open = document.createElement('button');
+                        open.textContent = caption + ': ' + snapshot;
+                        open.addEventListener('click', async () => {
+                            try {
+                                await api('POST', '/api/snapshots/' + encodeURIComponent(snapshot) + '/open');
+                                await refreshStatus();
+                                await loadWorkspace();
+                                resetStage();
+                                toolsDialog.close();
+                            } catch (error) { toolsStatus.textContent = error.message; }
+                        });
+                        comparison.append(open);
+                    }
+                    drawTable($('#analysis-comparison'), ['group', 'metric', 'baseline', 'current', 'change'],
+                        result.changes.map(row => ({ ...row, group: Object.values(row.group).join(' / ') || 'Total' })));
+                    await loadSessions();
+                    showNotice('Refreshed answer added to sessions.');
+                } catch (error) { toolsStatus.textContent = error.message; }
+                finally { refresh.disabled = false; }
+            });
+            const remove = document.createElement('button');
+            remove.textContent = 'Remove';
+            remove.addEventListener('click', async () => {
+                if (!window.confirm('Remove this saved analysis?')) return;
+                try {
+                    await api('DELETE', '/api/analyses/' + item.id);
+                    await renderSavedAnalyses();
+                } catch (error) { toolsStatus.textContent = error.message; }
+            });
+            row.append(title, refresh);
+            if (item.chart && window.Plotly) {
+                const chart = document.createElement('button');
+                chart.textContent = 'View saved chart';
+                chart.addEventListener('click', () => {
+                    const target = $('#saved-analysis-chart');
+                    target.hidden = false;
+                    Plotly.react(target, item.chart.data, { ...item.chart.layout, autosize: true }, { responsive: true });
+                });
+                row.append(chart);
+            }
+            row.append(remove);
+            target.append(row);
+        }
+    }
+
+    let joinFields = [];
+    let checkedJoin = null;
+
+    function updateJoinKeys(side) {
+        const table = $('#join-' + side).value;
+        optionsFor($('#join-' + side + '-key'), joinFields.filter(field => field.table === table)
+            .map(field => [field.name, field.name]), 'Select a key');
+    }
+
+    $('#open-analysis-tools').addEventListener('click', async () => {
+        if (!workspaceReady) return;
+        toolsStatus.textContent = '';
+        toolsDialog.showModal();
+        try {
+            const [catalog, dictionary] = await Promise.all([
+                api('GET', '/api/analysis/catalog'), api('GET', '/api/pipeline/dictionary'), renderSavedAnalyses(),
+            ]);
+            optionsFor($('#builder-metric'), Object.entries(catalog.metrics), 'Select a metric');
+            optionsFor($('#builder-group'), Object.entries(catalog.dimensions), 'No grouping');
+            optionsFor($('#builder-filter'), Object.entries(catalog.dimensions), 'No filter');
+            joinFields = dictionary.fields || [];
+            const tables = (state.status.profile?.tables || []).map(table => [table, table]);
+            for (const side of ['left', 'right']) {
+                optionsFor($('#join-' + side), tables, 'Select a table');
+                updateJoinKeys(side);
+            }
+            checkedJoin = null;
+            $('#join-apply').disabled = true;
+            $('#join-preview').textContent = tables.length < 2 ? 'Import two tables to preview a join.' : '';
+        } catch (error) { toolsStatus.textContent = error.message; }
+    });
+
+    $('#analysis-builder').addEventListener('submit', async event => {
+        event.preventDefault();
+        const metric = $('#builder-metric');
+        const by = $('#builder-group').value;
+        const filter = $('#builder-filter').value;
+        const value = $('#builder-value').value;
+        if (filter && !value.trim()) { toolsStatus.textContent = 'Enter a value for the filter.'; return; }
+        const plan = { metrics: [metric.value] };
+        if (by) plan.by = [by];
+        if (filter) plan.where = { [filter]: [value] };
+        if ($('#builder-from').value) plan.date_from = $('#builder-from').value;
+        if ($('#builder-to').value) plan.date_to = $('#builder-to').value;
+        if ($('#builder-limit').value) plan.limit = Number($('#builder-limit').value);
+        try {
+            const answer = await api('POST', '/api/ask', { question: metric.selectedOptions[0].textContent, plan });
+            if (!answer.ok) throw new Error(answer.refusal);
+            await loadSessions();
+            toolsDialog.close();
+            switchSidebarTab('sessions');
+            selectSession(answer.id);
+        } catch (error) { toolsStatus.textContent = error.message; }
+    });
+
+    $('#join-builder').addEventListener('change', event => {
+        if (event.target.id === 'join-left') updateJoinKeys('left');
+        if (event.target.id === 'join-right') updateJoinKeys('right');
+        checkedJoin = null;
+        $('#join-apply').disabled = true;
+        $('#join-preview').textContent = '';
+    });
+    $('#join-builder').addEventListener('submit', async event => {
+        event.preventDefault();
+        const request = { left: $('#join-left').value, right: $('#join-right').value,
+                          left_key: $('#join-left-key').value, right_key: $('#join-right-key').value,
+                          kind: $('#join-kind').value };
+        try {
+            const stats = await api('POST', '/api/joins/preview', request);
+            checkedJoin = request;
+            $('#join-apply').disabled = !stats.output_rows || stats.output_rows > 250000;
+            $('#join-preview').textContent = fmt(stats.output_rows) + ' output rows · '
+                + fmt(stats.unmatched_left) + ' unmatched left rows · ' + fmt(stats.unmatched_right) + ' unmatched right rows · '
+                + stats.duplicate_left_keys + ' duplicate left keys · ' + stats.duplicate_right_keys + ' duplicate right keys'
+                + (stats.left_rows_repeated ? ' · Left rows repeat, so totals could increase.' : '');
+        } catch (error) { $('#join-preview').textContent = error.message; }
+    });
+    $('#join-apply').addEventListener('click', async () => {
+        if (!checkedJoin || !window.confirm('Create a new dataset from this join?')) return;
+        try {
+            await api('POST', '/api/joins/apply', checkedJoin);
+            await refreshStatus();
+            await loadWorkspace();
+            resetStage();
+            toolsDialog.close();
+        } catch (error) { $('#join-preview').textContent = error.message; }
+    });
+
+    async function showStorage() {
+        const target = $('#workspace-storage-list');
+        try {
+            const report = await api('GET', '/api/workspace/storage');
+            target.replaceChildren();
+            const label = document.createElement('p');
+            label.textContent = fmt(report.bytes) + ' bytes in uploads, snapshots and reports';
+            target.append(label);
+            for (const item of report.items) {
+                const row = document.createElement('article');
+                row.className = 'snapshot-row';
+                const name = document.createElement('p');
+                name.textContent = [item.group, item.name, fmt(item.bytes) + ' bytes',
+                    item.active ? 'Active' : '', ...item.dependencies].filter(Boolean).join(' · ');
+                const remove = document.createElement('button');
+                remove.textContent = 'Delete';
+                remove.disabled = item.active || Boolean(item.dependencies.length);
+                remove.addEventListener('click', async () => {
+                    if (!window.confirm('Permanently delete ' + item.name + '?')) return;
+                    try {
+                        await api('DELETE', '/api/workspace/storage/' + item.group + '/' + encodeURIComponent(item.name));
+                        await showStorage();
+                        await loadWorkspace();
+                        await loadSessions();
+                        if (state.selectedSession) selectSession(state.selectedSession);
+                    } catch (error) { toolsStatus.textContent = error.message; }
+                });
+                row.append(name, remove);
+                target.append(row);
+            }
+        } catch (error) { toolsStatus.textContent = error.message; }
+    }
+    $('#list-storage').addEventListener('click', showStorage);
+    $('#workspace-backup-link').href = apiBase + '/api/workspace/backup';
+    $('#restore-backup-trigger').addEventListener('click', () => $('#restore-backup-input').click());
+    $('#restore-backup-input').addEventListener('change', async event => {
+        const file = event.target.files[0];
+        event.target.value = '';
+        if (!file || !window.confirm('Replace this workspace with the selected backup?')) return;
+        const body = new FormData();
+        body.append('backup', file);
+        try {
+            await api('POST', '/api/workspace/restore', body);
+            window.location.reload();
+        } catch (error) { toolsStatus.textContent = error.message; }
+    });
+
+    let reviewFiles = [];
+    const reviewOptions = Object.create(null);
+    const reviewDialog = $('#import-review-dialog');
+    const reviewStatus = $('#import-review-status');
+    function reviewChoice() {
+        const file = reviewFiles[Number($('#review-file').value)];
+        return reviewOptions[file.name] ||= { column_types: {} };
+    }
+
+    async function loadReview() {
+        const file = reviewFiles[Number($('#review-file').value)];
+        if (!file) return;
+        const body = new FormData();
+        body.append('file', file);
+        body.append('options', JSON.stringify(reviewOptions));
+        reviewStatus.textContent = 'Reading file…';
+        try {
+            const result = await api('POST', '/api/import/preview', body);
+            const current = reviewChoice();
+            optionsFor($('#review-sheet'), result.sheets.map(sheet => [sheet, sheet]));
+            $('#review-sheet-label').hidden = !result.sheets.length;
+            if (result.sheets.length) $('#review-sheet').value = current.sheet_name || result.sheets[0];
+            const column = $('#review-column').value;
+            optionsFor($('#review-column'), result.columns.map(name => [name, name]), 'Select a column');
+            if (result.columns.includes(column)) $('#review-column').value = column;
+            $('#review-type').value = current.column_types[$('#review-column').value] || '';
+            drawTable($('#import-before'), Object.keys(result.before[0] || {}), result.before);
+            drawTable($('#import-after'), result.columns, result.after);
+            reviewStatus.textContent = fmt(result.rows) + ' rows · ' + (result.warnings.join(' · ') || 'No cleaning warnings');
+        } catch (error) { reviewStatus.textContent = error.message; }
+    }
+    $('#review-import-trigger').addEventListener('click', () => $('#review-import-input').click());
+    $('#review-import-input').addEventListener('change', event => {
+        reviewFiles = [...event.target.files];
+        event.target.value = '';
+        if (!reviewFiles.length) return;
+        for (const key of Object.keys(reviewOptions)) delete reviewOptions[key];
+        optionsFor($('#review-file'), reviewFiles.map((file, index) => [String(index), file.name]));
+        reviewDialog.showModal();
+        loadReview();
+    });
+    $('#review-file').addEventListener('change', loadReview);
+    $('#review-sheet').addEventListener('change', () => {
+        const current = reviewChoice();
+        current.sheet_name = $('#review-sheet').value;
+        current.column_types = {};
+        loadReview();
+    });
+    $('#review-column').addEventListener('change', () => {
+        $('#review-type').value = reviewChoice().column_types[$('#review-column').value] || '';
+    });
+    $('#import-preview-form').addEventListener('submit', event => {
+        event.preventDefault();
+        const current = reviewChoice();
+        const column = $('#review-column').value;
+        const datatype = $('#review-type').value;
+        if (column && datatype) current.column_types[column] = datatype;
+        else delete current.column_types[column];
+        loadReview();
+    });
+    $('#apply-reviewed-import').addEventListener('click', () => {
+        reviewDialog.close();
+        importFiles(reviewFiles, reviewOptions);
     });
 
     (async function boot() {

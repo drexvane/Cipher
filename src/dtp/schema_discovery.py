@@ -280,7 +280,7 @@ def create_catalog_from_schema(schema: DatasetSchema) -> Catalog:
             dimensions[key] = Dimension(
                 key=key,
                 label=f"{label} ({grain.capitalize()})",
-                expr=f"date_trunc('{grain}', cast(\"{col}\" as TIMESTAMP))",
+                expr=f"date_trunc('{grain}', try_cast(\"{col}\" as TIMESTAMP))",
                 table=table,
             )
             time_grains.append(key)

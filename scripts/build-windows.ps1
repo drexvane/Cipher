@@ -1,6 +1,10 @@
 param(
     [string]$Python = "python",
-    [switch]$Zip
+    [switch]$Zip,
+    [switch]$Installer,
+    [string]$Compiler,
+    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [string]$Version
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,7 +18,20 @@ try {
         --add-data "$project/data/sample_datasets:data/sample_datasets" "$project/desktop.py"
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller could not build Cipher." }
     if ($Zip) {
-        Compress-Archive -LiteralPath "dist/Cipher" -DestinationPath "dist/Cipher-Windows.zip" -Force
+        $archive = if ($Version) { "dist/Cipher-$Version-Windows.zip" } else { "dist/Cipher-Windows.zip" }
+        Compress-Archive -LiteralPath "dist/Cipher" -DestinationPath $archive -Force
+    }
+    if ($Installer) {
+        if (-not $compiler) {
+            $compiler = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+        }
+        if (-not $compiler) {
+            $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+        }
+        if (-not (Test-Path -LiteralPath $compiler)) { throw "Install Inno Setup 6 before building the installer." }
+        $versionArgs = if ($Version) { @("/DAppVersion=$Version") } else { @() }
+        & $compiler @versionArgs "scripts/cipher-installer.iss"
+        if ($LASTEXITCODE -ne 0) { throw "Inno Setup could not build the installer." }
     }
 }
 finally {

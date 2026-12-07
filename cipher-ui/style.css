@@ -347,4 +347,10 @@ html[data-theme="dark"] [role="treeitem"]:focus-visible { outline-color: var(--f
 .snapshot-row { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
 .snapshot-row button { flex-shrink: 0; }
 #workspace-notice { font-size: .85rem; }
+.background-job { position: fixed; right: 1rem; bottom: 1rem; z-index: 8; display: flex; gap: .75rem;
+    align-items: center; color: CanvasText; background: Canvas; border: 1px solid currentColor;
+    border-radius: .5rem; padding: .6rem .8rem; }
+.background-job[hidden] { display: none; }
+#analysis-tools-dialog details, #import-review-dialog details { margin: .85rem 0; }
+#analysis-tools-dialog summary, #import-review-dialog summary { cursor: pointer; margin-bottom: .45rem; }
 [data-theme="dark"] .pipeline-dialog { color-scheme: dark; }
