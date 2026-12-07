@@ -110,7 +110,7 @@ def test_the_ungated_figure_is_only_ever_named_on_request():
 
 
 def test_a_question_naming_no_metric_reads_as_nothing():
-    for question in ("how many returns did we get?", "who is our biggest customer?",
+    for question in ("how many returns did we get?", "what is the number of returns?", "who is our biggest customer?",
                      "", "hello"):
         assert "metrics" not in read_keywords(question), question
 
@@ -162,6 +162,43 @@ def test_a_follow_up_patches_the_stub_s_plan_too(wh):
     assert second.ok
     assert second.plan.metrics == ["revenue"]
     assert second.plan.by == ["category"]
+
+
+def test_a_new_question_does_not_reuse_year_filters_or_limits(wh):
+    session = Session(wh, KeywordModel())
+    first = session.ask("top 1 categories by revenue in 2017")
+    assert first.ok and first.plan.limit == 1 and first.plan.date_from == "2017-01-01"
+    fresh = session.ask("profit by market")
+    assert fresh.ok and fresh.plan.by == ["market"]
+    assert not fresh.plan.date_from and not fresh.plan.date_to and not fresh.plan.limit
+
+
+def test_top_follow_up_reverses_an_ascending_rank_without_changing_the_metric(wh):
+    session = Session(wh, KeywordModel())
+    first = session.ask("worst products by profit")
+    assert first.ok and first.plan.order_by == "profit"
+    result = session.ask("top 2")
+    assert result.ok and result.plan.metrics == ["profit"]
+    assert result.plan.order_by == "-profit" and result.plan.limit == 2
+
+
+def test_over_time_follow_up_switches_a_ranking_to_a_chronological_trend(wh):
+    session = Session(wh, KeywordModel())
+    assert session.ask("top 1 categories by revenue").ok
+    trend = session.ask("over time")
+    assert trend.ok and trend.plan.metrics == ["revenue"]
+    assert trend.plan.grain == "month" and not trend.plan.by
+    assert not trend.plan.limit and not trend.plan.order_by
+
+
+@pytest.mark.parametrize("question", [
+    "revenue by market where invented column is West",
+    "revenue by market where market is Europe or market is LATAM",
+])
+def test_a_filter_the_stub_cannot_apply_refuses_instead_of_ignoring_it(question, wh):
+    answer = Session(wh, KeywordModel()).ask(question)
+    assert not answer.ok
+    assert "filter" in answer.refusal.message
 
 
 def test_naming_no_metric_is_still_a_decline_on_a_first_question(wh):

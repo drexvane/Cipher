@@ -21,6 +21,7 @@ else.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -470,23 +471,45 @@ class KeywordModel:
                 max_tokens: int = PLAN_TOKENS) -> Reply:
         if tools is None:
             return Reply(text="")          # the summary call: no sentence to offer
-        fields = read_keywords(user, catalog=self.catalog)
-        is_follow_up = user.strip().lower().startswith(
-            ("by ", "and by ", "now by ", "break down by ", "split by ", "where ", "top ", "bottom ", "in ", "for ")
-        ) or not user.lower().partition(" by ")[0].strip()
-        patching = self.FOLLOW_UP in system and bool(fields) and is_follow_up
-        if not fields.get("metrics") and not patching:
+        from .. import metrics as M
+
+        catalog = M.get_active_catalog() or self.catalog
+        fields = read_keywords(user, catalog=catalog)
+        text = user.strip().lower().rstrip("?.!")
+        patching = self.FOLLOW_UP in system and bool(fields) and _is_follow_up(text)
+        unresolved_filter = bool(re.search(r"\bwhere\b", text)) and not fields.get("where")
+        if unresolved_filter or (not fields.get("metrics") and not patching):
             from .tools import DECLINE_TAG
             suggs = []
-            if self.catalog and hasattr(self.catalog, "schema") and self.catalog.schema:
-                m_list = list(self.catalog.schema.measure_columns.keys())
-                d_list = self.catalog.schema.dimension_columns
+            if catalog and getattr(catalog, "schema", None):
+                m_list = list(catalog.schema.measure_columns)
+                d_list = catalog.schema.dimension_columns
                 if m_list and d_list:
                     suggs = [f"total {m_list[0]} by {d_list[0]}", f"top 5 {d_list[0]} by {m_list[0]}"]
             sugg_str = "; ".join(suggs[:3]) if suggs else "total quantity by item name; top 5 item name by quantity"
-            return Reply(text=(
-                f"{DECLINE_TAG}: I could not match that to this dataset. Try asking: {sugg_str}."
-            ))
+            detail = "could not match the filter to a dataset field" if unresolved_filter else "could not match that to this dataset"
+            return Reply(text=f"{DECLINE_TAG}: The keyless stub {detail}. "
+                              f"Try asking: {sugg_str}. A live provider can be configured with ANTHROPIC_API_KEY.")
+        if patching:
+            rank = _RANK_ONLY.fullmatch(text)
+            if rank:
+                previous = system.partition("The previous plan was:\n")[2].partition("\n")[0].strip()
+                previous_metrics = json.loads(previous).get("metrics", []) if previous else []
+                if previous_metrics:
+                    metric = previous_metrics[0]
+                    fields["order_by"] = metric if rank[1] in _ASCENDING else "-" + metric
+            if "by" in fields:
+                fields.setdefault("grain", None)
+            if "grain" in fields:
+                fields.setdefault("by", [])
+                fields.setdefault("order_by", None)
+                fields.setdefault("limit", None)
+        elif self.FOLLOW_UP in system:
+            # A complete keyword question starts a fresh plan in the same chat.
+            # Otherwise an old date, filter or limit silently changes its answer.
+            empty_fields = {"by": [], "grain": None, "date_from": None, "date_to": None,
+                            "where": {}, "order_by": None, "limit": None, "min_lines": 0}
+            fields = {**empty_fields, **fields}
         return plan_reply(**fields)
 
 
@@ -562,11 +585,20 @@ def _found(text: str, registry: dict[str, Any]) -> list[str]:
 # A trend word to the grain it asks for. Checked before `by`, because "monthly
 # revenue" is a time series and `by: [month]` is a bar chart of twelve bars.
 _GRAINS = (("month", ("monthly", "by month", "per month", "month over month",
-                      "each month", "over the months")),
+                      "each month", "over the months", "over time")),
            ("quarter", ("quarterly", "by quarter", "per quarter", "each quarter")),
            ("year", ("yearly", "annually", "by year", "per year", "each year",
                      "year over year")),
            ("day", ("daily", "by day", "per day", "each day")))
+
+_RANK_ONLY = re.compile(r"(top|best|worst|bottom|lowest|highest)\s+\w+")
+
+
+def _is_follow_up(text: str) -> bool:
+    return (text.startswith(("by ", "and by ", "now by ", "break down by ", "split by ",
+                             "where ", "in ", "for ", "and "))
+            or bool(_RANK_ONLY.fullmatch(text))
+            or any(text == word for _, words in _GRAINS for word in words))
 
 
 def read_keywords(question: str, catalog: Any = None) -> dict[str, Any]:
@@ -589,8 +621,10 @@ def read_keywords(question: str, catalog: Any = None) -> dict[str, Any]:
     time_grains = tuple(cat.drill_paths.get("time", P.TIME_GRAINS)) if cat else P.TIME_GRAINS
     grain = next((key for key, words in _GRAINS
                   if any(word in text for word in words)), None)
-    if grain and grain in time_grains:
-        fields["grain"] = grain
+    matching_grains = [key for key in time_grains if key == grain or key.endswith("_" + (grain or ""))]
+    if grain and matching_grains:
+        named_grain = next((key for key in matching_grains if key.removesuffix("_" + grain).replace("_", " ") in text), None)
+        fields["grain"] = named_grain or matching_grains[0]
     else:
         dimensions = _found(tail, dims_map) or _found(head, dims_map)
         if dimensions:
@@ -603,9 +637,7 @@ def read_keywords(question: str, catalog: Any = None) -> dict[str, Any]:
         if count:
             fields["limit"] = count
 
-    is_follow_up = raw_text.lower().startswith(
-        ("by ", "and by ", "now by ", "break down by ", "split by ", "where ", "in ", "for ")
-    ) or not raw_text.lower().partition(" by ")[0].strip()
+    is_follow_up = _is_follow_up(raw_text.lower())
 
     # Default metric resolution if dimensions or intent present but no explicit metric matched (and not a follow-up)
     if not fields.get("metrics") and not is_follow_up:
@@ -627,33 +659,33 @@ def read_keywords(question: str, catalog: Any = None) -> dict[str, Any]:
             elif not default_metric and "row_count" in metrics_map:
                 default_metric = "row_count"
 
-            has_dimension = bool(fields.get("by"))
-            has_intent = bool(ordinal) or any(w in text for w in ("top", "best", "worst", "highest", "lowest", "most", "show", "data", "summary", "breakdown", "overview", "what", "which", "list", "all"))
-            if default_metric and (has_dimension or has_intent):
-                fields["metrics"] = [default_metric]
+            overview = re.fullmatch(
+                r"(?:(?:show(?: me)?|display|give me)\s+)?(?:the\s+)?(?:data|dataset|overview|summary)",
+                raw_text, re.IGNORECASE,
+            )
+            if overview:
+                default_metric = "row_count" if "row_count" in metrics_map else default_metric
+                if default_metric:
+                    fields["metrics"] = [default_metric]
 
-    # Order by resolution: if "top" / "best" / "highest", default to descending sort
-    if any(word in text for word in ("top", "best", "highest", "most", "largest")) and fields.get("metrics"):
-        if "order_by" not in fields:
-            fields["order_by"] = "-" + fields["metrics"][0]
-        if "limit" not in fields:
-            fields["limit"] = 5
-    elif any(word in text for word in _ASCENDING) and fields.get("metrics"):
+    # The validator already defaults to descending for grouped questions.
+    if re.search(r"\b(?:" + "|".join(_ASCENDING) + r")\b", head if sep else text) and fields.get("metrics"):
         fields["order_by"] = fields["metrics"][0]
-        if "limit" not in fields:
-            fields["limit"] = 5
 
     # Where clause extraction: "where <dim> is/=/in <val>" supporting quotes or multi-word values
     where_match = re.search(
-        r"\bwhere\s+([\w\-]+)\s+(?:is|=|in)\s+(?:['\"]([^'\"]+)['\"]|([a-zA-Z0-9_\- ]+?))(?:\s+(?:and|or|by|limit|order)|$)",
+        r"\bwhere\s+([\w -]+?)\s+(?:is|=|in)\s+(?:['\"]([^'\"]+)['\"]|([\w -]+?))(?:\s+(?:and|or|by|limit|order)|$)",
         raw_text,
         re.IGNORECASE,
     )
     if where_match:
-        dim_cand = where_match.group(1).lower()
+        dim_cand = where_match.group(1).lower().replace("_", " ").strip()
         val_cand = (where_match.group(2) or where_match.group(3) or "").strip()
-        dim_key = next((k for k in dims_map if k.lower() == dim_cand or dims_map[k].label.lower() == dim_cand), None)
-        if dim_key and val_cand:
+        dim_key = next((k for k in dims_map if k.lower().replace("_", " ") == dim_cand
+                        or dims_map[k].label.lower() == dim_cand), None)
+        remaining = raw_text[where_match.end():]
+        extra_filter = re.search(r"\b(?:and|or)\s+[\w -]+?\s+(?:is|=|in)\s+", where_match.group(0) + remaining, re.I)
+        if dim_key and val_cand and not extra_filter:
             fields["where"] = {dim_key: [val_cand]}
 
     year = _YEAR.search(text)

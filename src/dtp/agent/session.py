@@ -99,6 +99,7 @@ class Answer:
     refusal: Refusal | None = None
     notes: tuple[str, ...] = ()
     model: str = ""
+    caption_text: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -112,6 +113,8 @@ class Answer:
         and which window produced the number - the only way a misread question is
         ever noticed.
         """
+        if self.caption_text is not None:
+            return self.caption_text
         return self.plan.describe() if self.plan is not None else ""
 
     def text(self) -> str:
@@ -145,8 +148,6 @@ class Session:
         self.wh = wh
         self.model = model
         self.snapshot = snapshot or wh.version_id
-        if getattr(wh, "catalog", None) is not None:
-            M.set_active_catalog(wh.catalog)
         self.plan: P.Plan | None = None
         self.answer: Answer | None = None
         self.log: list[Answer] = []
@@ -158,19 +159,19 @@ class Session:
 
     def use(self, wh: Warehouse, snapshot: str | None = None) -> None:
         """Point at another snapshot, clearing the plan if it is a different one."""
-        changed = (snapshot or wh.version_id) != self.snapshot
+        changed = wh is not self.wh or (snapshot or wh.version_id) != self.snapshot
         self.wh = wh
         self.snapshot = snapshot or wh.version_id
-        if getattr(wh, "catalog", None) is not None:
-            M.set_active_catalog(wh.catalog)
         if changed:
             self.reset()
 
     # --------------------------------------------------------------- the loop --
     def ask(self, question: str) -> Answer:
         """Answer one question, or explain why this platform will not."""
-        if getattr(self.wh, "catalog", None) is not None:
-            M.set_active_catalog(self.wh.catalog)
+        with M.catalog_context(getattr(self.wh, "catalog", None) or M.get_active_catalog()):
+            return self._ask(question)
+
+    def _ask(self, question: str) -> Answer:
         question = (question or "").strip()
         if not question:
             return self._refuse(question, Refusal(
@@ -231,6 +232,7 @@ class Session:
             tiles=_tiles(plan, totals, getattr(self.wh, "catalog", None)),
             summary=summary, computed=computed,
             verified=verified, withheld=withheld, model=self.model.name,
+            caption_text=plan.describe(),
             notes=tuple(plan.notes) + _tile_note(plan, frame))
         self.plan = plan
         self.answer = answer

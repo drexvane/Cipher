@@ -110,6 +110,7 @@ class Warehouse:
     _log_window: tuple[str, str] | None = None
     _local: threading.local = field(default_factory=threading.local, repr=False)
     catalog: Any = None
+    table_catalogs: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_df(cls, df: pd.DataFrame, name: str = "dataset") -> "Warehouse":
@@ -130,15 +131,15 @@ class Warehouse:
             version_id="memory", created_at="now", dtp_version="1.0",
             source_dir="memory", tables=[table_entry],
         )
-        return cls(manifest=manifest, con=con, path=Path("memory"), catalog=cat)
+        return cls(manifest=manifest, con=con, path=Path("memory"), catalog=cat, table_catalogs={name: cat})
 
     @classmethod
-    def from_tables(cls, tables: dict[str, pd.DataFrame]) -> "Warehouse":
+    def from_tables(cls, tables: dict[str, pd.DataFrame], catalogs: dict[str, Any] | None = None) -> "Warehouse":
         """Create an in-memory Warehouse session from a mapping of table_name -> DataFrame."""
         from .schema_discovery import discover_schema, create_catalog_from_schema
         con = duckdb.connect(":memory:")
         table_entries = []
-        primary_catalog = None
+        table_catalogs = dict(catalogs or {})
         for name, df in tables.items():
             df = _normalize_for_duckdb(df)
             con.execute(f"CREATE TABLE {_ident(name)} AS SELECT * FROM df")
@@ -149,15 +150,20 @@ class Warehouse:
                 content_hash="memory",
             )
             table_entries.append(table_entry)
-            if primary_catalog is None:
+            if name not in table_catalogs:
                 schema = discover_schema(df, table_name=name)
-                primary_catalog = create_catalog_from_schema(schema)
+                table_catalogs[name] = create_catalog_from_schema(schema)
 
         manifest = version_mod.Manifest(
             version_id="memory", created_at="now", dtp_version="1.0",
             source_dir="memory", tables=table_entries,
         )
-        return cls(manifest=manifest, con=con, path=Path("memory"), catalog=primary_catalog)
+        return cls(manifest=manifest, con=con, path=Path("memory"),
+                   catalog=table_catalogs.get(next(iter(tables), "")), table_catalogs=table_catalogs)
+
+    def select_table(self, table: str) -> None:
+        """Select the semantic catalog belonging to a mounted dataset table."""
+        self.catalog = self.table_catalogs[table]
 
     @property
     def version_id(self) -> str:

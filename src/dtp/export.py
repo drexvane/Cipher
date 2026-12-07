@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html
 import json
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Sequence
@@ -17,7 +18,7 @@ from typing import Any, Sequence
 import pandas as pd
 
 from . import drilldown
-from .warehouse import Warehouse
+from .warehouse import Warehouse, _ident
 
 
 @dataclass
@@ -44,68 +45,45 @@ def find_candidate_joins(wh: Warehouse, tables: Sequence[str] | None = None) -> 
 
     candidates: list[CandidateJoin] = []
 
-    # Cache sample values per table column
-    table_cols: dict[str, dict[str, set[Any]]] = {}
-    for t in table_names:
-        try:
-            df = wh.sql(f'SELECT * FROM "{t}" LIMIT 1000')
-            table_cols[t] = {}
-            for col in df.columns:
-                non_nulls = df[col].dropna()
-                if len(non_nulls) > 0:
-                    table_cols[t][col] = set(non_nulls.astype(str).str.lower().str.strip()[:200])
-        except Exception:
-            continue
+    samples: dict[str, dict[str, Counter[str]]] = {}
+    for table in table_names:
+        df = wh.sql(f"SELECT * FROM {_ident(table)} LIMIT 1000")
+        samples[table] = {
+            col: Counter(df[col].dropna().astype(str).head(200)) for col in df.columns
+        }
 
-    # Compare pairs
-    for i in range(len(table_names)):
-        for j in range(i + 1, len(table_names)):
-            t1, t2 = table_names[i], table_names[j]
-            cols1 = table_cols.get(t1, {})
-            cols2 = table_cols.get(t2, {})
+    def matching_names(left: str, right: str) -> bool:
+        left, right = left.lower().strip(), right.lower().strip()
+        return left == right or (
+            (left.endswith("_id") and right == "id") or (right.endswith("_id") and left == "id")
+        )
 
-            for c1, vals1 in cols1.items():
-                c1_clean = c1.lower().strip()
-                for c2, vals2 in cols2.items():
-                    c2_clean = c2.lower().strip()
-
-                    # Exact name match
-                    exact_name = c1_clean == c2_clean
-                    # ID pattern match (e.g. user_id <-> id or order_id <-> id)
-                    id_match = (
-                        (c1_clean.endswith("_id") and c2_clean == "id") or
-                        (c2_clean.endswith("_id") and c1_clean == "id") or
-                        (c1_clean.replace("_id", "") == c2_clean.replace("_id", "") and "id" in c1_clean)
+    for i, left in enumerate(table_names):
+        for right in table_names[i + 1:]:
+            for left_col, left_counts in samples[left].items():
+                for right_col, right_counts in samples[right].items():
+                    if not matching_names(left_col, right_col):
+                        continue
+                    shared = left_counts.keys() & right_counts.keys()
+                    if len(shared) < 2:
+                        continue
+                    overlap = len(shared) / min(len(left_counts), len(right_counts))
+                    if overlap < 0.25:
+                        continue
+                    many_to_many = (
+                        any(left_counts[key] > 1 for key in shared)
+                        and any(right_counts[key] > 1 for key in shared)
                     )
-
-                    if exact_name or id_match:
-                        # Check value intersection
-                        overlap = 0.0
-                        if vals1 and vals2:
-                            inter = len(vals1.intersection(vals2))
-                            min_len = min(len(vals1), len(vals2))
-                            overlap = (inter / min_len) if min_len > 0 else 0.0
-
-                        confidence = 0.95 if (exact_name and overlap > 0.3) else (0.8 if exact_name else 0.7)
-                        if overlap > 0.5:
-                            confidence = min(1.0, confidence + 0.1)
-
-                        reason = (
-                            f"Exact column match with {overlap*100:.0f}% sample value overlap"
-                            if exact_name
-                            else f"Identified entity key relation with {overlap*100:.0f}% value overlap"
-                        )
-                        candidates.append(
-                            CandidateJoin(
-                                table_a=t1,
-                                column_a=c1,
-                                table_b=t2,
-                                column_b=c2,
-                                confidence=round(confidence, 2),
-                                reason=reason,
-                                overlap_ratio=round(overlap, 2),
-                            )
-                        )
+                    confidence = 0.55 + 0.45 * overlap
+                    if many_to_many:
+                        confidence *= 0.8
+                    reason = f"{len(shared)} shared sample values ({overlap:.0%} of the smaller sample)"
+                    if many_to_many:
+                        reason += "; both sides repeat keys, so a join may multiply rows"
+                    candidates.append(CandidateJoin(
+                        table_a=left, column_a=left_col, table_b=right, column_b=right_col,
+                        confidence=round(confidence, 2), reason=reason, overlap_ratio=round(overlap, 2),
+                    ))
 
     # Sort candidates by confidence descending
     candidates.sort(key=lambda c: (c.confidence, c.overlap_ratio), reverse=True)

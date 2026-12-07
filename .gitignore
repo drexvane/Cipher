@@ -76,3 +76,6 @@ dataset/*.csv
 # Media
 *.mp4
 
+
+# Local Cipher workspaces and desktop bundles
+data/workspaces/

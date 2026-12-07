@@ -16,7 +16,7 @@ from __future__ import annotations
 import csv
 import io
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 from . import warehouse
-from .schema_discovery import DatasetSchema, discover_schema, create_catalog_from_schema
+from .schema_discovery import ID_PATTERN, DatasetSchema, discover_schema, create_catalog_from_schema
 
 # Values that represent missing data but frequently arrive as text.
 SENTINEL_NULLS = frozenset({
@@ -37,7 +37,21 @@ SENTINEL_NULLS = frozenset({
 
 
 # Patterns for formatted numbers (currency, percentage, comma separators)
-_CURRENCY_PATTERN = re.compile(r"^\s*[$€£¥₹₩]\s*[+-]?\d{1,3}(?:[,\s]\d{3})*(?:\.\d+)?\s*$|^\s*[+-]?\d{1,3}(?:[,\s]\d{3})*(?:\.\d+)?\s*[$€£¥₹₩]\s*$")
+_CURRENCY_NUMBER = r"(?:\d{1,3}(?:[, ]\d{3})+|\d+)(?:\.\d+)?"
+_CURRENCY_PATTERN = re.compile(
+    rf"^(?:[+-]?[$€£¥₹₩]\s*[+-]?{_CURRENCY_NUMBER}|[+-]?{_CURRENCY_NUMBER}\s*[$€£¥₹₩])$"
+)
+
+
+def _identifier_header(name: str) -> bool:
+    normalized = re.sub(r"[-\s]+", "_", str(name).strip())
+    return bool(ID_PATTERN.search(normalized) or re.search(r"(?:^|_)(?:sku|zip|zipcode|postcode|postal)(?:$|_)", normalized, re.I))
+
+
+def _identifier_dtypes(columns) -> dict[str, str]:
+    return {name: "string" for name in columns if _identifier_header(name)}
+
+
 _PERCENT_PATTERN = re.compile(r"^\s*[+-]?\d+(?:\.\d+)?\s*%\s*$")
 _COMMA_NUM_PATTERN = re.compile(r"^\s*[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?\s*$")
 
@@ -48,6 +62,7 @@ class CleaningSummary:
     sentinel_nulls_replaced: int = 0
     whitespace_cells_trimmed: int = 0
     numeric_coercions: dict[str, str] = field(default_factory=dict)
+    preserved_mixed_numbers: list[str] = field(default_factory=list)
     duplicate_rows: int = 0
     sanitized_columns: dict[str, str] = field(default_factory=dict)  # old -> new
 
@@ -171,10 +186,7 @@ def clean_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningSummary]:
     cleaned.columns = new_cols
     summary.sanitized_columns = renamed
 
-    # 2. Duplicate rows audit
-    summary.duplicate_rows = int(cleaned.duplicated().sum())
-
-    # 3. Clean object / string columns
+    # 2. Clean object / string columns
     for col in cleaned.columns:
         series = cleaned[col]
         if series.dtype == object or pd.api.types.is_string_dtype(series):
@@ -194,61 +206,40 @@ def clean_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningSummary]:
 
             cleaned[col] = series.map(clean_val)
 
-            # Check if this object column is a formatted numeric column
+            # Never coerce an identifier or discard nonempty values to make a measure.
+            if _identifier_header(col):
+                continue
             non_null = cleaned[col].dropna()
-            if len(non_null) > 0 and len(non_null) >= min(len(cleaned) * 0.3, 5):
-                str_sample = non_null.astype(str)
-                # Check currency
-                is_currency = str_sample.map(lambda s: bool(_CURRENCY_PATTERN.match(s)))
-                if is_currency.sum() / len(str_sample) >= 0.8:
-                    coerced = (
-                        str_sample
-                        .str.replace(r"[$€£¥₹₩,\s]", "", regex=True)
-                    )
-                    try:
-                        num_series = pd.to_numeric(coerced, errors="coerce")
-                        if num_series.notna().sum() / len(str_sample) >= 0.8:
-                            cleaned[col] = pd.to_numeric(
-                                cleaned[col].astype(str).str.replace(r"[$€£¥₹₩,\s]", "", regex=True),
-                                errors="coerce"
-                            )
-                            summary.numeric_coercions[col] = "Cleaned currency notation to float"
-                            continue
-                    except Exception:
-                        pass
+            if non_null.empty or len(non_null) < min(len(cleaned) * 0.3, 5):
+                continue
+            as_text = non_null.astype(str)
+            formats = (
+                (_CURRENCY_PATTERN, r"[$€£¥₹₩,\s]", "Cleaned currency notation to numeric"),
+                (_PERCENT_PATTERN, r"%", "Cleaned percentage notation to numeric"),
+                (_COMMA_NUM_PATTERN, r",", "Cleaned comma separators to numeric"),
+            )
+            for pattern, strip_pattern, note in formats:
+                formatted = as_text.str.fullmatch(pattern)
+                if formatted.mean() < 0.8:
+                    continue
+                allowed = formatted if pattern is _PERCENT_PATTERN else (
+                    formatted | as_text.str.fullmatch(r"[+-]?\d+(?:\.\d+)?")
+                )
+                if not allowed.all():
+                    summary.preserved_mixed_numbers.append(col)
+                    break
+                numeric = pd.to_numeric(
+                    cleaned[col].astype("string").str.replace(strip_pattern, "", regex=True),
+                    errors="coerce",
+                )
+                if numeric.notna().sum() == len(non_null):
+                    cleaned[col] = numeric
+                    summary.numeric_coercions[col] = note
+                else:
+                    summary.preserved_mixed_numbers.append(col)
+                break
 
-                # Check percentage
-                is_pct = str_sample.map(lambda s: bool(_PERCENT_PATTERN.match(s)))
-                if is_pct.sum() / len(str_sample) >= 0.8:
-                    coerced = str_sample.str.replace("%", "", regex=False).str.strip()
-                    try:
-                        num_series = pd.to_numeric(coerced, errors="coerce")
-                        if num_series.notna().sum() / len(str_sample) >= 0.8:
-                            cleaned[col] = pd.to_numeric(
-                                cleaned[col].astype(str).str.replace("%", "", regex=False).str.strip(),
-                                errors="coerce"
-                            )
-                            summary.numeric_coercions[col] = "Cleaned percentage notation to float"
-                            continue
-                    except Exception:
-                        pass
-
-                # Check comma-separated integers or floats
-                is_comma_num = str_sample.map(lambda s: bool(_COMMA_NUM_PATTERN.match(s)))
-                if is_comma_num.sum() / len(str_sample) >= 0.8:
-                    coerced = str_sample.str.replace(",", "", regex=False).str.strip()
-                    try:
-                        num_series = pd.to_numeric(coerced, errors="coerce")
-                        if num_series.notna().sum() / len(str_sample) >= 0.8:
-                            cleaned[col] = pd.to_numeric(
-                                cleaned[col].astype(str).str.replace(",", "", regex=False).str.strip(),
-                                errors="coerce"
-                            )
-                            summary.numeric_coercions[col] = "Cleaned comma thousand-separators to numeric"
-                            continue
-                    except Exception:
-                        pass
-
+    summary.duplicate_rows = int(cleaned.duplicated().sum())
     return cleaned, summary
 
 
@@ -334,7 +325,12 @@ def ingest_tabular(
         if suffix in (".xlsx", ".xls"):
             # Excel
             try:
-                raw_df = pd.read_excel(source, sheet_name=sheet_name or 0, na_filter=False)
+                excel_source = io.BytesIO(source) if isinstance(source, bytes) else source
+                with pd.ExcelFile(excel_source) as workbook:
+                    sheet = sheet_name if sheet_name is not None else 0
+                    columns = pd.read_excel(workbook, sheet_name=sheet, nrows=0).columns
+                    raw_df = pd.read_excel(workbook, sheet_name=sheet, na_filter=False,
+                                           dtype=_identifier_dtypes(columns))
             except Exception as exc:
                 raise ValueError(f"Failed to read Excel workbook {filename}: {exc}") from exc
         else:
@@ -363,13 +359,10 @@ def ingest_tabular(
             warnings.extend(delim_warns)
 
             try:
-                raw_df = pd.read_csv(
-                    io.BytesIO(raw_bytes),
-                    sep=delimiter,
-                    encoding=encoding,
-                    encoding_errors="replace",
-                    low_memory=False,
-                )
+                options = {"sep": delimiter, "encoding": encoding, "encoding_errors": "replace"}
+                columns = pd.read_csv(io.BytesIO(raw_bytes), nrows=0, **options).columns
+                raw_df = pd.read_csv(io.BytesIO(raw_bytes), **options, low_memory=False,
+                                     dtype=_identifier_dtypes(columns))
             except Exception as exc:
                 raise ValueError(f"Failed to parse delimited file {filename}: {exc}") from exc
 
@@ -382,6 +375,8 @@ def ingest_tabular(
     if cleaning.numeric_coercions:
         for c, note in cleaning.numeric_coercions.items():
             warnings.append(f"Column '{c}': {note}")
+    for column in cleaning.preserved_mixed_numbers:
+        warnings.append(f"Column '{column}' was kept as text because some values are not numeric")
     if cleaning.duplicate_rows > 0:
         warnings.append(f"Dataset contains {cleaning.duplicate_rows} duplicate rows")
 
@@ -404,9 +399,9 @@ def ingest_tabular(
     wh = warehouse.Warehouse.from_df(cleaned_df, name=table_name)
     # Ensure catalog is explicitly assigned
     wh.catalog = catalog
-    # Attach profile and schema to warehouse instance
+    wh.table_catalogs[table_name] = catalog
+    # Attach profile without shadowing Warehouse.schema().
     wh.profile = profile  # type: ignore[attr-defined]
-    wh.schema = schema    # type: ignore[attr-defined]
 
     return IngestionResult(
         warehouse=wh,
@@ -453,15 +448,19 @@ def ingest_multiple_tabular(
             tbl_name = f"{base_name}_{idx}"
             idx += 1
         res.table_name = tbl_name
+        if res.schema.table_name != tbl_name:
+            res.schema = replace(res.schema, table_name=tbl_name)
+            res.profile = replace(res.profile, table_name=tbl_name)
         results[tbl_name] = res
         tables_dict[tbl_name] = res.df
 
     # Mount unified multi-table DuckDB warehouse
-    multi_wh = warehouse.Warehouse.from_tables(tables_dict)
+    catalogs = {name: create_catalog_from_schema(result.schema) for name, result in results.items()}
+    multi_wh = warehouse.Warehouse.from_tables(tables_dict, catalogs=catalogs)
 
     # Primary table is the one with the most records
     primary_table = max(results.keys(), key=lambda k: len(results[k].df))
-    multi_wh.catalog = results[primary_table].warehouse.catalog
+    multi_wh.select_table(primary_table)
 
     # Discover candidate cross-dataset joins
     from .export import find_candidate_joins

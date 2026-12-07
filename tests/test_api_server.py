@@ -13,15 +13,20 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from dtp.api.server import app, state
+from dtp.api.server import app
 
-client = TestClient(app)
+client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000))
 SAMPLE_CSV = Path(__file__).resolve().parents[1] / "data" / "sample_datasets" / "ecommerce_orders.csv"
 EDUCATION_CSV = Path(__file__).resolve().parents[1] / "data" / "sample_datasets" / "education_students.csv"
 
 
 @pytest.fixture(autouse=True)
-def clean_catalog():
+def clean_catalog(tmp_path, monkeypatch):
+    monkeypatch.setenv("CIPHER_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setenv("DTP_AGENT_PROVIDER", "keyword")
+    monkeypatch.delenv("CIPHER_WORKSPACE_USERS", raising=False)
+    client.cookies.clear()
+    assert client.get("/").status_code == 200
     yield
     from dtp import metrics as M
     M.set_active_catalog(None)
@@ -108,7 +113,7 @@ def test_api_upload_csv_dataset_persists_to_workspace():
 
 def test_api_export_endpoints_after_query():
     # Execute query first
-    client.post("/api/ask", json={"question": "total failures by school"})
+    client.post("/api/ask", json={"question": "total failed logins by department"})
 
     # Markdown report export
     md_res = client.get("/api/export/markdown")
@@ -135,16 +140,15 @@ def test_api_workspace_tree_and_text_file_preview():
     assert tree[0]["path"] == "."
     assert tree[0]["children"]
     root_children = tree[0]["children"]
-    first_file_index = next(index for index, item in enumerate(root_children) if item["type"] == "file")
-    assert all(item["type"] == "directory" for item in root_children[:first_file_index])
-
-    file_response = client.get("/api/workspace/file", params={"path": "pyproject.toml"})
+    assert {entry["name"] for entry in root_children} == {"Sample datasets", "Uploads"}
+    path = "data/sample_datasets/ecommerce_orders.csv"
+    file_response = client.get("/api/workspace/file", params={"path": path})
     assert file_response.status_code == 200
     file_data = file_response.json()
-    assert file_data["path"] == "pyproject.toml"
-    assert file_data["extension"] == ".toml"
+    assert file_data["path"] == path
+    assert file_data["extension"] == ".csv"
     assert file_data["lines_count"] > 0
-    assert "project" in file_data["content"]
+    assert file_data["is_tabular"] is True
 
 
 def test_api_workspace_file_rejects_missing_and_outside_paths():
@@ -159,3 +163,182 @@ def test_api_reset_session():
     response = client.post("/api/reset")
     assert response.status_code == 200
     assert response.json()["ok"] is True
+
+
+def test_validation_and_snapshot_follow_the_selected_file():
+    upload = {"files": ("custom.csv", b"department,amount\nWest,10\nEast,20\n", "text/csv")}
+    assert client.post("/api/upload", files=upload).json()["validation_status"] == "unvalidated"
+    assert client.get("/api/pipeline/validation").json()["ok"] is None
+    result = client.post("/api/pipeline/run", json={}).json()
+    assert result["ok"] is True
+    assert result["sources"] == ["data/raw/custom.csv"]
+    status = client.get("/api/status").json()
+    assert status["snapshot_id"] == result["version_id"]
+    assert status["row_count"] == 2
+    assert status["validation_status"] == "passed"
+
+    invalid = {"files": ("invalid.csv", b"department,amount\nWest,\nEast,\n", "text/csv")}
+    assert client.post("/api/upload", files=invalid).status_code == 200
+    failed = client.post("/api/pipeline/run", json={}).json()
+    assert failed["ok"] is False
+    assert failed["sources"] == ["data/raw/invalid.csv"]
+    assert failed["version_id"] is None
+    assert failed["run_id"] != result["run_id"]
+
+
+def test_upload_rejection_and_filename_collision():
+    good = {"files": ("orders.csv", b"region,amount\nEast,20\n", "text/csv")}
+    first = client.post("/api/upload", files=good).json()
+    second = client.post("/api/upload", files=good).json()
+    assert first["file_path"] != second["file_path"]
+    bad = [
+        ("files", ("new.csv", b"region,amount\nWest,18\n", "text/csv")),
+        ("files", ("bad.csv", b"", "text/csv")),
+    ]
+    assert client.post("/api/upload", files=bad).status_code == 400
+    assert client.get("/api/status").json()["file_path"] == second["file_path"]
+    assert client.get("/api/workspace/file", params={"path": "data/raw/new.csv"}).status_code == 404
+
+
+def test_session_ids_and_exports_remain_bound_to_selected_answer():
+    first = client.post("/api/ask", json={"question": "total failed logins by department"}).json()
+    assert first["ok"] is True
+    assert first["primary_chart"] == first["figure"]
+    assert "studio_kpis" not in first
+    first_csv = client.get("/api/export/csv", params={"answer_id": first["id"]}).content
+    assert client.post("/api/sessions/new").status_code == 200
+    second = client.post("/api/ask", json={"question": "average risk score by department"}).json()
+    assert second["ok"] is True
+    assert first["conversation_id"] != second["conversation_id"]
+    assert client.get("/api/export/csv", params={"answer_id": first["id"]}).content == first_csv
+    assert client.delete(f"/api/sessions/{first['id']}").status_code == 200
+    third = client.post(
+        "/api/ask",
+        json={"question": "total failed logins by department", "conversation_id": second["conversation_id"]},
+    ).json()
+    assert third["id"] not in {first["id"], second["id"]}
+    assert third["conversation_id"] == second["conversation_id"]
+    assert client.get("/api/export/csv", params={"answer_id": first["id"]}).status_code == 404
+
+
+def test_grouped_average_and_overall_average_use_the_same_plan():
+    data = b"region,amount\nEast,10\nEast,20\nWest,90\n"
+    assert client.post("/api/upload", files={"files": ("amounts.csv", data, "text/csv")}).status_code == 200
+    answer = client.post("/api/ask", json={"question": "average amount by region"}).json()
+    assert answer["ok"] is True
+    assert sorted(record["avg_amount"] for record in answer["records"]) == [15, 90]
+    assert answer["tiles"][0]["value"] == "$40.00"
+    assert answer["primary_chart"] == answer["figure"]
+
+
+def test_restart_restores_snapshot_history_reports_and_theme():
+    from dtp.api import server
+
+    content = b"region,amount\nEast,10\nEast,20\nWest,90\n"
+    response = client.post("/api/upload", files={"files": ("history.csv", content, "text/csv")})
+    assert response.status_code == 200
+    snapshot = client.post("/api/pipeline/run", json={}).json()["version_id"]
+    answer = client.post("/api/ask", json={"question": "total amount by region"}).json()
+    assert answer["ok"]
+    exported = client.get("/api/export/csv", params={"answer_id": answer["id"]}).content
+    assert client.put("/api/preferences", json={"theme": "dark"}).status_code == 200
+
+    server._workspaces.clear()
+    assert client.get("/api/preferences").json() == {"theme": "dark"}
+    status = client.get("/api/status?compact=true").json()
+    assert status["snapshot_id"] == snapshot
+    assert status["conversation_id"] == answer["conversation_id"]
+    assert client.get("/api/export/csv", params={"answer_id": answer["id"]}).content == exported
+    continued = client.post("/api/ask", json={
+        "conversation_id": answer["conversation_id"], "question": "top 1",
+    }).json()
+    assert continued["ok"]
+    assert continued["conversation_id"] == answer["conversation_id"]
+    assert continued["plan"]["metrics"] == answer["plan"]["metrics"]
+    assert continued["plan"]["limit"] == 1
+
+    client.post("/api/reset")
+    server._workspaces.clear()
+    assert client.get("/api/sessions").json()["sessions"] == []
+    assert client.get("/api/export/csv", params={"answer_id": answer["id"]}).status_code == 404
+
+
+def test_snapshot_reopens_its_own_rows_after_loading_another_dataset():
+    first = {"files": ("one.csv", b"region,amount\nEast,10\nWest,99\n", "text/csv")}
+    second = {"files": ("two.csv", b"region,amount\nNorth,80\nSouth,70\n", "text/csv")}
+    assert client.post("/api/upload", files=first).status_code == 200
+    snapshot = client.post("/api/pipeline/run", json={}).json()["version_id"]
+    assert client.post("/api/upload", files=second).status_code == 200
+    listed = client.get("/api/snapshots").json()["snapshots"]
+    assert listed[0]["id"] == snapshot and not listed[0]["active"]
+    assert client.post(f"/api/snapshots/{snapshot}/open").status_code == 200
+    rows = client.get("/api/table/data", params={"sort_col": "amount", "sort_dir": "desc"}).json()["rows"]
+    assert [row["amount"] for row in rows] == [99, 10]
+    assert client.get("/api/snapshots").json()["snapshots"][0]["active"]
+
+
+def test_table_paging_and_search_treat_percent_as_literal():
+    upload = {"files": ("labels.csv", b"label,amount\n50% gain,10\nNo change,8\n25% loss,5\n", "text/csv")}
+    assert client.post("/api/upload", files=upload).status_code == 200
+    params = {"search": "%", "page_size": 1, "page": 2, "sort_col": "amount", "sort_dir": "desc"}
+    result = client.get("/api/table/data", params=params).json()
+    assert result["total_rows"] == result["total_pages"] == 2
+    assert result["rows"] == [{"label": "25% loss", "amount": 5}]
+    assert client.get("/api/table/data", params={"table_name": "missing"}).status_code == 404
+
+
+def test_multifile_analysis_follows_selected_table_across_snapshots_and_restart():
+    from dtp.api import server
+
+    files = [
+        ("files", ("orders-east.csv", b"region,amount\nEast,10\nWest,20\nNorth,30\n", "text/csv")),
+        ("files", ("orders east.csv", b"region,expense\nEast,100\nWest,200\n", "text/csv")),
+    ]
+    uploaded = client.post("/api/upload", files=files).json()
+    assert uploaded["table_name"] == "orders_east"
+    first = client.post("/api/ask", json={"question": "total amount by region"}).json()
+    assert first["ok"] and sum(row["sum_amount"] for row in first["records"]) == 60
+
+    picked = client.put("/api/table/active", json={"table_name": "orders_east_2"}).json()
+    assert picked["file_path"] == "data/raw/orders east.csv"
+    assert picked["profile"]["active_rows"] == 2
+    assert client.post("/api/ask", json={
+        "conversation_id": first["conversation_id"], "question": "top 1",
+    }).status_code == 409
+    answer = client.post("/api/ask", json={"question": "total expense by region"}).json()
+    assert answer["ok"], answer
+    assert sum(row["sum_expense"] for row in answer["records"]) == 300
+
+    snapshot = client.post("/api/pipeline/run", json={}).json()["version_id"]
+    assert client.get("/api/status?compact=true").json()["table_name"] == "orders_east_2"
+    server._workspaces.clear()
+    restored = client.get("/api/status?compact=true").json()
+    assert restored["table_name"] == "orders_east_2" and restored["snapshot_id"] == snapshot
+    answer = client.post("/api/ask", json={"question": "total expense by region"}).json()
+    assert answer["ok"] and sum(row["sum_expense"] for row in answer["records"]) == 300
+    structured = client.get("/api/export/json", params={"answer_id": answer["id"]}).json()
+    assert structured["records"] == answer["records"]
+    assert structured["table_name"] == "orders_east_2" and structured["snapshot_id"] == snapshot
+
+
+def test_shared_workspaces_require_authentication_and_isolate_data(monkeypatch):
+    monkeypatch.setenv("CIPHER_WORKSPACE_USERS", '{"one":"one-password","two":"two-password"}')
+    with TestClient(app, base_url="https://cipher.example") as shared:
+        assert shared.get("/").status_code == 401
+        one = ("one", "one-password")
+        two = ("two", "two-password")
+        assert shared.get("/", auth=one).status_code == 200
+        query = {"question": "total failed logins by department"}
+        answer = shared.post("/api/ask", json=query, auth=one).json()
+        assert answer["ok"] is True
+        params = {"answer_id": answer["id"]}
+        assert shared.get("/api/export/csv", params=params, auth=two).status_code == 404
+        assert shared.post("/api/reset", auth=two).status_code == 200
+        assert shared.get("/api/export/csv", params=params, auth=one).status_code == 200
+        upload = {"files": ("private.csv", b"region,amount\nEast,20\n", "text/csv")}
+        stored = shared.post("/api/upload", files=upload, auth=one).json()
+        path = stored["file_path"]
+        assert shared.get("/api/workspace/file", params={"path": path}, auth=one).status_code == 200
+        assert shared.get("/api/workspace/file", params={"path": path}, auth=two).status_code == 404
+        assert shared.get("/api/status", auth=two).json()["file_path"] != path
+        assert shared.get("/api/sessions", auth=two).json()["sessions"] == []

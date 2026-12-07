@@ -23,9 +23,11 @@ dependencies = [
 # `st.dataframe`). `dashboard/app.py` uses both, and on an older Streamlit they
 # raise rather than degrade - the old spelling, `use_container_width`, is removed
 # after 2025-12-31, so there is no floor that satisfies both.
-dashboard = ["plotly>=6.0", "streamlit>=1.51", "Jinja2>=3.1"]
+dashboard = ["plotly>=6.0", "streamlit>=1.51", "Jinja2>=3.1", "tabulate>=0.9"]
 agent = ["anthropic>=1.0"]
-dev = ["pytest>=8.0"]
+api = ["fastapi>=0.115", "uvicorn>=0.30", "python-multipart>=0.0.18", "plotly>=6.0", "Jinja2>=3.1", "tabulate>=0.9"]
+desktop = ["pywebview>=6.0; sys_platform == 'win32'", "pyinstaller>=6.12; sys_platform == 'win32'"]
+dev = ["pytest>=8.0", "httpx>=0.27"]
 
 [project.scripts]
 dtp = "dtp.cli:main"

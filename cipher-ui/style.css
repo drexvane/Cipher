@@ -314,3 +314,37 @@ html[data-theme="dark"] [role="treeitem"]:focus-visible { outline-color: var(--f
 .menu-popover .theme-option:hover { color: var(--ink); background: var(--canvas-light); }
 .menu-popover .theme-option[aria-pressed="true"] { color: var(--cream); background: var(--ink); }
 .settings-section-label { margin-top: 10px !important; padding-top: 10px; border-top: 1px solid var(--line-light); }
+
+.answer-evidence { font-size: .8rem; line-height: 1.55; overflow: auto; }
+.answer-evidence nav { display: flex; flex-wrap: wrap; gap: 1rem; margin-top: .75rem; }
+.answer-evidence a { color: inherit; text-decoration: underline; }
+.answer-evidence table { border-collapse: collapse; min-width: 100%; margin: .5rem 0; }
+.answer-evidence th, .answer-evidence td { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid currentColor; }
+.pipeline-dialog { max-width: min(42rem, 90vw); max-height: 80vh; padding: 1.25rem; }
+.pipeline-dialog::backdrop { background: rgba(0, 0, 0, .55); }
+.pipeline-dialog form { float: right; }
+.workspace-search { box-sizing: border-box; width: 100%; margin: .5rem 0; }
+.workspace-tools, .question-suggestions, .data-controls { display: flex; flex-wrap: wrap; gap: .5rem; }
+.workspace-tools { margin-bottom: .75rem; }
+.question-suggestions { margin: .75rem 0; }
+.workspace-tools button, .question-suggestions button, .data-dialog button, #library-list-sidebar button {
+    color: inherit; background: transparent; border: 1px solid currentColor; border-radius: .4rem;
+    padding: .35rem .6rem; cursor: pointer;
+}
+.data-dialog button:disabled { opacity: .55; cursor: default; }
+.data-dialog { width: min(76rem, 90vw); }
+.data-dialog form.data-controls { float: none; align-items: end; }
+.data-controls label { display: grid; gap: .25rem; }
+.data-controls select, .data-controls input, .workspace-search {
+    color: inherit; background: transparent; border: 1px solid currentColor; border-radius: .4rem; padding: .35rem;
+}
+.data-dialog .table-scroll { max-height: 45vh; overflow: auto; margin: .75rem 0; }
+.data-dialog table { border-collapse: collapse; width: max-content; min-width: 100%; }
+.data-dialog th, .data-dialog td { padding: .4rem .6rem; text-align: left; white-space: nowrap; border-bottom: 1px solid currentColor; }
+.data-dialog th button { text-align: left; border: 0; padding: 0; font-weight: inherit; }
+.data-dialog th[aria-sort="ascending"] button::after { content: " ↑"; }
+.data-dialog th[aria-sort="descending"] button::after { content: " ↓"; }
+.snapshot-row { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
+.snapshot-row button { flex-shrink: 0; }
+#workspace-notice { font-size: .85rem; }
+[data-theme="dark"] .pipeline-dialog { color-scheme: dark; }

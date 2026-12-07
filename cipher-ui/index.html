@@ -5,10 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#ffc539">
     <title>Cipher</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&display=swap" rel="stylesheet">
-    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+    <script defer src="plotly.min.js"></script>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -18,7 +15,7 @@
                 <a class="wordmark" href="#sessions" aria-label="Cipher home">
                     <span>CIPHER</span>
                 </a>
-                <p class="project-path">~/workspace</p>
+                <p class="project-path" id="status-text" role="status">Opening workspace…</p>
             </div>
 
             <nav class="sidebar-tabs" aria-label="Sidebar sections">
@@ -30,12 +27,19 @@
             <div class="sidebar-content">
                 <section class="sidebar-view active" id="sidebar-sessions-view" aria-label="Recent agent sessions">
                     <div class="side-label-row"><span>SESSIONS</span><span class="session-total" id="session-count">0</span></div>
+                    <label class="sr-only" for="session-search">Search sessions</label>
+                    <input class="workspace-search" id="session-search" type="search" placeholder="Search sessions">
                     <div id="session-list" class="session-list" aria-live="polite"></div>
                 </section>
 
                 <section class="sidebar-view" id="sidebar-workspace-view" aria-label="Workspace files" hidden>
                     <div class="side-label-row"><span>WORKSPACE</span><span class="workspace-status" id="tree-status-sidebar"></span></div>
                     <p class="workspace-hint">Open files in the editor. Expand folders to browse your workspace.</p>
+                    <div class="workspace-tools">
+                        <button type="button" id="browse-data-button">Browse data</button>
+                        <button type="button" id="snapshots-button">Snapshots</button>
+                        <button type="button" id="validate-data-button">Validate dataset</button>
+                    </div>
                     <div id="workspace-tree-sidebar" class="workspace-tree-sidebar" role="tree" aria-label="Cipher workspace files"></div>
                 </section>
 
@@ -48,7 +52,7 @@
             <div class="sidecar-bottom">
                 <label class="side-action" for="file-upload-input" style="display: flex; align-items: center; justify-content: center; cursor: pointer;">
                     <span aria-hidden="true">↑</span> IMPORT
-                    <input id="file-upload-input" type="file" multiple accept=".csv,.tsv,.xlsx,.xls,.json" hidden>
+                    <input id="file-upload-input" type="file" multiple accept=".csv,.tsv,.xlsx" hidden>
                 </label>
                 <button class="side-action side-action-primary" type="button" id="new-session-button"><span aria-hidden="true">+</span> NEW SESSION</button>
             </div>
@@ -92,6 +96,8 @@
                     <div class="session-copy">
                         <h1 id="sessions-heading">What would you like to know?</h1>
                         <p class="agent-response" id="session-context" hidden></p>
+                        <p role="status" id="workspace-notice" hidden></p>
+                        <div id="question-suggestions" class="question-suggestions" aria-label="Suggested questions"></div>
                     </div>
 
                     <section class="analysis-drawer hidden" id="analysis-grid" aria-label="Analysis details">
@@ -100,12 +106,13 @@
                         <div class="plot-wrap" id="plot-wrap"><div id="main-plot" class="plot"></div><p class="plot-caption" id="plot-caption"></p></div>
                         <div class="result-copy"><p id="answer-summary"></p><span id="answer-model"></span></div>
                         <pre id="plan-output" hidden></pre>
+                        <div id="answer-evidence" class="answer-evidence"></div>
                         <div class="takeaways" id="takeaways-card"></div>
                     </section>
 
                     <form class="prompt-bar" id="prompt-form">
                         <label class="sr-only" for="prompt-input">Ask a question about your active dataset</label>
-                        <input id="prompt-input" type="text" autocomplete="off" placeholder="Ask Cipher about this session">
+                        <input id="prompt-input" type="text" maxlength="2000" autocomplete="off" placeholder="Ask Cipher about this session">
                         <button class="prompt-send" type="submit" aria-label="Run analysis">
                             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                 <path d="M22 2L11 13"></path>
@@ -115,6 +122,50 @@
                     </form>
                 </div>
             </section>
+
+            <dialog id="pipeline-dialog" class="pipeline-dialog">
+                <form method="dialog"><button type="submit">Close</button></form>
+                <h2>Data validation</h2>
+                <p id="pipeline-outcome"></p>
+                <ul id="pipeline-checks"></ul>
+            </dialog>
+
+            <dialog id="data-dialog" class="pipeline-dialog data-dialog" aria-labelledby="data-heading">
+                <form method="dialog"><button type="submit">Close</button></form>
+                <h2 id="data-heading">Browse data</h2>
+                <form id="data-search-form" class="data-controls">
+                    <label>Table <select id="data-table-select"></select></label>
+                    <label>Find rows <input id="data-search" type="search" maxlength="200"></label>
+                    <button type="submit">Search</button>
+                    <button type="button" id="analyze-table">Analyze this table</button>
+                </form>
+                <p id="data-state" role="status"></p>
+                <div id="data-results" class="table-scroll"></div>
+                <div class="data-controls">
+                    <button type="button" id="data-prev">Previous</button>
+                    <button type="button" id="data-next">Next</button>
+                </div>
+                <details>
+                    <summary>Column dictionary</summary>
+                    <div id="data-dictionary" class="table-scroll"></div>
+                </details>
+                <details id="dataset-relationships" hidden>
+                    <summary>Possible relationships</summary>
+                    <p>Compare these fields before combining tables.</p>
+                    <ul id="dataset-relationship-list"></ul>
+                </details>
+                <details id="dataset-import-notes" hidden>
+                    <summary>Import notes</summary>
+                    <ul id="dataset-import-note-list"></ul>
+                </details>
+            </dialog>
+
+            <dialog id="snapshots-dialog" class="pipeline-dialog data-dialog" aria-labelledby="snapshots-heading">
+                <form method="dialog"><button type="submit">Close</button></form>
+                <h2 id="snapshots-heading">Saved snapshots</h2>
+                <p id="snapshots-state" role="status"></p>
+                <div id="snapshots-list"></div>
+            </dialog>
 
             <section class="workspace-editor" id="workspace-editor" aria-label="Workspace editor" hidden>
                 <div class="editor-tabstrip" id="editor-tabstrip" role="tablist" aria-label="Open workspace files"></div>
@@ -127,6 +178,7 @@
             </section>
         </main>
     </div>
-    <script src="app.js"></script>
+    <script defer src="config.js"></script>
+    <script defer src="app.js"></script>
 </body>
 </html>

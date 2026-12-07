@@ -286,7 +286,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
         else:
             model = agent_client.select_model(catalog=getattr(wh, "catalog", None), model=args.model)
             if isinstance(model, agent_client.KeywordModel):
-                print("no live provider configured, so this is the keyless stub:")
+                reason = "no live provider configured" if agent_client.api_key() else "no ANTHROPIC_API_KEY found and no other live provider configured"
+                print(reason + ", so this is the keyless stub:")
                 print("it matches registry keys against your words and declines the rest.")
                 print("Copy .env.example to .env for a configured provider.\n")
         session = Session(wh, model)

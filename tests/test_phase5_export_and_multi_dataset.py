@@ -86,25 +86,25 @@ def test_dataframe_export_csv_and_json():
 def test_multi_table_ingestion_and_duckdb_mount():
     # Ingest two real tabular datasets
     csv1_path = Path("data/sample_datasets/ecommerce_orders.csv")
-    csv2_path = Path("data/_synthetic/sales_orders.csv")
+    csv2_path = Path("data/sample_datasets/education_students.csv")
 
     sources = [
         (csv1_path.read_bytes(), "ecommerce_orders.csv"),
-        (csv2_path.read_bytes(), "sales_orders.csv"),
+        (csv2_path.read_bytes(), "education_students.csv"),
     ]
 
     multi_res = ingest.ingest_multiple_tabular(sources)
 
     assert len(multi_res.tables) == 2
     assert "ecommerce_orders" in multi_res.tables
-    assert "sales_orders" in multi_res.tables
+    assert "education_students" in multi_res.tables
 
     # Both tables must be queryable in DuckDB
     wh = multi_res.warehouse
     df1 = wh.sql("SELECT count(*) AS n FROM ecommerce_orders")
     assert df1.iat[0, 0] > 0
 
-    df2 = wh.sql("SELECT count(*) AS n FROM sales_orders")
+    df2 = wh.sql("SELECT count(*) AS n FROM education_students")
     assert df2.iat[0, 0] > 0
 
 
@@ -135,6 +135,16 @@ def test_candidate_join_discovery_between_tables():
     assert "customer_id" in top_join.column_b
     assert top_join.confidence >= 0.8
     assert top_join.overlap_ratio >= 0.7
+
+
+def test_relationship_hints_require_shared_values_and_flag_many_to_many():
+    wh = Warehouse.from_tables({
+        "left_table": pd.DataFrame({"customer_id": ["A", "A", "B"], "unrelated_code": ["X", "Y", "Z"]}),
+        "right_table": pd.DataFrame({"customer_id": ["A", "B", "B"], "unrelated_code": ["P", "Q", "R"]}),
+    })
+    joins = export.find_candidate_joins(wh)
+    assert [join.column_a for join in joins] == ["customer_id"]
+    assert "multiply rows" in joins[0].reason
 
 
 def test_app_test_harness_phase5_export_drawer(snapshot_dir, monkeypatch):

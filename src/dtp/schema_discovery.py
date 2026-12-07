@@ -20,7 +20,7 @@ from .metrics import Dimension, Metric, Catalog, COUNT, DAYS, MONEY, PERCENT, RA
 UNIT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (MONEY, re.compile(
         r"(sales|revenue|profit|price|cost|salary|wage|income|fee|amount|balance|"
-        r"budget|gdp|spending|charge|fare|bonus|val|dollar|usd|eur|gbp)",
+        r"budget|gdp|spending|expense|charge|fare|bonus|val|dollar|usd|eur|gbp)",
         re.IGNORECASE,
     )),
     (PERCENT, re.compile(
@@ -93,7 +93,9 @@ def is_id_column(col_name: str, series: pd.Series) -> bool:
         return True
     
     # Very high cardinality for string/int columns
-    if n_rows > 30 and (n_unique / n_rows) > 0.95:
+    numeric = pd.api.types.is_numeric_dtype(series)
+    known_measure = numeric and any(pattern.search(col_name) for _, pattern in UNIT_PATTERNS)
+    if not known_measure and not pd.api.types.is_float_dtype(series) and n_rows > 30 and (n_unique / n_rows) > 0.95:
         return True
         
     return False
@@ -173,7 +175,8 @@ def discover_schema(df: pd.DataFrame, table_name: str = "dataset") -> DatasetSch
             n_unique = clean.nunique()
             # If low cardinality discrete integers (e.g. status code 1-4 or grade 1-5),
             # check if it makes more sense as a dimension or a measure
-            if n_unique <= 6 and not any(p.search(col_name) for _, p in UNIT_PATTERNS):
+            discrete = pd.api.types.is_integer_dtype(series) or (not clean.empty and (clean % 1 == 0).all())
+            if discrete and n_unique <= 6 and not any(p.search(col_name) for _, p in UNIT_PATTERNS):
                 schema.dimension_columns.append(col_name)
                 schema.column_types[col_name] = "dimension"
             else:

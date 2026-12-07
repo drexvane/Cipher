@@ -2,11 +2,9 @@
 document.addEventListener('DOMContentLoaded', () => {
     const $ = selector => document.querySelector(selector);
     const $$ = selector => [...document.querySelectorAll(selector)];
-    const state = { status: null, sessions: [], selectedSession: null, answer: null, workspace: null, openFolders: new Set(['.']), openFiles: [], loadingFiles: new Set(), activeFile: null, activeTab: 'sessions', activeSidebarTab: 'sessions' };
+    const state = { status: null, sessions: [], selectedSession: null, answer: null, workspace: null, openFolders: new Set(['.']), openFiles: [], loadingFiles: new Set(), activeFile: null, activeSidebarTab: 'sessions' };
 
-    const tabButtons = $$('.section-tab');
     const sidebarTabButtons = $$('.sidebar-tab');
-    const views = $$('.app-view');
     const sidebarViews = $$('.sidebar-view');
     const loadingLine = $('#loading-line');
     const sessionList = $('#session-list');
@@ -114,7 +112,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function showLoading() { loadingLine.classList.remove('hidden'); }
     function hideLoading() { loadingLine.classList.add('hidden'); }
-    function esc(value) { const element = document.createElement('div'); element.textContent = value == null ? '' : String(value); return element.innerHTML; }
+    function esc(value) {
+        const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+        return String(value ?? '').replace(/[&<>"']/g, character => entities[character]);
+    }
     function fmt(value) { return value == null ? '-' : typeof value === 'number' ? value.toLocaleString() : String(value); }
     function short(value, length = 60) { const text = String(value || '').trim(); return text.length > length ? `${text.slice(0, length - 1).trimEnd()}...` : text; }
     function timeAgo(iso) {
@@ -126,21 +127,23 @@ document.addEventListener('DOMContentLoaded', () => {
         if (minutes < 1440) return `${Math.round(minutes / 60)}h ago`;
         return new Date(timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' });
     }
+    const apiBase = (window.CIPHER_CONFIG?.API_BASE_URL || '').replace(/\/$/, '');
+    let conversationId = null;
+    let workInProgress = false;
+    let workspaceReady = false;
+
     async function api(method, path, body) {
-        const options = { method, headers: {} };
+        const options = { method, headers: {}, credentials: 'include' };
         if (body instanceof FormData) options.body = body;
         else if (body !== undefined) { options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(body); }
-        const response = await fetch(path, options);
+        const response = await fetch(apiBase + path, options);
         if (!response.ok) { const error = await response.json().catch(() => ({ detail: response.statusText })); throw new Error(error.detail || response.statusText); }
         return response.json();
     }
     function setStatus(text, ready = false) {
-        const statusText = $('#status-text');
-        if (statusText) statusText.textContent = text.toUpperCase();
-        const railStatus = $('#rail-status');
-        if (railStatus) railStatus.textContent = text.toUpperCase();
-        const stateBtn = $('#state-button');
-        if (stateBtn) stateBtn.classList.toggle('is-ready', ready);
+        const status = $('#status-text');
+        status.textContent = text;
+        status.classList.toggle('is-ready', ready);
     }
 
     function plotTheme() {
@@ -172,14 +175,6 @@ document.addEventListener('DOMContentLoaded', () => {
         Plotly.newPlot(mainPlot, spec.data, layout, { responsive: true, displayModeBar: false });
     }
 
-    function switchTab(tab) {
-        state.activeTab = tab;
-        tabButtons.forEach(button => { const selected = button.dataset.tab === tab; button.classList.toggle('active', selected); button.setAttribute('aria-selected', String(selected)); });
-        views.forEach(view => { const active = view.id === `${tab}-view`; view.classList.toggle('active', active); view.hidden = !active; });
-        if (!state.workspace) loadWorkspace();
-        renderLibrarySidebar();
-    }
-
     function switchSidebarTab(tab) {
         state.activeSidebarTab = tab;
         sidebarTabButtons.forEach(button => {
@@ -198,10 +193,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function renderSessions() {
-        const sessions = [...state.sessions].reverse();
-        sessionCount.textContent = sessions.length;
-        $('#header-note').textContent = 'CIPHER';
-        if (!sessions.length) { sessionList.innerHTML = '<p class="session-list-empty">Questions you ask in this workspace appear here.</p>'; return; }
+        const filter = $('#session-search').value.trim().toLowerCase();
+        const sessions = [...state.sessions].reverse().filter(item =>
+            [item.subject, item.question, item.result?.dataset_name].some(value => (value || '').toLowerCase().includes(filter)));
+        sessionCount.textContent = filter ? sessions.length + '/' + state.sessions.length : state.sessions.length;
+        if (!sessions.length) { sessionList.innerHTML = '<p class="session-list-empty">No matching questions.</p>'; return; }
         sessionList.innerHTML = sessions.map(item => `
             <div class="session-item-row ${item.id === state.selectedSession ? 'active' : ''}">
                 <button type="button" class="session-item" data-session-id="${esc(item.id)}">
@@ -250,18 +246,43 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function resetStage() {
         state.selectedSession = null;
+        conversationId = null;
         sessionHeading.textContent = 'What would you like to know?';
         sessionContext.textContent = '';
         sessionContext.hidden = true;
         clearResultDetails();
+        renderSuggestions(state.status?.starter_prompts);
         renderSessions();
     }
+
+    function renderSuggestions(suggestions = []) {
+        const target = $('#question-suggestions');
+        target.replaceChildren();
+        suggestions.slice(0, 5).forEach(question => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = question;
+            button.addEventListener('click', () => {
+                promptInput.value = question;
+                promptInput.focus();
+            });
+            target.append(button);
+        });
+    }
+
+    function showNotice(message) {
+        const notice = $('#workspace-notice');
+        notice.textContent = message || '';
+        notice.hidden = !message;
+    }
+
     function selectSession(id) {
         hideWorkspaceEditor();
         state.selectedSession = id;
         const selected = state.sessions.find(item => item.id === id);
         renderSessions();
         if (!selected) return;
+        conversationId = selected.conversation_id;
         sessionHeading.textContent = selected.subject || selected.question || 'Analysis Session';
         if (selected.question) {
             sessionContext.textContent = `“${selected.question}”`;
@@ -274,6 +295,9 @@ document.addEventListener('DOMContentLoaded', () => {
             renderAnswer(selected.result);
         } else if (!state.answer || state.answer.question !== (selected.question || selected.subject)) {
             clearResultDetails();
+            sessionContext.textContent = selected.summary || selected.question;
+            sessionContext.hidden = !sessionContext.textContent;
+            renderSuggestions(selected.suggestions || state.status?.starter_prompts);
         }
     }
 
@@ -285,12 +309,61 @@ document.addEventListener('DOMContentLoaded', () => {
         answerSummary.textContent = result.summary || 'Cipher completed this analysis.';
         answerModel.textContent = `${result.model || 'Cipher engine'} / ${result.snapshot_id || 'current workspace'}`;
         plotCaption.textContent = result.caption || 'Computed from the active dataset';
+        renderEvidence(result);
+        renderSuggestions(result.follow_ups);
         planOutput.textContent = JSON.stringify(result.plan || {}, null, 2);
         planOutput.hidden = true; togglePlan.textContent = 'QUERY PLAN'; togglePlan.setAttribute('aria-expanded', 'false');
         const takeaways = result.takeaways || [];
         takeawaysCard.innerHTML = takeaways.length ? `<h2>What to notice</h2><ul>${takeaways.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : '';
         plot(result.primary_chart || result.figure);
     }
+    function renderEvidence(result) {
+        const target = $('#answer-evidence');
+        const columns = result.columns || [];
+        const rows = result.records || [];
+        const link = format => 'api/export/' + format + '?answer_id=' + encodeURIComponent(result.id);
+        target.replaceChildren();
+
+        const source = document.createElement('p');
+        source.textContent = [result.dataset_name, result.table_name, result.snapshot_id || 'Live import']
+            .filter(Boolean).join(' · ');
+        target.append(source);
+
+        const summary = document.createElement('p');
+        summary.textContent = result.plan_summary || '';
+        target.append(summary);
+
+        if (columns.length) {
+            const details = document.createElement('details');
+            const label = document.createElement('summary');
+            label.textContent = 'Result rows (' + rows.length + ' of ' + result.result_rows + ')';
+            const table = document.createElement('table');
+            const header = table.createTHead().insertRow();
+            columns.forEach(column => {
+                const cell = document.createElement('th');
+                cell.textContent = column;
+                header.append(cell);
+            });
+            const body = table.createTBody();
+            rows.forEach(record => {
+                const row = body.insertRow();
+                columns.forEach(column => { row.insertCell().textContent = record[column] ?? ''; });
+            });
+            details.append(label, table);
+            target.append(details);
+        }
+
+        const exports = document.createElement('nav');
+        (result.exports || ['csv', 'markdown', 'html']).forEach(format => {
+            const href = apiBase + '/' + link(format);
+            const anchor = document.createElement('a');
+            anchor.href = href;
+            anchor.textContent = 'Export ' + format.toUpperCase();
+            exports.append(anchor);
+        });
+        target.append(exports);
+    }
+
     async function loadSessions() {
         const response = await api('GET', '/api/sessions');
         state.sessions = response.sessions || [];
@@ -437,55 +510,240 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadWorkspaceDataset(path) {
+        if (!workspaceReady || workInProgress) return;
+        workInProgress = true;
         showLoading();
         try {
-            const result = await api('POST', '/api/workspace/load', { path });
+            await api('POST', '/api/workspace/load', { path });
             await refreshStatus();
+            await loadWorkspace();
             resetStage();
-            setStatus(`loaded ${result.dataset_name}`, true);
             switchSidebarTab('sessions');
         } catch (error) {
             window.alert(`Could not load this dataset: ${error.message}`);
         } finally {
+            workInProgress = false;
             hideLoading();
         }
     }
 
-    function renderLibrary() {
-        const status = state.status || {};
-        const profile = status.profile || {};
-        const pipeline = status.latest_pipeline || {};
-        const fields = [...(profile.measures || []), ...(profile.dimensions || []), ...(profile.temporal || [])];
-        const groups = [
-            { label: 'AGENT', rows: [{ title: 'Cipher', detail: 'Grounded local analysis for the active dataset.', tag: status.has_active_log ? 'ACTIVE' : 'LOCAL', state: status.has_active_log ? 'ready' : '' }] },
-            { label: 'SKILL', rows: [{ title: 'Data analysis', detail: fields.length ? `${fields.slice(0, 5).join(', ')}${fields.length > 5 ? '...' : ''}` : 'Semantic schema is available after a dataset loads.', tag: `${fields.length} FIELDS`, state: '' }, { title: 'Cleaning pipeline', detail: pipeline.verdict || 'Run the pipeline from settings to create a fresh report.', tag: pipeline.ok ? 'PASSED' : 'AVAILABLE', state: pipeline.ok ? 'ready' : '' }] },
-            { label: 'SERVICE', rows: [{ title: status.dataset_name || 'Active dataset', detail: `${fmt(status.row_count)} rows / ${fmt(status.col_count)} columns`, tag: (status.validation_status || 'UNVALIDATED').toUpperCase(), state: status.validation_status === 'passed' ? 'ready' : 'warning' }] },
-        ];
-        $('#library-list').innerHTML = groups.map(group => `<section class="library-group"><p class="library-group-label">${group.label}</p>${group.rows.map(row => `<article class="library-row"><span class="library-icon" aria-hidden="true">+</span><div class="library-content"><h2>${esc(row.title)}</h2><p>${esc(row.detail)}</p></div><span class="library-tag ${row.state}">${esc(row.tag)}</span></article>`).join('')}</section>`).join('');
-    }
-
     function renderLibrarySidebar() {
-        const status = state.status || {};
-        const agents = [
-            { title: 'Cipher', tag: status.has_active_log ? 'ACTIVE' : 'LOCAL' },
-        ];
-        $('#library-list-sidebar').innerHTML = agents.map(agent => `<button type="button" class="sidebar-agent-item"><span class="sidebar-agent-icon" aria-hidden="true">+</span><span class="sidebar-agent-label">${esc(agent.title)}</span><span class="sidebar-agent-tag">${esc(agent.tag)}</span></button>`).join('');
+        const target = $('#library-list-sidebar');
+        const label = document.createElement('p');
+        label.textContent = 'Ask Cipher about ' + (state.status?.dataset_name || 'an open dataset') + '.';
+        const action = document.createElement('button');
+        action.type = 'button';
+        action.textContent = 'Open suggested questions';
+        action.addEventListener('click', () => {
+            hideWorkspaceEditor();
+            switchSidebarTab('sessions');
+            renderSuggestions(state.status?.starter_prompts);
+            promptInput.focus();
+        });
+        target.replaceChildren(label, action);
     }
 
     async function refreshStatus() {
-        state.status = await api('GET', '/api/status');
-        const ready = state.status.validation_status === 'passed';
-        setStatus(ready ? 'ready' : (state.status.validation_status || 'working'), ready);
+        state.status = await api('GET', '/api/status?compact=true');
+        const ready = ['passed', 'warning'].includes(state.status.validation_status);
+        const score = state.status.quality_score;
+        const status = state.status.validation_status || 'unvalidated';
+        const scope = (state.status.profile?.tables?.length || 0) > 1 ? state.status.table_name + ' · ' : '';
+        setStatus(scope + (score == null ? status : status + ' · ' + score + '% complete'), ready);
+        showNotice(state.status.recovery_message);
+        if (!state.selectedSession) renderSuggestions(state.status.starter_prompts);
         renderLibrarySidebar();
     }
+
+    const dataView = { page: 1, sort: '', direction: 'asc', search: '', revision: 0 };
+
+    function drawTable(target, columns, rows, sort) {
+        const table = document.createElement('table');
+        const heading = table.createTHead().insertRow();
+        columns.forEach(column => {
+            const cell = document.createElement('th');
+            cell.scope = 'col';
+            if (sort) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = column;
+                if (dataView.sort === column) cell.setAttribute('aria-sort', dataView.direction === 'asc' ? 'ascending' : 'descending');
+                button.addEventListener('click', () => sort(column));
+                cell.append(button);
+            } else {
+                cell.textContent = column;
+            }
+            heading.append(cell);
+        });
+        const body = table.createTBody();
+        rows.forEach(record => {
+            const row = body.insertRow();
+            columns.forEach(column => { row.insertCell().textContent = fmt(record[column]); });
+        });
+        target.replaceChildren(table);
+    }
+
+    async function fetchTable() {
+        const request = ++dataView.revision;
+        const tableName = $('#data-table-select').value;
+        const analyze = $('#analyze-table');
+        analyze.disabled = !tableName || tableName === state.status?.table_name;
+        analyze.textContent = analyze.disabled ? 'Active for analysis' : 'Analyze this table';
+        const status = $('#data-state');
+        const results = $('#data-results');
+        const previous = $('#data-prev');
+        const next = $('#data-next');
+        previous.disabled = next.disabled = true;
+        status.textContent = 'Loading rows…';
+        const query = new URLSearchParams({ table_name: tableName, page: dataView.page, search: dataView.search });
+        if (dataView.sort) {
+            query.set('sort_col', dataView.sort);
+            query.set('sort_dir', dataView.direction);
+        }
+        try {
+            const result = await api('GET', '/api/table/data?' + query);
+            if (request !== dataView.revision) return;
+            dataView.page = result.page;
+            status.textContent = result.total_rows ? fmt(result.total_rows) + ' rows · Page ' + result.page + ' of ' + result.total_pages : 'No matching rows.';
+            drawTable(results, result.columns, result.rows, column => {
+                dataView.direction = dataView.sort === column && dataView.direction === 'asc' ? 'desc' : 'asc';
+                dataView.sort = column;
+                dataView.page = 1;
+                fetchTable();
+            });
+            previous.disabled = result.page <= 1;
+            next.disabled = result.page >= result.total_pages;
+        } catch (error) {
+            if (request !== dataView.revision) return;
+            status.textContent = error.message;
+            results.replaceChildren();
+        }
+    }
+
+    async function openData() {
+        if (!workspaceReady || workInProgress) return;
+        const options = $('#data-table-select');
+        const fields = $('#data-dictionary');
+        fields.replaceChildren();
+        options.replaceChildren();
+        (state.status.profile?.tables || [state.status.table_name]).filter(Boolean).forEach(table => {
+            options.add(new Option(table, table));
+        });
+        options.value = state.status.table_name || '';
+        $('#data-search').value = '';
+        Object.assign(dataView, { page: 1, sort: '', direction: 'asc', search: '' });
+        $('#data-dialog').showModal();
+        fetchTable();
+        const relationships = $('#dataset-relationship-list');
+        relationships.replaceChildren();
+        (state.status.candidate_joins || []).slice(0, 8).forEach(candidate => {
+            const row = document.createElement('li');
+            row.textContent = candidate.label + ' · ' + candidate.reason;
+            relationships.append(row);
+        });
+        $('#dataset-relationships').hidden = !relationships.children.length;
+        const notes = $('#dataset-import-note-list');
+        notes.replaceChildren();
+        (state.status.profile?.import_warnings || []).forEach(message => {
+            const row = document.createElement('li');
+            row.textContent = message;
+            notes.append(row);
+        });
+        $('#dataset-import-notes').hidden = !notes.children.length;
+        try {
+            const dictionary = await api('GET', '/api/pipeline/dictionary');
+            drawTable(fields, ['table', 'column', 'type', 'role', '% missing'], (dictionary.fields || []).map(field => ({
+                table: field.table, column: field.name, type: field.dtype, role: field.role, '% missing': field.missing_pct,
+            })));
+        } catch (error) {
+            fields.textContent = error.message;
+        }
+    }
+
+    async function openSnapshots() {
+        if (!workspaceReady || workInProgress) return;
+        const dialog = $('#snapshots-dialog');
+        const status = $('#snapshots-state');
+        const list = $('#snapshots-list');
+        list.replaceChildren();
+        status.textContent = 'Loading snapshots…';
+        dialog.showModal();
+        try {
+            const { snapshots } = await api('GET', '/api/snapshots');
+            status.textContent = snapshots.length ? '' : 'Run the cleaning pipeline to save a snapshot.';
+            snapshots.forEach(snapshot => {
+                const row = document.createElement('article');
+                row.className = 'snapshot-row';
+                const detail = document.createElement('p');
+                const names = snapshot.sources.map(path => path.split('/').at(-1)).join(', ');
+                detail.textContent = [names || snapshot.id, snapshot.created_at.replace('T', ' '),
+                    fmt(snapshot.rows) + ' rows', snapshot.validation_status].join(' · ');
+                const action = document.createElement('button');
+                action.type = 'button';
+                action.textContent = snapshot.active ? 'Active' : 'Open snapshot';
+                action.disabled = snapshot.active;
+                action.addEventListener('click', async () => {
+                    if (workInProgress) return;
+                    workInProgress = true;
+                    action.disabled = true;
+                    try {
+                        await api('POST', '/api/snapshots/' + encodeURIComponent(snapshot.id) + '/open');
+                        await refreshStatus();
+                        await loadWorkspace();
+                        resetStage();
+                        dialog.close();
+                    } catch (error) {
+                        status.textContent = error.message;
+                        action.disabled = false;
+                    } finally { workInProgress = false; }
+                });
+                row.append(detail, action);
+                list.append(row);
+            });
+        } catch (error) { status.textContent = error.message; }
+    }
+
     function closeMenus() { settingsMenu.hidden = true; profileMenu.hidden = true; settingsButton.setAttribute('aria-expanded', 'false'); profileButton.setAttribute('aria-expanded', 'false'); }
     async function runPipeline() {
-        closeMenus(); showLoading();
-        try { const result = await api('POST', '/api/pipeline/run', {}); await refreshStatus(); setStatus(result.verdict || 'pipeline complete', Boolean(result.ok)); }
-        catch (error) { setStatus('pipeline unavailable'); window.alert(`Pipeline could not run: ${error.message}`); }
-        finally { hideLoading(); }
+        if (!workspaceReady || workInProgress) return;
+        closeMenus();
+        workInProgress = true;
+        showLoading();
+        const dialog = $('#pipeline-dialog');
+        const summary = $('#pipeline-outcome');
+        const checks = $('#pipeline-checks');
+        try {
+            const result = await api('POST', '/api/pipeline/run', {});
+            if (result.version_id) resetStage();
+            await refreshStatus();
+            summary.textContent = [result.verdict, (result.sources || []).join(', '),
+                result.active_snapshot_id ? 'Active snapshot ' + result.active_snapshot_id : 'Live import']
+                .filter(Boolean).join(' · ');
+            checks.replaceChildren();
+            (result.validation?.results || []).forEach(rule => {
+                const row = document.createElement('li');
+                row.textContent = [rule.table, rule.status, rule.detail,
+                    rule.violations ? fmt(rule.violations) + ' flagged' : ''].filter(Boolean).join(' · ');
+                checks.append(row);
+            });
+            (result.changes || []).filter(change => change.status !== 'unchanged').forEach(change => {
+                const row = document.createElement('li');
+                row.textContent = [change.table, change.status,
+                    change.rows_before === change.rows_after ? '' : fmt(change.rows_before) + ' → ' + fmt(change.rows_after) + ' rows',
+                    change.columns_added.length ? 'Added: ' + change.columns_added.join(', ') : '',
+                    change.columns_removed.length ? 'Removed: ' + change.columns_removed.join(', ') : '']
+                    .filter(Boolean).join(' · ');
+                checks.append(row);
+            });
+            dialog.showModal();
+        } catch (error) {
+            summary.textContent = error.message;
+            checks.replaceChildren();
+            dialog.showModal();
+        } finally { workInProgress = false; hideLoading(); }
     }
     async function clearSessions() {
+        if (!workspaceReady || workInProgress || !window.confirm('Clear all saved questions and exports in this workspace?')) return;
         closeMenus(); showLoading();
         try { await api('POST', '/api/reset', {}); state.sessions = []; resetStage(); setStatus('sessions cleared', state.status?.validation_status === 'passed'); }
         catch (error) { window.alert(`Could not clear sessions: ${error.message}`); }
@@ -505,7 +763,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function submitQuestion(question) {
         const value = question.trim();
-        if (!value) return;
+        if (!value || !workspaceReady || workInProgress) return;
+        workInProgress = true;
         state.selectedSession = null;
         sessionHeading.textContent = value;
         sessionContext.textContent = 'Analyzing dataset...';
@@ -514,9 +773,9 @@ document.addEventListener('DOMContentLoaded', () => {
         renderSessions();
         showLoading();
         try {
-            const result = await api('POST', '/api/ask', { question: value });
+            const result = await api('POST', '/api/ask', { question: value, conversation_id: conversationId });
             await loadSessions();
-            const latest = state.sessions.at(-1);
+            const latest = state.sessions.find(turn => turn.id === result.id);
             if (latest) {
                 if (result.ok) latest.result = result;
                 selectSession(latest.id);
@@ -527,21 +786,65 @@ document.addEventListener('DOMContentLoaded', () => {
                 sessionHeading.textContent = 'Could not answer question';
                 sessionContext.textContent = result.refusal || 'Cipher could not answer this question.';
                 sessionContext.hidden = false;
+                renderSuggestions(result.suggestions);
             }
         } catch (error) {
-            sessionHeading.textContent = 'Connection Error';
+            promptInput.value = value;
+            sessionHeading.textContent = 'Could not run analysis';
             sessionContext.textContent = `Analysis error: ${error.message}`;
             sessionContext.hidden = false;
         } finally {
+            workInProgress = false;
             hideLoading();
         }
     }
 
-    themeOptions.forEach(option => option.addEventListener('click', () => saveTheme(option.dataset.themeOption)));
+    themeOptions.forEach(option => option.addEventListener('click', async () => {
+        const theme = option.dataset.themeOption;
+        saveTheme(theme);
+        if (!workspaceReady) return;
+        try { await api('PUT', '/api/preferences', { theme }); }
+        catch (error) { showNotice(error.message); }
+    }));
+    $('#session-search').addEventListener('input', renderSessions);
+    $('#browse-data-button').addEventListener('click', openData);
+    $('#snapshots-button').addEventListener('click', openSnapshots);
+    $('#validate-data-button').addEventListener('click', runPipeline);
+    $('#data-search-form').addEventListener('submit', event => {
+        event.preventDefault();
+        dataView.search = $('#data-search').value.trim();
+        dataView.page = 1;
+        fetchTable();
+    });
+    $('#data-table-select').addEventListener('change', () => {
+        Object.assign(dataView, { page: 1, sort: '', direction: 'asc' });
+        fetchTable();
+    });
+    $('#analyze-table').addEventListener('click', async () => {
+        if (!workspaceReady || workInProgress) return;
+        const button = $('#analyze-table');
+        const name = $('#data-table-select').value;
+        workInProgress = true;
+        button.disabled = true;
+        try {
+            await api('PUT', '/api/table/active', { table_name: name });
+            await refreshStatus();
+            await loadWorkspace();
+            $('#data-dialog').close();
+            switchSidebarTab('sessions');
+            resetStage();
+            showNotice('Analyzing table: ' + name);
+            promptInput.focus();
+        } catch (error) {
+            $('#data-state').textContent = error.message;
+            button.disabled = false;
+        } finally { workInProgress = false; }
+    });
+    $('#data-prev').addEventListener('click', () => { dataView.page -= 1; fetchTable(); });
+    $('#data-next').addEventListener('click', () => { dataView.page += 1; fetchTable(); });
     systemTheme.addEventListener('change', () => { if (preferredTheme === 'system') applyTheme('system'); });
     applyTheme(storedTheme());
 
-    tabButtons.forEach(button => button.addEventListener('click', () => switchTab(button.dataset.tab)));
     sidebarTabButtons.forEach(button => button.addEventListener('click', () => switchSidebarTab(button.dataset.sidebarTab)));
     sidebarToggle.addEventListener('click', toggleSidebar);
     editorTabstrip.addEventListener('keydown', event => {
@@ -559,33 +862,77 @@ document.addEventListener('DOMContentLoaded', () => {
         const treeItem = $(`.workspace-tree-item[data-path="${CSS.escape(state.activeFile)}"]`);
         if (treeItem) treeItem.focus();
     });
-    $('#new-session-button').addEventListener('click', () => { hideWorkspaceEditor(); switchSidebarTab('sessions'); resetStage(); promptInput.focus(); });
+    $('#new-session-button').addEventListener('click', async () => {
+        if (!workspaceReady || workInProgress) return;
+        workInProgress = true;
+        try {
+            await api('POST', '/api/sessions/new');
+            hideWorkspaceEditor();
+            switchSidebarTab('sessions');
+            resetStage();
+            promptInput.focus();
+        } catch (error) {
+            setStatus(error.message);
+        } finally { workInProgress = false; }
+    });
     settingsButton.addEventListener('click', event => { event.stopPropagation(); const open = settingsMenu.hidden; closeMenus(); settingsMenu.hidden = !open; settingsButton.setAttribute('aria-expanded', String(open)); });
     profileButton.addEventListener('click', event => { event.stopPropagation(); const open = profileMenu.hidden; closeMenus(); profileMenu.hidden = !open; profileButton.setAttribute('aria-expanded', String(open)); });
     document.addEventListener('click', event => { if (!event.target.closest('.menu-popover') && !event.target.closest('.mini-button') && !event.target.closest('.profile-button')) closeMenus(); });
     $('#run-pipeline-button').addEventListener('click', runPipeline);
     $('#reset-button').addEventListener('click', clearSessions);
-    promptForm.addEventListener('submit', event => { event.preventDefault(); const question = promptInput.value; promptInput.value = ''; submitQuestion(question); });
+    promptForm.addEventListener('submit', event => { event.preventDefault(); const question = promptInput.value; if (!workspaceReady || workInProgress) return; promptInput.value = ''; submitQuestion(question); });
     togglePlan.addEventListener('click', () => { const visible = planOutput.hidden; planOutput.hidden = !visible; togglePlan.textContent = visible ? 'HIDE PLAN' : 'QUERY PLAN'; togglePlan.setAttribute('aria-expanded', String(visible)); });
-    fileUploadInput.addEventListener('change', async event => {
-        if (!event.target.files?.length) return;
-        const body = new FormData(); [...event.target.files].forEach(file => body.append('files', file)); showLoading();
+    async function importFiles(selected) {
+        const files = [...selected];
+        if (!workspaceReady || workInProgress || !files.length) return;
+        if (files.length > 10 || files.reduce((bytes, file) => bytes + file.size, 0) > 50 * 1024 * 1024 ||
+            files.some(file => !/\.(csv|tsv|xlsx)$/i.test(file.name))) {
+            showNotice('Choose up to 10 CSV, TSV, or XLSX files totaling 50 MB or less.');
+            return;
+        }
+        workInProgress = true;
+        const body = new FormData();
+        files.forEach(file => body.append('files', file));
+        showLoading();
+        showNotice('Importing ' + files.map(file => file.name).join(', ') + '…');
         try {
             const result = await api('POST', '/api/upload', body);
             await refreshStatus();
             resetStage();
             state.workspace = null;
             await loadWorkspace();
-            setStatus(`imported ${result.dataset_name}`, true);
-        } catch (error) { window.alert(`Import failed: ${error.message}`); }
-        finally { hideLoading(); fileUploadInput.value = ''; }
+            if (result.profile?.import_warnings?.some(warning => warning.includes('kept as text'))) {
+                showNotice('Some numeric columns were kept as text. See Browse data → Import notes.');
+            }
+        } catch (error) {
+            showNotice('Import failed: ' + error.message);
+        } finally { workInProgress = false; hideLoading(); }
+    }
+    fileUploadInput.addEventListener('change', async event => {
+        try { await importFiles(event.target.files); }
+        finally { fileUploadInput.value = ''; }
+    });
+    document.addEventListener('dragover', event => {
+        if ([...event.dataTransfer.types].includes('Files')) event.preventDefault();
+    });
+    document.addEventListener('drop', event => {
+        if (!event.dataTransfer.files.length) return;
+        event.preventDefault();
+        importFiles(event.dataTransfer.files);
     });
 
     (async function boot() {
         showLoading();
         initSidebarResize();
         initSidebarState();
-        try { await Promise.all([refreshStatus(), loadSessions(), loadWorkspace()]); }
+        try {
+            await refreshStatus();
+            workspaceReady = true;
+            const [preferences] = await Promise.all([api('GET', '/api/preferences'), loadSessions(), loadWorkspace()]);
+            if (preferences.theme) saveTheme(preferences.theme);
+            const latest = [...state.sessions].reverse().find(turn => turn.conversation_id === state.status.conversation_id);
+            if (latest) selectSession(latest.id);
+        }
         catch (error) { setStatus('offline'); sessionContext.textContent = `Cipher could not reach the local API: ${error.message}`; }
         finally { hideLoading(); }
     }());

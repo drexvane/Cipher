@@ -65,6 +65,7 @@ def warehouses():
 def test_e2e_ecommerce_questions(warehouses):
     wh = warehouses["ecommerce"]
     cat = wh.catalog
+    original_catalog = M.get_active_catalog()
     session = Session(wh, KeywordModel(catalog=cat))
 
     # 1. Aggregation / KPI
@@ -109,13 +110,12 @@ def test_e2e_ecommerce_questions(warehouses):
     assert a6.chart == "heatmap"
     assert len(a6.plan.by) == 2
 
-    # 7. Hallucination Guard Verification
-    verif = G.verify_summary(a1.computed, a1.frame)
-    assert verif.ok
-
-    # 8. Hallucination Guard Rejection of Fake Numbers
-    fake_sentence = "The total price is $999999999.00."
-    assert not G.verify_summary(fake_sentence, a1.frame).ok
+    # The standalone verifier needs this dataset's units and group labels.
+    # A Session binds them for its own work and restores the caller's context.
+    assert M.get_active_catalog() is original_catalog
+    with M.catalog_context(cat):
+        assert G.verify_summary(a1.computed, a1.frame).ok
+        assert not G.verify_summary("The total price is $999999999.00.", a1.frame).ok
 
     # 9. Safe refusal on unknown metric
     a9 = session.ask("quantum_spin by item_name")

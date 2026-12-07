@@ -16,10 +16,17 @@ scipy==1.17.1              # distribution / outlier stats in profiling
 duckdb==1.1.3              # analytical SQL layer over clean Parquet
 plotly==6.7.0
 streamlit==1.57.0
-Jinja2==3.1.6              # narrative annotation templates
+Jinja2==3.1.6
+tabulate>=0.9              # narrative annotation templates
 
 # --- Phase 3: AI query agent ---
 anthropic==1.3.0
 
+# --- Cipher web application ---
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.18
+
 # --- tooling ---
 pytest==8.3.4
+httpx>=0.27

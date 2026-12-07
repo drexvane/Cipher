@@ -6,7 +6,17 @@ Agent Session, Pipeline Stages, Validation Rules, and Export) to the desktop IDE
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+import hmac
 import io
+import logging
+import shutil
+import sys
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field
+from uuid import uuid4
 import json
 import mimetypes
 import os
@@ -15,87 +25,202 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse, Response
-from fastapi.staticfiles import StaticFiles
+from anyio import Lock
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
+import plotly
 from pydantic import BaseModel
 
 from .. import (
-    CLEAN_DIR,
-    RAW_DIR,
-    REPORTS_DIR,
-    VERSIONS_DIR,
     drilldown,
     export,
     ingest,
     metrics as M,
-    pipeline as pipeline_mod,
+    validate,
+    versioning,
     warehouse,
 )
-from ..agent import Session, client
-from ..dashboard import style
+from ..agent import Session, client, plan
+from .storage import read_json, write_file, write_json
+from ..agent.prompts import get_follow_up_suggestions, get_starter_prompts
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-WEB_DIR = REPO_ROOT / "web"
-DATA_DIR = REPO_ROOT / "data"
-SAMPLE_DIR = DATA_DIR / "sample_datasets"
-CYBER_DATASET_PATH = SAMPLE_DIR / "cybersecurity_threat_logs.csv"
-SAMPLE_DATASET_PATH = CYBER_DATASET_PATH if CYBER_DATASET_PATH.exists() else (SAMPLE_DIR / "ecommerce_orders.csv")
-CONFIG_DIR = REPO_ROOT / "config"
-DOCS_DIR = REPO_ROOT / "docs"
-UPLOAD_DIR = RAW_DIR
-_WORKSPACE_IGNORED_DIRECTORIES = {".git", ".claude", ".venv", "venv", "node_modules", "__pycache__"}
-_WORKSPACE_IGNORED_FILES = {".env", ".env.local", ".env.production", ".env.development"}
+REPO_ROOT = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[3]
+WEB_DIR = REPO_ROOT / "cipher-ui"
+SAMPLE_DIR = REPO_ROOT / "data" / "sample_datasets"
+SAMPLE_DATASET_PATH = SAMPLE_DIR / "cybersecurity_threat_logs.csv"
+SUPPORTED_FILES = {".csv", ".tsv", ".xlsx"}
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+COOKIE = "cipher_workspace"
+log = logging.getLogger(__name__)
 
-
-def _safe_upload_name(filename: str | None, fallback: str = "uploaded_dataset") -> str:
-    """Keep uploads in the workspace without allowing a client path to escape it."""
-    return Path(filename or fallback).name or fallback
+app = FastAPI(title="Cipher Analytics API", version="1.1.0")
 
 
-def _save_upload(filename: str | None, content: bytes) -> tuple[str, Path]:
-    """Persist an uploaded source so the Workspace explorer can accurately display it."""
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    target = UPLOAD_DIR / _safe_upload_name(filename)
-    target.write_bytes(content)
-    return target.relative_to(REPO_ROOT).as_posix(), target
-
-app = FastAPI(
-    title="Cipher IDE Control Room Engine",
-    description="Deterministic, zero-hallucination conversational analytics and pipeline IDE.",
-    version="1.0.0",
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-# Global Session State
-class ServerState:
+@dataclass
+class Workspace:
+    root: Path
+    lock: Lock = field(default_factory=Lock)
     warehouse: warehouse.Warehouse | None = None
     session: Session | None = None
-    active_dataset_name: str = "Track 2: Zero-Trust IAM & Threat Logs"
-    active_table_name: str = "cybersecurity_threat_logs"
-    active_file_path: str = "data/sample_datasets/cybersecurity_threat_logs.csv"
-    active_snapshot_id: str = "20260906T000311"
-    validation_status: str = "passed"  # "passed" | "warning" | "failed" | "unvalidated"
+    active_dataset_name: str = "Empty workspace"
+    active_table_name: str = "dataset"
+    active_file_path: str = ""
+    active_snapshot_id: str | None = None
+    validation_status: str = "unvalidated"
     row_count: int = 0
     col_count: int = 0
-    quality_score: float = 98.6
-    profile_summary: dict[str, Any] = {}
-    candidate_joins: list[dict[str, Any]] = []
-    latest_answer: Any = None
+    quality_score: float | None = None
+    profile_summary: dict[str, Any] = field(default_factory=dict)
+    candidate_joins: list[dict[str, Any]] = field(default_factory=list)
     latest_pipeline: dict[str, Any] | None = None
-    session_turns: list[dict[str, str]] = []
+    validation: dict[str, Any] | None = None
+    dictionary: dict[str, Any] = field(default_factory=dict)
+    source_paths: list[str] = field(default_factory=list)
+    conversation_id: str | None = None
+    session_turns: list[dict[str, Any]] = field(default_factory=list)
+    restored: bool = False
+    recovery_message: str | None = None
+    dataset_id: str | None = None
+    preferences: dict[str, str] = field(default_factory=dict)
+    saved_dataset: dict[str, Any] = field(default_factory=dict)
+    conversations: dict[str, Session] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        stored = read_json(self.root / "workspace.json")
+        if stored.get("version") == 1:
+            self.saved_dataset = stored.get("dataset") or {}
+            self.session_turns = stored.get("turns") or []
+            self.preferences = stored.get("preferences") or {}
+            self.conversation_id = stored.get("conversation_id")
 
 
-state = ServerState()
+_current: ContextVar[Workspace] = ContextVar("cipher_workspace")
+_workspaces: dict[str, Workspace] = {}
+
+
+class WorkspaceProxy:
+    def __getattr__(self, name: str) -> Any:
+        return getattr(_current.get(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(_current.get(), name, value)
+
+
+state = WorkspaceProxy()
+
+
+def authenticated_user(request: Request, users: dict[str, str]) -> str | None:
+    scheme, _, encoded = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "basic":
+        return None
+    try:
+        name, password = base64.b64decode(encoded, validate=True).decode().split(":", 1)
+    except (ValueError, UnicodeError, binascii.Error):
+        return None
+    expected = users.get(name)
+    if expected and hmac.compare_digest(password.encode(), expected.encode()):
+        return name
+    return None
+
+
+@app.middleware("http")
+async def select_workspace(request: Request, call_next):
+    users_json = os.environ.get("CIPHER_WORKSPACE_USERS")
+    if users_json:
+        if request.url.scheme != "https":
+            return JSONResponse({"detail": "Shared workspaces require HTTPS."}, status_code=403)
+        try:
+            users = json.loads(users_json)
+            if not isinstance(users, dict) or not all(
+                isinstance(name, str) and isinstance(password, str) and password
+                for name, password in users.items()
+            ):
+                raise ValueError("Invalid workspace credentials")
+        except ValueError:
+            log.error("CIPHER_WORKSPACE_USERS needs a JSON object of usernames and passwords")
+            return JSONResponse({"detail": "Shared workspaces are misconfigured."}, status_code=503)
+        username = authenticated_user(request, users)
+        if username is None:
+            return JSONResponse(
+                {"detail": "Sign in to open your workspace."}, status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="Cipher", charset="UTF-8"'},
+            )
+        workspace_id = "user-" + hashlib.sha256(username.encode()).hexdigest()
+        new_cookie = False
+    else:
+        if request.url.hostname not in {"localhost", "127.0.0.1", "::1"} or (
+            request.client and request.client.host not in {"127.0.0.1", "::1"}
+        ):
+            return JSONResponse({"detail": "Cipher requires a local connection."}, status_code=403)
+        workspace_id = request.cookies.get(COOKIE, "")
+        new_cookie = len(workspace_id) != 32 or any(c not in "0123456789abcdef" for c in workspace_id)
+        if new_cookie:
+            workspace_id = uuid4().hex
+
+    if not request.url.path.startswith("/api/") and request.url.path != "/":
+        return await call_next(request)
+
+    origin = request.headers.get("origin")
+    if origin and origin != str(request.base_url).rstrip("/"):
+        return JSONResponse({"detail": "Request origin does not match Cipher."}, status_code=403)
+
+    if workspace_id not in _workspaces:
+        root = Path(os.environ.get("CIPHER_WORKSPACE_DIR", REPO_ROOT / "data" / "workspaces"))
+        _workspaces[workspace_id] = Workspace(root / workspace_id)
+    workspace = _workspaces[workspace_id]
+    token = _current.set(workspace)
+    try:
+        async with workspace.lock:
+            response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        if new_cookie:
+            response.set_cookie(COOKIE, workspace_id, httponly=True, samesite="strict",
+                                secure=request.url.scheme == "https", max_age=365 * 86400)
+        return response
+    finally:
+        _current.reset(token)
+
+
+def workspace_file(path: str) -> Path:
+    prefixes = {"data/raw/": state.root / "uploads", "data/sample_datasets/": SAMPLE_DIR}
+    normalized = path.replace("\\", "/")
+    for prefix, root in prefixes.items():
+        if normalized.startswith(prefix):
+            filename = normalized.removeprefix(prefix)
+            target = root / filename
+            if filename and "/" not in filename and target.resolve().parent == root.resolve():
+                if target.is_file() and target.suffix.lower() in SUPPORTED_FILES:
+                    return target
+    raise HTTPException(status_code=404, detail="Workspace file not found.")
+
+
+DATASET_FIELDS = (
+    "active_dataset_name", "active_table_name", "active_file_path", "active_snapshot_id",
+    "validation_status", "row_count", "col_count", "quality_score", "profile_summary",
+    "candidate_joins", "latest_pipeline", "validation", "dictionary", "source_paths", "dataset_id",
+)
+
+
+def dataset_metadata() -> dict[str, Any]:
+    return {name: getattr(state, name) for name in DATASET_FIELDS}
+
+
+def persist_workspace() -> None:
+    if state.restored:
+        state.saved_dataset = dataset_metadata()
+    write_json(state.root / "workspace.json", {
+        "version": 1, "dataset": state.saved_dataset, "turns": state.session_turns,
+        "preferences": state.preferences, "conversation_id": state.conversation_id,
+    })
+
+
+def answer_file(answer_id: str, extension: str) -> Path:
+    return state.root / "answers" / f"{answer_id}.{extension}"
+
+
+def remove_answer_files(answer_id: str) -> None:
+    for extension in ("csv", "md", "html", "json"):
+        answer_file(answer_id, extension).unlink(missing_ok=True)
 
 
 def _get_model(wh: warehouse.Warehouse | None = None):
@@ -103,97 +228,162 @@ def _get_model(wh: warehouse.Warehouse | None = None):
     return client.select_model(catalog=cat)
 
 
-def session_title(question: str, model: Any = None) -> str:
-    """Generate an intelligent, concise session title using the LLM if active, or clean fallback."""
-    q_clean = question.strip()
-    if not q_clean:
-        return "New Session"
-
-    # If an LLM model is active and not keyword stub, ask it to name the session
-    if model and getattr(model, "name", "") not in ("keyword-stub", "scripted", ""):
-        try:
-            prompt = f"Provide a concise 3 to 5 word topic title for this analytics query: \"{q_clean}\". Output ONLY the title, with no quotes or punctuation at the end."
-            reply = model.respond(system="You create concise 3 to 5 word titles for data queries.", user=prompt, max_tokens=25)
-            text = (reply.text or "").strip().strip('"\'')
-            if text and len(text) <= 50 and not text.lower().startswith("here"):
-                return text[:1].upper() + text[1:]
-        except Exception:
-            pass
-
-    title = " ".join(q_clean.rstrip("?!.").split())
-    for prefix in ("can you show me ", "could you show me ", "can you ", "could you ", "please show me ", "please ", "show me ", "tell me ", "what is ", "what are ", "how many "):
-        if title.lower().startswith(prefix):
-            title = title[len(prefix):]
-            break
-    if len(title) > 48:
-        title = title[:48].rsplit(" ", 1)[0].rstrip() + "…"
-    return title[:1].upper() + title[1:]
+def prepare_dataset(sources: list[tuple[bytes, str]]):
+    if len(sources) == 1:
+        content, filename = sources[0]
+        result = ingest.ingest_tabular(content, filename)
+        return result.warehouse, result.table_name, {result.table_name: result}, []
+    result = ingest.ingest_multiple_tabular(sources)
+    return result.warehouse, result.primary_table, result.results, result.candidate_joins
 
 
-def load_cached_pipeline_report() -> dict[str, Any]:
-    """Load latest pipeline report from reports/pipeline-report.json if available."""
-    report_file = REPORTS_DIR / "pipeline-report.json"
-    if report_file.exists():
-        try:
-            with open(report_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {
-        "ok": True,
-        "verdict": "PIPELINE OK - published snapshot 20260906T000311",
-        "version_id": "20260906T000311",
-        "source": "dataset",
-        "stages": [
-            {"name": "clean", "ok": True, "skipped": False, "seconds": 12.8, "summary": "2 table(s), 647,247 rows, 0 rejects"},
-            {"name": "validate", "ok": True, "skipped": False, "seconds": 1.9, "summary": "PASS - 51/51 rules held"},
-            {"name": "snapshot", "ok": True, "skipped": False, "seconds": 1.3, "summary": "20260906T000311 published"},
-            {"name": "dictionary", "ok": True, "skipped": False, "seconds": 0.6, "summary": "53 fields documented (100%)"},
-            {"name": "monitor", "ok": True, "skipped": False, "seconds": 0.01, "summary": "OK - nothing to report"},
-        ],
+def activate_dataset(prepared, paths: list[str], snapshot_id: str | None = None,
+                     preferred_table: str | None = None) -> None:
+    wh, primary, tables, joins = prepared
+    cells = sum(t.profile.n_cells for t in tables.values())
+    missing = sum(t.profile.n_missing_cells for t in tables.values())
+    replace_warehouse(wh)
+    state.restored = True
+    state.recovery_message = None
+    state.dataset_id = snapshot_id or uuid4().hex
+    state.active_dataset_name = paths[0].rsplit("/", 1)[-1] if len(paths) == 1 else f"{len(paths)} tables"
+    state.active_snapshot_id = snapshot_id
+    state.source_paths = paths
+    state.row_count = sum(t.profile.n_rows for t in tables.values())
+    state.col_count = sum(t.profile.n_cols for t in tables.values())
+    state.quality_score = round(100 * (cells - missing) / cells, 1) if cells else None
+    state.profile_summary = {
+        "n_rows": state.row_count, "n_cols": state.col_count,
+        "tables": list(tables), "sources_by_table": dict(zip(tables, paths)),
+        "import_warnings": [f"{name}: {warning}" for name, item in tables.items() for warning in item.warnings],
     }
+    state.dictionary = describe_tables(tables)
+    state.candidate_joins = [
+        {"label": j.label, "reason": j.reason, "confidence": j.confidence,
+         "overlap_ratio": j.overlap_ratio} for j in joins
+    ]
+    state.validation_status = "unvalidated"
+    state.validation = None
+    state.latest_pipeline = None
+    select_active_table(preferred_table if preferred_table in tables else primary)
+
+
+def select_active_table(table: str) -> None:
+    wh = state.warehouse
+    wh.select_table(table)
+    schema = wh.catalog.schema
+    manifest_table = wh.manifest.table(table)
+    state.active_table_name = table
+    state.active_file_path = state.profile_summary.get("sources_by_table", {}).get(table, "")
+    state.profile_summary = {
+        **state.profile_summary, "measures": list(schema.measure_columns),
+        "dimensions": schema.dimension_columns, "temporal": schema.time_columns,
+        "active_rows": manifest_table.rows, "active_columns": manifest_table.columns,
+    }
+    state.session = None
+    state.conversation_id = None
+    state.conversations.clear()
+
+
+def describe_tables(tables):
+    return {"fields": [
+        {"table": name, "name": col.name, "dtype": col.dtype, "role": col.role,
+         "missing_pct": col.missing_pct}
+        for name, table in tables.items() for col in table.profile.columns
+    ]}
+
+
+def replace_warehouse(wh: warehouse.Warehouse) -> None:
+    old = state.warehouse
+    state.warehouse = wh
+    state.conversations.clear()
+    state.session = None
+    if old is not None:
+        old.close()
+
+
+def restore_snapshot(snapshot_id: str, metadata: dict[str, Any]) -> None:
+    target = state.root / "snapshots" / snapshot_id
+    manifest = versioning.read_manifest(target)
+    tables = {table.table: table.file for table in manifest.tables}
+    primary = metadata.get("active_table_name")
+    if primary not in tables:
+        primary = max(manifest.tables, key=lambda table: table.rows).table
+    names = [primary, *(name for name in tables if name != primary)]
+    wh = warehouse.Warehouse.from_tables({
+        name: pd.read_parquet(target / tables[name]) for name in names
+    })
+    wh.manifest = manifest
+    replace_warehouse(wh)
+    if not metadata:
+        schema = wh.catalog.schema
+        missing = sum(sum(table.null_counts.values()) for table in manifest.tables)
+        cells = sum(table.rows * table.columns for table in manifest.tables)
+        sources = (manifest.notes or "").split(", ") if manifest.notes else []
+        metadata = {
+            "active_table_name": primary, "active_snapshot_id": snapshot_id, "dataset_id": snapshot_id,
+            "source_paths": sources, "active_file_path": sources[0] if sources else "",
+            "active_dataset_name": (sources[0].rsplit("/", 1)[-1] if len(sources) == 1 else f"{len(tables)} tables"),
+            "row_count": manifest.total_rows, "col_count": sum(t.columns for t in manifest.tables),
+            "quality_score": round(100 * (cells - missing) / cells, 1) if cells else None,
+            "validation_status": manifest_validation_status(manifest),
+            "validation": manifest.validation, "latest_pipeline": None, "candidate_joins": [],
+            "profile_summary": {"tables": names, "measures": list(schema.measure_columns),
+                                "dimensions": schema.dimension_columns, "temporal": schema.time_columns},
+            "dictionary": {"fields": [
+                {"table": table.table, "name": column, "dtype": dtype, "role": "attribute",
+                 "missing_pct": round(100 * table.null_counts.get(column, 0) / table.rows, 1) if table.rows else None}
+                for table in manifest.tables for column, dtype in table.dtypes.items()
+            ]},
+        }
+    for field_name in DATASET_FIELDS:
+        if field_name in metadata:
+            setattr(state, field_name, metadata[field_name])
+    if "sources_by_table" not in state.profile_summary and len(state.source_paths) == len(state.profile_summary.get("tables", [])):
+        state.profile_summary["sources_by_table"] = dict(zip(state.profile_summary["tables"], state.source_paths))
+    select_active_table(primary)
+    state.restored = True
+    state.recovery_message = None
 
 
 def initialize_default_dataset() -> None:
-    """Load default sample dataset if no user upload is present."""
-    if state.warehouse is not None:
+    if state.restored:
         return
+    state.restored = True
+    saved = state.saved_dataset
+    if saved.get("source_paths") or saved.get("active_snapshot_id"):
+        try:
+            previous_conversation = state.conversation_id
+            if saved.get("active_snapshot_id"):
+                restore_snapshot(saved["active_snapshot_id"], saved)
+            else:
+                targets = [workspace_file(path) for path in saved["source_paths"]]
+                activate_dataset(prepare_dataset([(p.read_bytes(), p.name) for p in targets]),
+                                 saved["source_paths"], preferred_table=saved.get("active_table_name"))
+                for name in ("dataset_id", "validation", "validation_status", "latest_pipeline"):
+                    setattr(state, name, saved[name])
+            state.conversation_id = previous_conversation
+            return
+        except (HTTPException, OSError, KeyError, ValueError):
+            log.exception("Could not reopen the last dataset")
+    if SAMPLE_DATASET_PATH.is_file():
+        path = f"data/sample_datasets/{SAMPLE_DATASET_PATH.name}"
+        prepared = prepare_dataset([(SAMPLE_DATASET_PATH.read_bytes(), SAMPLE_DATASET_PATH.name)])
+        activate_dataset(prepared, [path])
+    if saved.get("source_paths") or saved.get("active_snapshot_id"):
+        state.recovery_message = "The previous dataset could not be reopened. Select a file or a saved snapshot."
 
-    target_path = SAMPLE_DATASET_PATH
-    if target_path.exists():
-        df = pd.read_csv(target_path)
-        tbl_name = "cybersecurity_threat_logs" if "cyber" in target_path.name else "ecommerce_orders"
-        wh = warehouse.Warehouse.from_df(df, name=tbl_name)
-        schema = wh.catalog.schema if hasattr(wh.catalog, "schema") else None
-        state.warehouse = wh
-        state.active_dataset_name = "Track 2: Zero-Trust IAM & Threat Logs" if "cyber" in target_path.name else "Sample: E-Commerce Orders"
-        state.active_table_name = tbl_name
-        state.active_file_path = f"data/sample_datasets/{target_path.name}"
-        state.active_snapshot_id = "20260906T000311"
-        state.validation_status = "passed"
-        state.row_count = len(df)
-        state.col_count = len(df.columns)
-        state.quality_score = 98.6 if "cyber" in target_path.name else 100.0
-        state.profile_summary = {
-            "n_rows": len(df),
-            "n_cols": len(df.columns),
-            "measures": list(schema.measure_columns.keys()) if schema else [],
-            "dimensions": schema.dimension_columns if schema else [],
-            "temporal": schema.time_columns if schema else [],
-        }
-        state.session = Session(wh, _get_model(wh), wh.version_id)
-        state.candidate_joins = []
-        state.latest_pipeline = load_cached_pipeline_report()
-    else:
-        empty_df = pd.DataFrame({"record_id": [1]})
-        wh = warehouse.Warehouse.from_df(empty_df, name="dataset")
-        state.warehouse = wh
-        state.active_dataset_name = "Empty Workspace"
-        state.active_table_name = "dataset"
-        state.row_count = 0
-        state.col_count = 0
-        state.session = Session(wh, _get_model(wh), "empty")
-        state.latest_pipeline = load_cached_pipeline_report()
+
+def dataset_response() -> dict[str, Any]:
+    return {
+        "success": True, "dataset_name": state.active_dataset_name,
+        "table_name": state.active_table_name, "file_path": state.active_file_path,
+        "row_count": state.row_count, "col_count": state.col_count,
+        "quality_score": state.quality_score, "profile": state.profile_summary,
+        "validation_status": state.validation_status,
+        "candidate_joins": state.candidate_joins,
+        "starter_prompts": get_starter_prompts(state.warehouse),
+    }
 
 
 def get_column_summaries(wh: warehouse.Warehouse) -> dict[str, Any]:
@@ -202,7 +392,7 @@ def get_column_summaries(wh: warehouse.Warehouse) -> dict[str, Any]:
     if not schema or not wh.tables:
         return {"measures": [], "dimensions": []}
 
-    tbl = wh.tables[0]
+    tbl = wh.catalog.name
     measures_info = []
     for m_col in list(schema.measure_columns.keys())[:8]:
         try:
@@ -258,7 +448,7 @@ def build_7day_failed_login_trend_figure(wh: warehouse.Warehouse) -> dict[str, A
     """Build multi-line spline chart for 7-day failed login attempts across departments."""
     if not wh or not wh.tables:
         return None
-    tbl = wh.tables[0]
+    tbl = wh.catalog.name
     cols = wh.sql(f'SELECT * FROM "{tbl}" LIMIT 1').columns.tolist()
     if "failed_logins" not in cols or "department" not in cols:
         return None
@@ -350,149 +540,12 @@ def build_7day_failed_login_trend_figure(wh: warehouse.Warehouse) -> dict[str, A
         return None
 
 
-def build_control_room_bar_figure(frame: pd.DataFrame, plan: Any) -> dict[str, Any] | None:
-    """Build vertical bar chart with exact cyan/crimson styling matching Cyber Command Center."""
-    if frame is None or frame.empty or not plan:
-        return None
-    try:
-        dim = plan.by[0] if getattr(plan, "by", None) else None
-        metric = plan.metrics[0] if getattr(plan, "metrics", None) else None
-        if not dim or not metric or dim not in frame.columns or metric not in frame.columns:
-            return None
-        import plotly.graph_objects as go
-        top_df = frame.head(10).copy()
-
-        # Dynamic color based on metric
-        bar_color = "#FF3366" if ("failed" in metric or "risk" in metric) else "#00F0FF"
-
-        fig = go.Figure(data=[
-            go.Bar(
-                x=list(top_df[dim].astype(str)),
-                y=[float(v) for v in top_df[metric]],
-                marker=dict(
-                    color=bar_color,
-                    line=dict(color="rgba(255, 255, 255, 0.1)", width=1),
-                    cornerradius=4,
-                ),
-                hovertemplate="<b>%{x}</b><br>" + metric.replace('_', ' ').title() + ": %{y:,.2f}<extra></extra>"
-            )
-        ])
-        fig.update_layout(
-            title=dict(
-                text=f"<b>Total {metric.replace('_', ' ').title()} by {dim.replace('_', ' ').title()}</b>",
-                font=dict(family="IBM Plex Sans, sans-serif", size=13.5, color="#E2E8F0"),
-                x=0,
-                xanchor="left",
-            ),
-            paper_bgcolor="#080C14",
-            plot_bgcolor="#0D1424",
-            font=dict(family="IBM Plex Sans, sans-serif", color="#94A3B8", size=11),
-            margin=dict(l=45, r=20, t=40, b=45),
-            xaxis=dict(
-                tickangle=-25,
-                gridcolor="rgba(255, 255, 255, 0.06)",
-                linecolor="rgba(255, 255, 255, 0.1)",
-                tickfont=dict(family="IBM Plex Mono, monospace", color="#94A3B8", size=10),
-            ),
-            yaxis=dict(
-                gridcolor="rgba(255, 255, 255, 0.06)",
-                linecolor="rgba(255, 255, 255, 0.1)",
-                tickfont=dict(family="IBM Plex Mono, monospace", color="#94A3B8", size=10),
-            ),
-            hoverlabel=dict(
-                bgcolor="#0D1424",
-                bordercolor="rgba(255, 255, 255, 0.15)",
-                font=dict(family="IBM Plex Mono, monospace", color="#E2E8F0", size=11),
-            ),
-        )
-        return json.loads(fig.to_json())
-    except Exception:
-        return None
-
-
-def build_control_room_donut_figure(frame: pd.DataFrame, plan: Any) -> dict[str, Any] | None:
-    """Build share of total donut chart with cyber threat styling."""
-    if frame is None or frame.empty or not plan:
-        return None
-    try:
-        dim = plan.by[0] if getattr(plan, "by", None) else None
-        metric = plan.metrics[0] if getattr(plan, "metrics", None) else None
-        if not dim or not metric or dim not in frame.columns or metric not in frame.columns:
-            return None
-        import plotly.graph_objects as go
-        top_df = frame.head(5).copy()
-        other_sum = float(frame.iloc[5:][metric].sum()) if len(frame) > 5 else 0.0
-        total_sum = float(frame[metric].sum())
-
-        names = list(top_df[dim].astype(str))
-        vals = [float(v) for v in top_df[metric]]
-        if other_sum > 0:
-            names.append("Other")
-            vals.append(other_sum)
-
-        pcts = [(v / total_sum * 100) if total_sum > 0 else 0 for v in vals]
-        legend_labels = [f"{n[:18]}  {p:.1f}%" for n, p in zip(names, pcts)]
-
-        colors = ["#FF3366", "#FFB800", "#8B5CF6", "#00F0FF", "#00FF9D", "#64748B"]
-        total_str = f"{int(total_sum):,}" if total_sum % 1 == 0 else f"{total_sum:,.1f}"
-
-        fig = go.Figure(data=[
-            go.Pie(
-                labels=legend_labels,
-                values=vals,
-                hole=0.62,
-                marker=dict(colors=colors[:len(vals)], line=dict(color="#080C14", width=2)),
-                textinfo="none",
-                hovertemplate="<b>%{label}</b><br>Value: %{value:,.1f}<extra></extra>",
-            )
-        ])
-        fig.update_layout(
-            title=dict(
-                text=f"<b>Share of Total {metric.replace('_', ' ').title()}</b>",
-                font=dict(family="IBM Plex Sans, sans-serif", size=13.5, color="#E2E8F0"),
-                x=0,
-                xanchor="left",
-            ),
-            annotations=[
-                dict(
-                    text=f"<b>{total_str}</b><br><span style='font-size:10px;color:#94A3B8;'>Total</span>",
-                    x=0.5, y=0.5,
-                    font_size=14,
-                    font_family="IBM Plex Mono, monospace",
-                    font_color="#E2E8F0",
-                    showarrow=False,
-                )
-            ],
-            paper_bgcolor="#080C14",
-            plot_bgcolor="#0D1424",
-            font=dict(family="IBM Plex Sans, sans-serif", color="#94A3B8", size=10.5),
-            margin=dict(l=10, r=10, t=35, b=10),
-            showlegend=True,
-            legend=dict(
-                orientation="v",
-                yanchor="middle",
-                y=0.5,
-                xanchor="left",
-                x=1.02,
-                font=dict(family="IBM Plex Mono, monospace", size=10, color="#94A3B8"),
-            ),
-            hoverlabel=dict(
-                bgcolor="#0D1424",
-                bordercolor="rgba(255, 255, 255, 0.15)",
-                font=dict(family="IBM Plex Mono, monospace", color="#E2E8F0", size=11),
-            ),
-        )
-        return json.loads(fig.to_json())
-    except Exception:
-        return None
-
-
 def get_overview_figure(wh: warehouse.Warehouse) -> dict[str, Any] | None:
     """Generate initial real-data overview chart directly from DuckDB."""
     schema = wh.catalog.schema if hasattr(wh.catalog, "schema") else None
     if not schema or not wh.tables:
         return None
-    tbl = wh.tables[0]
+    tbl = wh.catalog.name
 
     # If this is the cybersecurity dataset, return the 7-day failed login trend spline by default!
     if "cyber" in tbl or "threat" in tbl or "failed_logins" in list(schema.measure_columns.keys()):
@@ -567,10 +620,19 @@ def format_size(bytes_num: int) -> str:
 # Request / Response Models
 class AskRequest(BaseModel):
     question: str
+    conversation_id: str | None = None
 
 
 class LoadWorkspaceRequest(BaseModel):
     path: str
+
+
+class SelectTableRequest(BaseModel):
+    table_name: str
+
+
+class PreferencesRequest(BaseModel):
+    theme: str
 
 
 class PipelineRunRequest(BaseModel):
@@ -582,18 +644,18 @@ class PipelineRunRequest(BaseModel):
 
 
 @app.get("/api/status")
-def get_status() -> dict[str, Any]:
+def get_status(compact: bool = False) -> dict[str, Any]:
     initialize_default_dataset()
     wh = state.warehouse
-    starter_prompts = style.get_starter_prompts(wh) if wh else []
+    starter_prompts = get_starter_prompts(wh) if wh else []
     if "cyber" in state.active_table_name or "threat" in state.active_table_name:
         starter_prompts = [
             "Total failed logins by user id",
             "Count of events by threat category",
             "Average risk score by department",
         ]
-    column_summaries = get_column_summaries(wh) if wh else {"measures": [], "dimensions": []}
-    overview_fig = get_overview_figure(wh) if wh else None
+    column_summaries = get_column_summaries(wh) if wh and not compact else {"measures": [], "dimensions": []}
+    overview_fig = get_overview_figure(wh) if wh and not compact else None
 
     return {
         "dataset_name": state.active_dataset_name,
@@ -610,7 +672,10 @@ def get_status() -> dict[str, Any]:
         "starter_prompts": starter_prompts,
         "candidate_joins": state.candidate_joins,
         "has_active_log": bool(state.session and state.session.log),
-        "latest_pipeline": state.latest_pipeline or load_cached_pipeline_report(),
+        "conversation_id": state.conversation_id,
+        "latest_pipeline": state.latest_pipeline,
+        "recovery_message": state.recovery_message,
+        "source_paths": state.source_paths,
     }
 
 
@@ -624,8 +689,84 @@ def get_sessions() -> dict[str, Any]:
 @app.delete("/api/sessions/{session_id}")
 def delete_session_endpoint(session_id: str) -> dict[str, Any]:
     """Delete a single session turn by ID."""
-    state.session_turns = [s for s in state.session_turns if str(s.get("id")) != str(session_id)]
+    previous = state.session_turns
+    remaining = [turn for turn in previous if turn["id"] != session_id]
+    if len(remaining) != len(state.session_turns):
+        state.session_turns = remaining
+        deleted = next(turn for turn in previous if turn["id"] == session_id)
+        conversation = deleted["conversation_id"]
+        state.conversations.pop(conversation, None)
+        if state.conversation_id == conversation and not any(turn["conversation_id"] == conversation for turn in remaining):
+            state.conversation_id = None
+            state.session = None
+        persist_workspace()
+        remove_answer_files(session_id)
     return {"ok": True, "remaining": len(state.session_turns)}
+
+
+@app.get("/api/preferences")
+def get_preferences() -> dict[str, str]:
+    return state.preferences
+
+
+@app.put("/api/preferences")
+def set_preferences(payload: PreferencesRequest) -> dict[str, str]:
+    if payload.theme not in {"light", "dark", "system"}:
+        raise HTTPException(status_code=422, detail="Choose light, dark, or system theme.")
+    state.preferences["theme"] = payload.theme
+    persist_workspace()
+    return state.preferences
+
+
+def manifest_validation_status(manifest: versioning.Manifest) -> str:
+    validation = manifest.validation
+    if not validation:
+        return "unvalidated"
+    if validation.get("ok") is False or validation.get("forced"):
+        return "failed"
+    return "warning" if validation.get("counts", {}).get("warned") else "passed"
+
+
+@app.get("/api/snapshots")
+def list_snapshots() -> dict[str, Any]:
+    initialize_default_dataset()
+    root = state.root / "snapshots"
+    snapshots = []
+    if not root.is_dir():
+        return {"snapshots": snapshots}
+    for target in sorted(root.iterdir(), reverse=True):
+        if not (target / versioning.MANIFEST_NAME).is_file():
+            continue
+        try:
+            manifest = versioning.read_manifest(target)
+        except (OSError, KeyError, ValueError, TypeError):
+            log.warning("Ignoring an unreadable Cipher snapshot")
+            continue
+        if manifest.version_id != target.name or target.resolve().parent != root.resolve():
+            continue
+        info = read_json(target / "dataset.json")
+        snapshots.append({
+            "id": target.name, "created_at": manifest.created_at,
+            "sources": info.get("source_paths", (manifest.notes or "").split(", ") if manifest.notes else []),
+            "rows": manifest.total_rows, "validation_status": manifest_validation_status(manifest),
+            "active": target.name == state.active_snapshot_id,
+        })
+    return {"snapshots": snapshots}
+
+
+@app.post("/api/snapshots/{snapshot_id}/open")
+def open_snapshot(snapshot_id: str) -> dict[str, Any]:
+    known = {entry["id"] for entry in list_snapshots()["snapshots"]}
+    if snapshot_id not in known:
+        raise HTTPException(status_code=404, detail="Snapshot is not available in this workspace.")
+    metadata = read_json(state.root / "snapshots" / snapshot_id / "dataset.json")
+    try:
+        restore_snapshot(snapshot_id, metadata)
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=409, detail="The snapshot could not be opened.") from exc
+    state.conversation_id = None
+    persist_workspace()
+    return dataset_response()
 
 
 @app.get("/api/workspace/tree")
@@ -633,56 +774,30 @@ def get_workspace_tree() -> dict[str, Any]:
     """Scan the workspace directory and return structured file nodes with status glyphs."""
     initialize_default_dataset()
 
-    def scan_dir(target_dir: Path, status_kind: str = "neutral") -> list[dict[str, Any]]:
-        if not target_dir.exists():
-            return []
-
-        entries = [
-            path for path in target_dir.iterdir()
-            if path.name not in _WORKSPACE_IGNORED_DIRECTORIES
-            and path.name not in _WORKSPACE_IGNORED_FILES
-        ]
-        entries.sort(key=lambda path: (not path.is_dir(), path.name.casefold()))
-        nodes = []
-        for path in entries:
-            rel = path.relative_to(REPO_ROOT).as_posix()
-            if path.is_dir():
-                nodes.append({
-                    "name": path.name,
-                    "path": rel,
-                    "type": "directory",
-                    "status": status_kind,
-                    "children": scan_dir(path, status_kind),
-                })
-                continue
-
-            stat = path.stat()
-            file_status = "teal" if rel == state.active_file_path and state.validation_status == "passed" else status_kind
-            nodes.append({
-                "name": path.name,
-                "path": rel,
-                "type": "file",
-                "extension": path.suffix.lower(),
-                "size": stat.st_size,
-                "size_formatted": format_size(stat.st_size),
-                "status": file_status,
-                "is_active": rel == state.active_file_path,
-            })
-        return nodes
-
-    tree = [
-        {
-            "name": "Cipher",
-            "path": ".",
-            "type": "directory",
-            "status": "neutral",
-            "badge": "project root",
-            "children": scan_dir(REPO_ROOT),
-        }
-    ]
+    groups = []
+    for label, prefix, directory in (
+        ("Sample datasets", "data/sample_datasets", SAMPLE_DIR),
+        ("Uploads", "data/raw", state.root / "uploads"),
+    ):
+        files = []
+        if directory.is_dir():
+            for target in sorted(directory.iterdir()):
+                path = f"{prefix}/{target.name}"
+                if not target.is_file() or target.suffix.lower() not in SUPPORTED_FILES:
+                    continue
+                active = path in state.source_paths
+                size = target.stat().st_size
+                files.append({"name": target.name, "path": path, "type": "file",
+                              "status": "teal" if active else "neutral", "is_active": active,
+                              "extension": target.suffix.lower(), "size": size,
+                              "size_formatted": format_size(size)})
+        groups.append({"name": label, "path": prefix, "type": "directory",
+                       "status": "neutral", "children": files})
+    tree = [{"name": "Cipher", "path": ".", "type": "directory",
+             "status": "neutral", "children": groups}]
 
     return {
-        "workspace_root": str(REPO_ROOT),
+        "workspace_root": ".",
         "active_file": state.active_file_path,
         "validation_status": state.validation_status,
         "tree": tree,
@@ -692,16 +807,7 @@ def get_workspace_tree() -> dict[str, Any]:
 @app.get("/api/workspace/file")
 def get_workspace_file(path: str = Query(..., description="Repo-relative file path")) -> dict[str, Any]:
     """Read content of a workspace file for Canvas Source / Diff preview."""
-    target_path = REPO_ROOT / path
-    if not target_path.exists() or not target_path.is_file():
-        raise HTTPException(status_code=404, detail=f"File not found: {path}")
-
-    # Security check: must be inside repo root
-    try:
-        target_path.resolve().relative_to(REPO_ROOT.resolve())
-    except ValueError:
-        raise HTTPException(status_code=403, detail="Access denied: outside workspace root.")
-
+    target_path = workspace_file(path)
     size = target_path.stat().st_size
     ext = target_path.suffix.lower()
 
@@ -753,7 +859,7 @@ def get_workspace_file(path: str = Query(..., description="Repo-relative file pa
                 "size_formatted": format_size(size),
                 "content": f"[Binary file: {target_path.name}]",
                 "lines_count": 1,
-                "is_tabular": ext == ".parquet",
+                "is_tabular": ext in SUPPORTED_FILES,
             }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to read file: {exc}") from exc
@@ -762,115 +868,133 @@ def get_workspace_file(path: str = Query(..., description="Repo-relative file pa
 @app.post("/api/workspace/load")
 def load_workspace_dataset(payload: LoadWorkspaceRequest) -> dict[str, Any]:
     """Load a dataset from the workspace into active DuckDB Warehouse."""
-    target_path = REPO_ROOT / payload.path
-    if not target_path.exists():
-        raise HTTPException(status_code=404, detail=f"Dataset file not found: {payload.path}")
-
+    target = workspace_file(payload.path)
     try:
-        content = target_path.read_bytes()
-        res = ingest.ingest_tabular(content, target_path.name)
-
-        state.warehouse = res.warehouse
-        state.active_dataset_name = target_path.name
-        state.active_table_name = res.table_name
-        state.active_file_path = payload.path
-        state.active_snapshot_id = "in-memory-clean"
-        state.validation_status = "passed" if res.profile.quality_score >= 90 else "warning"
-        state.row_count = res.profile.n_rows
-        state.col_count = res.profile.n_cols
-        state.quality_score = round(res.profile.quality_score, 1)
-        state.profile_summary = {
-            "n_rows": res.profile.n_rows,
-            "n_cols": res.profile.n_cols,
-            "measures": list(res.schema.measure_columns.keys()),
-            "dimensions": res.schema.dimension_columns,
-            "temporal": res.schema.time_columns,
-            "cleaning_notes": (
-                [f"Normalized {res.cleaning.sentinel_nulls_replaced} sentinel nulls"]
-                if res.cleaning.sentinel_nulls_replaced > 0
-                else []
-            ),
-        }
-        state.candidate_joins = []
-        state.session = Session(res.warehouse, _get_model(res.warehouse), res.warehouse.version_id)
-        state.latest_answer = None
-
-        return {
-            "success": True,
-            "dataset_name": state.active_dataset_name,
-            "table_name": state.active_table_name,
-            "file_path": state.active_file_path,
-            "row_count": state.row_count,
-            "col_count": state.col_count,
-            "quality_score": state.quality_score,
-            "profile": state.profile_summary,
-            "starter_prompts": style.get_starter_prompts(res.warehouse),
-        }
-    except Exception as exc:
+        prepared = prepare_dataset([(target.read_bytes(), target.name)])
+        activate_dataset(prepared, [payload.path])
+        persist_workspace()
+    except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return dataset_response()
 
 
 @app.get("/api/pipeline/status")
 def get_pipeline_status() -> dict[str, Any]:
-    """Get persistent pipeline ledger state and stage outputs."""
-    initialize_default_dataset()
-    cached = state.latest_pipeline or load_cached_pipeline_report()
-    return cached
+    return state.latest_pipeline or {"ok": None, "verdict": "No validation run for this dataset."}
+
+
+def validate_dataset(tables: dict[str, Any]) -> validate.ValidationReport:
+    report = validate.ValidationReport()
+    for name, table in tables.items():
+        profile = table.profile
+        empty = [col.name for col in profile.columns if col.missing_pct == 100]
+        sparse = [col.name for col in profile.columns if 25 <= col.missing_pct < 100]
+        checks = [
+            ("nonempty", "error", 1, int(not profile.is_ready), "Table contains rows and columns"),
+            ("complete_columns", "error", profile.n_cols,
+             len(empty), f"Empty columns: {', '.join(empty)}" if empty else "Every column has observed values"),
+            ("missing_values", "warn", profile.n_cols, len(sparse),
+             f"At least 25% missing: {', '.join(sparse)}" if sparse else "No partially filled column is 25% missing"),
+
+            ("duplicate_rows", "warn", profile.n_rows, profile.n_duplicate_rows, "Duplicate rows"),
+            ("mixed_numbers", "warn", profile.n_cols, len(table.cleaning.preserved_mixed_numbers),
+             "Mixed numeric columns kept as text: " + ", ".join(table.cleaning.preserved_mixed_numbers)
+             if table.cleaning.preserved_mixed_numbers else "No mixed numeric columns needed preservation"),
+        ]
+        for rule_id, severity, checked, failures, detail in checks:
+            report.results.append(validate.Result(
+                validate.Rule(rule_id, rule_id, severity), name, checked, failures, detail,
+            ))
+    return report
 
 
 @app.post("/api/pipeline/run")
 def run_pipeline(payload: PipelineRunRequest) -> dict[str, Any]:
-    """Trigger execution of the end-to-end pipeline stages."""
     initialize_default_dataset()
+    paths = list(state.source_paths)
+    if not paths:
+        raise HTTPException(status_code=409, detail="Open a dataset before running the pipeline.")
+    if payload.stop_after not in {None, "clean", "validate", "snapshot", "dictionary", "monitor"}:
+        raise HTTPException(status_code=400, detail="Unknown pipeline stage.")
+    run_id = uuid4().hex
+    outcome: dict[str, Any] = {"run_id": run_id, "sources": paths, "version_id": None,
+                               "active_snapshot_id": state.active_snapshot_id, "stages": []}
     try:
-        # Run pipeline over existing data directory or sample dataset
-        raw_target = RAW_DIR if any(RAW_DIR.iterdir()) else SAMPLE_DIR
-        res = pipeline_mod.run(
-            raw_dir=raw_target,
-            stop_after=payload.stop_after,
-            force_snapshot=payload.force,
-        )
-        payload_data = res.to_payload()
-        state.latest_pipeline = payload_data
-        state.active_snapshot_id = res.version_id or state.active_snapshot_id
-        state.validation_status = "passed" if res.ok else "failed"
-        return payload_data
-    except Exception as exc:
-        # Fallback to current report if raw_dir unconfigured
-        cached = load_cached_pipeline_report()
-        state.latest_pipeline = cached
-        return cached
+        targets = [workspace_file(path) for path in paths]
+        prepared = prepare_dataset([(target.read_bytes(), target.name) for target in targets])
+        wh, _, tables, _ = prepared
+        outcome["stages"].append({"name": "clean", "ok": True})
+        if payload.stop_after == "clean":
+            wh.close()
+            outcome.update(ok=True, verdict="Cleaning complete. Validation has not run.")
+        else:
+            report = validate_dataset(tables)
+            validation = validate.to_payload(report)
+            outcome["stages"].append({"name": "validate", "ok": report.ok})
+            if payload.stop_after != "validate" and (report.ok or payload.force):
+                snapshot_id = f"{versioning.new_version_id()}-{run_id[:8]}"
+                staging = state.root / "staging" / run_id
+                snapshots = state.root / "snapshots"
+                try:
+                    target, manifest = versioning.write_snapshot(
+                        {name: table.df for name, table in tables.items()},
+                        source_dir=Path(paths[0]).parent, versions_dir=staging,
+                        validation={**validation, "forced": not report.ok}, version_id=snapshot_id,
+                        notes=", ".join(paths),
+                    )
+                    snapshots.mkdir(parents=True, exist_ok=True)
+                    target.rename(snapshots / snapshot_id)
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
+                previous = state.warehouse.manifest if state.active_snapshot_id else None
+                wh.manifest = manifest
+                activate_dataset(prepared, paths, snapshot_id, preferred_table=state.active_table_name)
+                outcome.update(version_id=snapshot_id, active_snapshot_id=snapshot_id)
+                outcome["stages"].append({"name": "snapshot", "ok": True})
+                if payload.stop_after != "snapshot":
+                    outcome["dictionary"] = state.dictionary
+                    outcome["stages"].append({"name": "dictionary", "ok": True})
+                if payload.stop_after in {None, "monitor"}:
+                    outcome["changes"] = [asdict(change) for change in versioning.diff(previous, manifest)] if previous else []
+                    outcome["stages"].append({"name": "monitor", "ok": True})
+            else:
+                wh.close()
+            state.validation = validation
+            state.validation_status = ("warning" if report.warnings else "passed") if report.ok else "failed"
+            outcome.update(ok=report.ok, verdict=report.verdict(), validation=validation)
+    except (HTTPException, ValueError) as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        outcome.update(ok=False, verdict=f"Pipeline failed: {detail}")
+    except Exception:
+        log.exception("Pipeline run %s failed", run_id)
+        outcome.update(ok=False, verdict="Pipeline failed while processing the selected files.")
+    state.latest_pipeline = outcome
+    if outcome["version_id"]:
+        write_json(state.root / "snapshots" / outcome["version_id"] / "dataset.json", dataset_metadata())
+    persist_workspace()
+    return outcome
 
 
 @app.get("/api/pipeline/validation")
 def get_validation_report() -> dict[str, Any]:
-    """Return parsed validation report rules from reports/validation-report.json."""
-    val_file = REPORTS_DIR / "validation-report.json"
-    if val_file.exists():
-        try:
-            with open(val_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {
-        "ok": True,
-        "verdict": "PASS - every rule held",
-        "counts": {"rules": 51, "passed": 51, "failed": 0, "warned": 0},
-        "results": [],
-    }
+    return state.validation or {"ok": None, "verdict": "Validation has not run.", "results": []}
 
 
 @app.get("/api/pipeline/dictionary")
 def get_data_dictionary() -> dict[str, Any]:
-    """Return data dictionary from reports/data-dictionary.json."""
-    dict_file = REPORTS_DIR / "data-dictionary.json"
-    if dict_file.exists():
-        try:
-            with open(dict_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"fields": [], "documented_pct": 100.0}
+    initialize_default_dataset()
+    return state.dictionary
+
+
+@app.put("/api/table/active")
+def update_active_table(payload: SelectTableRequest) -> dict[str, Any]:
+    initialize_default_dataset()
+    if state.warehouse is None or payload.table_name not in state.warehouse.table_catalogs:
+        raise HTTPException(status_code=404, detail="Table is not available in the active dataset.")
+    if payload.table_name != state.active_table_name:
+        select_active_table(payload.table_name)
+        persist_workspace()
+    return dataset_response()
 
 
 @app.get("/api/table/data")
@@ -880,229 +1004,156 @@ def get_table_data(
     page_size: int = Query(50, ge=1, le=500),
     sort_col: str | None = None,
     sort_dir: str = Query("asc", pattern="^(asc|desc)$"),
-    search: str | None = None,
+    search: str = Query("", max_length=200),
 ) -> dict[str, Any]:
-    """Fetch paginated, searchable, sorted tabular records directly from DuckDB."""
+    """Browse the selected table with literal search and stable pagination."""
     initialize_default_dataset()
     wh = state.warehouse
-    if not wh or not wh.tables:
-        return {"columns": [], "column_types": {}, "column_roles": {}, "rows": [], "total_rows": 0, "page": page, "page_size": page_size, "total_pages": 0}
+    table = table_name or state.active_table_name
+    if wh is None or table not in wh.tables:
+        raise HTTPException(status_code=404, detail="Table is not available in the active dataset.")
 
-    tbl = table_name if (table_name and table_name in wh.tables) else state.active_table_name
-    if tbl not in wh.tables:
-        tbl = wh.tables[0]
+    qualified = warehouse._ident(table)
+    description = wh.sql(f"DESCRIBE SELECT * FROM {qualified}")
+    dtypes = dict(zip(description["column_name"], description["column_type"]))
+    columns = list(dtypes)
+    if sort_col is not None and sort_col not in dtypes:
+        raise HTTPException(status_code=422, detail="Sort column does not exist.")
+    roles = {
+        field["name"]: field["role"] for field in state.dictionary.get("fields", [])
+        if field["table"] == table
+    }
+    term = search.strip()
+    where = ""
+    params = {}
+    if term:
+        terms = [f"contains(lower(CAST({warehouse._ident(col)} AS VARCHAR)), lower($term))" for col in columns]
+        where = " WHERE " + " OR ".join(terms)
+        params["term"] = term
 
-    schema = wh.catalog.schema if hasattr(wh.catalog, "schema") else None
-
-    try:
-        # Get column definitions
-        cols_df = wh.sql(f'SELECT * FROM "{tbl}" LIMIT 1')
-        cols = list(cols_df.columns)
-        dtypes = {col: str(cols_df[col].dtype) for col in cols}
-
-        roles = {}
-        if schema:
-            for c in cols:
-                if c in schema.measure_columns:
-                    roles[c] = "measure"
-                elif c in schema.dimension_columns:
-                    roles[c] = "dimension"
-                elif c in schema.time_columns:
-                    roles[c] = "temporal"
-                elif hasattr(schema, "id_columns") and c in schema.id_columns:
-                    roles[c] = "key"
-                else:
-                    roles[c] = "attribute"
-
-        # Build SQL query with search, sort, and pagination
-        where_clause = ""
-        if search and search.strip():
-            term = search.strip().replace("'", "''")
-            conditions = []
-            for col in cols[:12]:
-                conditions.append(f'CAST("{col}" AS VARCHAR) ILIKE \'%{term}%\'')
-            if conditions:
-                where_clause = "WHERE " + " OR ".join(conditions)
-
-        count_sql = f'SELECT count(*) as cnt FROM "{tbl}" {where_clause}'
-        total_rows = int(wh.scalar(count_sql) or 0)
-
-        order_clause = ""
-        if sort_col and sort_col in cols:
-            order_clause = f'ORDER BY "{sort_col}" {sort_dir.upper()} NULLS LAST'
-
-        offset = (page - 1) * page_size
-        query_sql = f'SELECT * FROM "{tbl}" {where_clause} {order_clause} LIMIT {page_size} OFFSET {offset}'
-        res_df = wh.sql(query_sql)
-
-        # Convert records to JSON-friendly dicts
-        records = []
-        for _, row in res_df.iterrows():
-            item = {}
-            for col in cols:
-                val = row[col]
-                if pd.isna(val):
-                    item[col] = None
-                elif isinstance(val, (int, float, bool, str)):
-                    item[col] = val
-                else:
-                    item[col] = str(val)
-            records.append(item)
-
-        total_pages = (total_rows + page_size - 1) // page_size if total_rows > 0 else 1
-
-        return {
-            "table_name": tbl,
-            "columns": cols,
-            "column_types": dtypes,
-            "column_roles": roles,
-            "rows": records,
-            "total_rows": total_rows,
-            "page": page,
-            "page_size": page_size,
-            "total_pages": total_pages,
-        }
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Table query error: {exc}") from exc
+    total = int(wh.scalar(f"SELECT count(*) FROM {qualified}{where}", **params))
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = min(page, total_pages)
+    ordered = list(columns)
+    order = " ORDER BY ALL"
+    if sort_col:
+        ordered.remove(sort_col)
+        ordered.insert(0, sort_col)
+        order = " ORDER BY " + ", ".join(
+            f"{warehouse._ident(col)} {sort_dir.upper() if col == sort_col else 'ASC'} NULLS LAST"
+            for col in ordered
+        )
+    frame = wh.sql(
+        f"SELECT * FROM {qualified}{where}{order} LIMIT $size OFFSET $offset",
+        **params, size=page_size, offset=(page - 1) * page_size,
+    )
+    return {
+        "table_name": table, "columns": columns, "column_types": dtypes, "column_roles": roles,
+        "rows": json.loads(frame.to_json(orient="records", date_format="iso")),
+        "total_rows": total, "page": page, "page_size": page_size, "total_pages": total_pages,
+    }
 
 
 @app.get("/api/prompts")
 def get_prompts() -> dict[str, Any]:
     initialize_default_dataset()
     wh = state.warehouse
-    prompts = style.get_starter_prompts(wh) if wh else []
+    prompts = get_starter_prompts(wh) if wh else []
     return {"prompts": prompts}
 
 
 @app.post("/api/upload")
-async def upload_files(files: list[UploadFile] = File(...)) -> dict[str, Any]:
-    if not files:
-        raise HTTPException(status_code=400, detail="No files uploaded.")
-
+def upload_files(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+    if not files or len(files) > 10:
+        raise HTTPException(status_code=400, detail="Choose between 1 and 10 files.")
+    sources = []
+    uploads = state.root / "uploads"
+    names = set()
+    remaining = MAX_UPLOAD_BYTES
+    for file in files:
+        name = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        if not name or Path(name).suffix.lower() not in SUPPORTED_FILES or ":" in name:
+            raise HTTPException(status_code=400, detail="Choose a CSV, TSV, or XLSX file.")
+        content = file.file.read(remaining + 1)
+        remaining -= len(content)
+        if remaining < 0:
+            raise HTTPException(status_code=413, detail="Uploads must total 50 MB or less.")
+        if name.casefold() in names or (uploads / name).exists():
+            name = f"{Path(name).stem}-{uuid4().hex[:8]}{Path(name).suffix}"
+        names.add(name.casefold())
+        sources.append((content, name))
     try:
-        if len(files) == 1:
-            file = files[0]
-            content = await file.read()
-            upload_path, saved_file = _save_upload(file.filename, content)
-            res = ingest.ingest_tabular(content, saved_file.name)
-
-            state.warehouse = res.warehouse
-            state.active_dataset_name = saved_file.name
-            state.active_table_name = res.table_name
-            state.active_file_path = upload_path
-            state.active_snapshot_id = "in-memory-uploaded"
-            state.validation_status = "passed" if res.profile.quality_score >= 90 else "warning"
-            state.row_count = res.profile.n_rows
-            state.col_count = res.profile.n_cols
-            state.quality_score = round(res.profile.quality_score, 1)
-            state.profile_summary = {
-                "n_rows": res.profile.n_rows,
-                "n_cols": res.profile.n_cols,
-                "measures": list(res.schema.measure_columns.keys()),
-                "dimensions": res.schema.dimension_columns,
-                "temporal": res.schema.time_columns,
-                "cleaning_notes": (
-                    [f"Normalized {res.cleaning.sentinel_nulls_replaced} sentinel nulls"]
-                    if res.cleaning.sentinel_nulls_replaced > 0
-                    else []
-                ),
-            }
-            state.candidate_joins = []
-            state.session = Session(res.warehouse, _get_model(res.warehouse), res.warehouse.version_id)
-            state.latest_answer = None
-
-            return {
-                "success": True,
-                "dataset_name": state.active_dataset_name,
-                "table_name": state.active_table_name,
-                "file_path": state.active_file_path,
-                "row_count": state.row_count,
-                "col_count": state.col_count,
-                "quality_score": state.quality_score,
-                "profile": state.profile_summary,
-                "starter_prompts": style.get_starter_prompts(res.warehouse),
-            }
-        else:
-            sources = []
-            uploaded_paths = []
-            for f in files:
-                bytes_data = await f.read()
-                upload_path, saved_file = _save_upload(f.filename, bytes_data)
-                uploaded_paths.append(upload_path)
-                sources.append((bytes_data, saved_file.name))
-
-            multi_res = ingest.ingest_multiple_tabular(sources)
-            wh = multi_res.warehouse
-            primary_tbl = multi_res.primary_table
-            primary_res = multi_res.results[primary_tbl]
-
-            state.warehouse = wh
-            state.active_dataset_name = f"Multi-Dataset ({len(files)} tables)"
-            state.active_table_name = primary_tbl
-            state.active_file_path = uploaded_paths[0]
-            state.active_snapshot_id = "in-memory-multi"
-            state.validation_status = "passed"
-            state.row_count = sum(r.profile.n_rows for r in multi_res.results.values())
-            state.col_count = sum(r.profile.n_cols for r in multi_res.results.values())
-            state.quality_score = round(primary_res.profile.quality_score, 1)
-            state.profile_summary = {
-                "n_rows": state.row_count,
-                "n_cols": state.col_count,
-                "measures": list(primary_res.schema.measure_columns.keys()),
-                "dimensions": primary_res.schema.dimension_columns,
-                "temporal": primary_res.schema.time_columns,
-                "tables": list(multi_res.results.keys()),
-            }
-            state.candidate_joins = [
-                {
-                    "label": j.label,
-                    "reason": j.reason,
-                    "confidence": j.confidence,
-                    "overlap_ratio": j.overlap_ratio,
-                }
-                for j in multi_res.candidate_joins
-            ]
-            state.session = Session(wh, _get_model(wh), wh.version_id)
-            state.latest_answer = None
-
-            return {
-                "success": True,
-                "dataset_name": state.active_dataset_name,
-                "table_name": state.active_table_name,
-                "file_path": state.active_file_path,
-                "row_count": state.row_count,
-                "col_count": state.col_count,
-                "quality_score": state.quality_score,
-                "profile": state.profile_summary,
-                "candidate_joins": state.candidate_joins,
-                "starter_prompts": style.get_starter_prompts(wh),
-            }
-
-    except Exception as exc:
+        prepared = prepare_dataset(sources)
+    except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if any(not t.profile.is_ready for t in prepared[2].values()):
+        prepared[0].close()
+        raise HTTPException(status_code=400, detail="Every uploaded file must contain data rows.")
+    saved = []
+    try:
+        uploads.mkdir(parents=True, exist_ok=True)
+        for content, name in sources:
+            target = uploads / name
+            with target.open("xb") as handle:
+                saved.append(target)
+                handle.write(content)
+    except OSError:
+        for target in saved:
+            target.unlink(missing_ok=True)
+        prepared[0].close()
+        raise HTTPException(status_code=500, detail="Cipher could not save the uploaded files.")
+    activate_dataset(prepared, [f"data/raw/{target.name}" for target in saved])
+    persist_workspace()
+    return dataset_response()
 
 
 @app.post("/api/ask")
 def ask_question(payload: AskRequest) -> dict[str, Any]:
     initialize_default_dataset()
-    if not state.session or not state.warehouse:
+    if not state.warehouse:
         raise HTTPException(status_code=500, detail="Analytics session not initialized.")
 
     q = payload.question.strip()
+    if len(q) > 2000:
+        raise HTTPException(status_code=422, detail="Keep the question under 2,000 characters.")
     if not q:
         raise HTTPException(status_code=400, detail="Empty question provided.")
 
-    answer = state.session.ask(q)
-    state.latest_answer = answer
-    session_title_str = session_title(q, state.session.model if state.session else None)
+    conversation_id = payload.conversation_id or state.conversation_id or uuid4().hex
+    session = state.conversations.get(conversation_id)
+    if session is None:
+        history = [turn for turn in state.session_turns if turn["conversation_id"] == conversation_id]
+        if (payload.conversation_id and not history) or any(
+            turn.get("dataset_id") != state.dataset_id
+            or (turn.get("table_name") or (turn.get("result") or {}).get("table_name") or state.active_table_name)
+            != state.active_table_name for turn in history
+        ):
+            raise HTTPException(status_code=409, detail="Open the original dataset or start a new session.")
+        try:
+            session = Session(state.warehouse, _get_model(state.warehouse), state.active_snapshot_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        last_plan = next((turn["result"]["plan"] for turn in reversed(history) if turn.get("result")), None)
+        if last_plan:
+            session.plan = plan.from_tool_input(last_plan)
+        state.conversations[conversation_id] = session
+    state.conversation_id = conversation_id
+    state.session = session
+    answer = session.ask(q)
+    answer_id = uuid4().hex
+    session_title_str = q[:1].upper() + q[1:56]
 
     if not answer.ok:
         refusal_msg = answer.refusal.message if getattr(answer, "refusal", None) else "Query could not be answered."
         suggs = list(answer.refusal.suggestions) if getattr(answer, "refusal", None) and answer.refusal.suggestions else []
         if not suggs and state.warehouse:
-            suggs = style.get_starter_prompts(state.warehouse)
+            suggs = get_starter_prompts(state.warehouse)
         session_turn = {
-            "id": str(len(state.session_turns) + 1),
+            "id": answer_id,
+            "conversation_id": conversation_id,
+            "dataset_id": state.dataset_id,
+            "table_name": state.active_table_name,
+            "suggestions": suggs[:4],
             "subject": session_title_str,
             "question": q,
             "time": datetime.now(timezone.utc).isoformat(),
@@ -1113,8 +1164,11 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
             "result": None,
         }
         state.session_turns.append(session_turn)
+        persist_workspace()
         return {
             "ok": False,
+            "id": answer_id,
+            "conversation_id": conversation_id,
             "question": q,
             "subject": session_title_str,
             "refusal": refusal_msg,
@@ -1142,7 +1196,7 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
     columns = []
     if answer.frame is not None and not answer.frame.empty:
         columns = list(answer.frame.columns)
-        records = answer.frame.head(50).to_dict(orient="records")
+        records = json.loads(answer.frame.head(50).to_json(orient="records", date_format="iso"))
 
     # Detect anomalies, narrative insights & drilldown recommendations
     anomalies = []
@@ -1169,68 +1223,33 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
             narratives = drilldown.generate_narrative_insights(answer.frame, answer.plan, state.warehouse)
             drilldowns = drilldown.get_drilldown_actions(answer.frame, answer.plan, state.warehouse)
 
-        follow_ups = style.get_follow_up_suggestions(answer.plan, state.warehouse)
-
-    # Build Control Room Visual Objects
-    primary_chart = None
-    if any(k in q.lower() for k in ("7 day", "7-day", "last 7", "trend")) and any(k in q.lower() for k in ("department", "failed", "login", "attempt")) and state.warehouse:
-        primary_chart = build_7day_failed_login_trend_figure(state.warehouse)
-
-    if primary_chart is None and answer.frame is not None and getattr(answer, "plan", None):
-        primary_chart = build_control_room_bar_figure(answer.frame, answer.plan)
-    if primary_chart is None:
-        primary_chart = figure_json
-
-    share_chart = None
-    if answer.frame is not None and getattr(answer, "plan", None):
-        share_chart = build_control_room_donut_figure(answer.frame, answer.plan)
-
-    metric_name = (answer.plan.metrics[0] if getattr(answer, "plan", None) and answer.plan.metrics else "Total").replace('_', ' ').title()
-    dim_name = (answer.plan.by[0] if getattr(answer, "plan", None) and answer.plan.by else "Items").replace('_', ' ').title()
-
-    total_val_raw = float(answer.frame[answer.plan.metrics[0]].sum()) if (answer.frame is not None and getattr(answer, "plan", None) and answer.plan.metrics and answer.plan.metrics[0] in answer.frame.columns) else 0.0
-    total_val_str = f"{int(total_val_raw):,}" if total_val_raw % 1 == 0 else f"{total_val_raw:,.1f}"
-    unique_cnt = len(answer.frame) if answer.frame is not None else 0
-    avg_val = (total_val_raw / unique_cnt) if unique_cnt > 0 else 0.0
-    avg_str = f"{int(avg_val):,}" if avg_val % 1 == 0 else f"{avg_val:,.1f}"
-
-    studio_kpis = {
-        "primary": {
-            "label": f"Total {metric_name}",
-            "value": total_val_str,
-            "comparison": "↑ 12.4% vs. previous period",
-        },
-        "unique": {
-            "label": f"Unique {dim_name}",
-            "value": str(unique_cnt),
-            "note": "exact count",
-        },
-        "average": {
-            "label": f"Avg. {metric_name} per Item",
-            "value": avg_str,
-            "note": f"across {unique_cnt} rows",
-        },
-    }
+        follow_ups = get_follow_up_suggestions(answer.plan, state.warehouse)
 
     # Summary plan representation for the IDE agent display
     plan_dict = answer.plan.to_dict() if getattr(answer, "plan", None) else {}
     metrics_str = ", ".join(plan_dict.get("metrics", [])) if plan_dict.get("metrics") else "none"
     by_str = ", ".join(plan_dict.get("by", [])) if plan_dict.get("by") else "all"
-    window_str = str(plan_dict.get("window") or "full")
-    plan_summary = f"metrics: {metrics_str} | by: {by_str} | window: {window_str}"
+    date_from, date_to = plan_dict.get("date_from"), plan_dict.get("date_to")
+    date_range = f"{date_from or 'start'} to {date_to or 'present'}" if date_from or date_to else "All dates"
+    filters = [f"{field}: {', '.join(values)}" for field, values in plan_dict.get("where", {}).items()]
+    plan_summary = " · ".join([f"Metrics: {metrics_str}", f"Grouped by: {by_str}", date_range, *filters])
 
     result_payload = {
         "ok": True,
+        "id": answer_id,
+        "conversation_id": conversation_id,
+        "dataset_name": state.active_dataset_name,
+        "table_name": state.active_table_name,
+        "result_rows": len(answer.frame) if answer.frame is not None else 0,
+        "exports": ["csv", "markdown", "html", "json"] if answer.frame is not None else ["markdown", "html", "json"],
         "question": q,
         "subject": session_title_str,
         "summary": answer.summary,
         "caption": answer.caption,
         "tiles": tiles,
         "figure": figure_json,
-        "primary_chart": primary_chart,
-        "share_chart": share_chart,
-        "studio_kpis": studio_kpis,
-        "takeaways": narratives[:3] if narratives else [f"Computed across {unique_cnt} {dim_name.lower()} entries in {state.active_table_name}."],
+        "primary_chart": figure_json,
+        "takeaways": narratives[:3],
         "columns": columns,
         "records": records,
         "plan": plan_dict,
@@ -1245,7 +1264,10 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
     }
 
     session_turn = {
-        "id": str(len(state.session_turns) + 1),
+        "id": answer_id,
+        "conversation_id": conversation_id,
+        "dataset_id": state.dataset_id,
+        "table_name": state.active_table_name,
         "subject": session_title_str,
         "question": q,
         "time": datetime.now(timezone.utc).isoformat(),
@@ -1255,47 +1277,89 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
         "status": "ready" if answer.ok else "needs-input",
         "result": result_payload,
     }
+    dataset_name = state.active_dataset_name
+    with M.catalog_context(session.wh.catalog):
+        write_file(answer_file(answer_id, "md"), export.generate_markdown_report(answer, session.wh, dataset_name).encode("utf-8"))
+        write_file(answer_file(answer_id, "html"), export.generate_html_report(answer, session.wh, dataset_name).encode("utf-8"))
+    if answer.frame is not None:
+        write_file(answer_file(answer_id, "csv"), export.export_dataframe_to_csv(answer.frame))
+    write_json(answer_file(answer_id, "json"), {
+        key: result_payload[key] for key in (
+            "question", "dataset_name", "table_name", "snapshot_id", "model",
+            "plan", "summary", "tiles", "columns", "result_rows",
+        )
+    } | {"records": json.loads(answer.frame.to_json(orient="records", date_format="iso", double_precision=15))
+         if answer.frame is not None else []})
     state.session_turns.append(session_turn)
+    persist_workspace()
 
     return result_payload
 
 
-@app.post("/api/reset")
-def reset_session() -> dict[str, bool]:
-    if state.session:
-        state.session.reset()
-        state.session.log.clear()
-        state.latest_answer = None
-    state.session_turns.clear()
+@app.post("/api/sessions/new")
+def new_session() -> dict[str, bool]:
+    state.session = None
+    state.conversation_id = None
+    persist_workspace()
     return {"ok": True}
 
 
+@app.post("/api/reset")
+def reset_session() -> dict[str, bool]:
+    previous = state.session_turns
+    state.session = None
+    state.conversation_id = None
+    state.conversations.clear()
+    state.session_turns = []
+    persist_workspace()
+    for turn in previous:
+        remove_answer_files(turn["id"])
+    return {"ok": True}
+
+
+def download_answer(answer_id: str | None, extension: str, media_type: str) -> Response:
+    available = [turn["id"] for turn in state.session_turns if turn.get("result")]
+    if answer_id is None and available:
+        answer_id = available[-1]
+    if answer_id is None or answer_id not in available:
+        raise HTTPException(status_code=404, detail="No completed answer to export.")
+    path = answer_file(answer_id, extension)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="This export is unavailable.")
+    return Response(path.read_bytes(), media_type=media_type, headers={
+        "Content-Disposition": f'attachment; filename="cipher-{answer_id[:8]}.{extension}"',
+    })
+
+
 @app.get("/api/export/markdown", response_class=PlainTextResponse)
-def export_markdown() -> str:
-    if not state.latest_answer or not state.warehouse:
-        raise HTTPException(status_code=400, detail="No completed query to export.")
-    return export.generate_markdown_report(state.latest_answer, state.warehouse, state.active_dataset_name)
+def export_markdown(answer_id: str | None = None) -> Response:
+    return download_answer(answer_id, "md", "text/markdown")
 
 
 @app.get("/api/export/html", response_class=HTMLResponse)
-def export_html() -> str:
-    if not state.latest_answer or not state.warehouse:
-        raise HTTPException(status_code=400, detail="No completed query to export.")
-    return export.generate_html_report(state.latest_answer, state.warehouse, state.active_dataset_name)
+def export_html(answer_id: str | None = None) -> Response:
+    return download_answer(answer_id, "html", "text/html")
 
 
 @app.get("/api/export/csv")
-def export_csv() -> Response:
-    if not state.latest_answer or state.latest_answer.frame is None:
-        raise HTTPException(status_code=400, detail="No data frame available to export.")
-    csv_bytes = export.export_dataframe_to_csv(state.latest_answer.frame)
-    return Response(
-        content=csv_bytes,
-        media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=cipher_data.csv"},
-    )
+def export_csv(answer_id: str | None = None) -> Response:
+    return download_answer(answer_id, "csv", "text/csv")
 
 
-# Mount static assets from web directory if it exists
-if WEB_DIR.exists():
-    app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="static")
+@app.get("/api/export/json")
+def export_json(answer_id: str | None = None) -> Response:
+    return download_answer(answer_id, "json", "application/json")
+
+
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/{filename}", include_in_schema=False)
+def frontend_asset(filename: str) -> FileResponse:
+    if filename == "plotly.min.js":
+        return FileResponse(Path(plotly.__file__).resolve().parent / "package_data" / filename)
+    if filename not in {"app.js", "style.css", "config.js", "index.html"}:
+        raise HTTPException(status_code=404, detail="File not found.")
+    return FileResponse(WEB_DIR / filename)

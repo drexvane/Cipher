@@ -29,6 +29,8 @@ that are validated against the registry first - never from caller text.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -287,20 +289,28 @@ DEFAULT_CATALOG = Catalog(
 )
 
 
-_ACTIVE_CATALOG: Catalog | None = None
+_ACTIVE_CATALOG: ContextVar[Catalog | None] = ContextVar("active_catalog", default=None)
 
 
 def set_active_catalog(catalog: Catalog | None) -> None:
-    global _ACTIVE_CATALOG
-    _ACTIVE_CATALOG = catalog
+    _ACTIVE_CATALOG.set(catalog)
 
 
 def get_active_catalog() -> Catalog | None:
-    return _ACTIVE_CATALOG
+    return _ACTIVE_CATALOG.get()
+
+
+@contextmanager
+def catalog_context(catalog: Catalog | None):
+    token = _ACTIVE_CATALOG.set(catalog)
+    try:
+        yield
+    finally:
+        _ACTIVE_CATALOG.reset(token)
 
 
 def metric(key: str, catalog: Catalog | None = None) -> Metric | Ratio | Measure:
-    cat = catalog or _ACTIVE_CATALOG
+    cat = catalog or get_active_catalog()
     target = cat.metrics if cat else METRICS
     if key in target:
         return target[key]
@@ -311,7 +321,7 @@ def metric(key: str, catalog: Catalog | None = None) -> Metric | Ratio | Measure
 
 
 def dimension(key: str, catalog: Catalog | None = None) -> Dimension:
-    cat = catalog or _ACTIVE_CATALOG
+    cat = catalog or get_active_catalog()
     target = cat.dimensions if cat else DIMENSIONS
     if key in target:
         return target[key]

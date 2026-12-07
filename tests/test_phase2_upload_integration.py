@@ -69,9 +69,7 @@ def test_real_excel_upload_lifecycle():
 
     excel_buffer = io.BytesIO()
     df_raw.to_excel(excel_buffer, index=False, engine="openpyxl")
-    excel_buffer.seek(0)
-
-    result = ingest.ingest_tabular(excel_buffer, "sales_orders.xlsx")
+    result = ingest.ingest_tabular(excel_buffer.getvalue(), "sales_orders.xlsx")
 
     assert result.table_name == "sales_orders"
     assert result.profile.n_rows == 5
@@ -91,6 +89,17 @@ def test_real_excel_upload_lifecycle():
     # Verify DuckDB queryable
     rows = result.warehouse.sql("SELECT sum(price) as total_rev FROM sales_orders")
     assert round(rows.iloc[0]["total_rev"], 2) == round(12.50 + 25.00 + 9.99 + 15.00 + 100.00, 2)
+
+
+def test_csv_preserves_identifier_zeros_and_does_not_discard_mixed_values():
+    data = b"order_id,postal code,price,amount\n001,01234,$1234.50,$100\n002,01235,$1500,$200\n003,01236,$50,$300\n004,01237,$60,$400\n005,01238,$70,manual review\n"
+    result = ingest.ingest_tabular(data, "orders.csv")
+    assert result.df["order_id"].tolist() == ["001", "002", "003", "004", "005"]
+    assert result.df["postal code"].iloc[0] == "01234"
+    assert result.df["price"].sum() == 2914.50
+    assert result.df["amount"].iloc[-1] == "manual review"
+    assert result.cleaning.preserved_mixed_numbers == ["amount"]
+    assert callable(result.warehouse.schema)
 
 
 def test_clean_dataframe_sentinels_and_whitespace():
