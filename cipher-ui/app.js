@@ -344,6 +344,7 @@ document.addEventListener('DOMContentLoaded', () => {
         $('#sidebar-sessions-view').hidden = view !== 'analysis';
         $('#sidebar-workspace-view').hidden = view !== 'workspace';
         if (view === 'datasets') openData();
+        if (view === 'pipelines') loadPipeline();
         if (view === 'workspace' && !state.workspace && workspaceReady) loadWorkspace();
         if (view === 'charts') renderCharts();
         if (view === 'analysis' && state.answer) plot(chartFor(state.answer));
@@ -732,7 +733,155 @@ document.addEventListener('DOMContentLoaded', () => {
         context.textContent = state.status.table_name || state.status.dataset_name || 'Browse datasets';
         context.parentElement.title = context.textContent;
         if (state.view === 'datasets') openData();
+        if (state.view === 'pipelines') loadPipeline();
     }
+
+    const pipelineView = { runs: [], revision: 0, profileRevision: 0, page: 1 };
+    const pipelineStages = {
+        clean: 'Clean inputs', validate: 'Validate data', snapshot: 'Save snapshot',
+        dictionary: 'Build dictionary', monitor: 'Compare snapshots',
+    };
+    const sourceLabel = paths => (paths || []).map(path => path.split('/').at(-1)).join(', ');
+
+    function pipelineList(target, values) {
+        target.replaceChildren(...values.map(value => {
+            const item = document.createElement('li');
+            item.textContent = value;
+            return item;
+        }));
+    }
+
+    function showPipelineRun() {
+        const id = $('#pipeline-run-select').value;
+        const run = pipelineView.runs.find(item => item.id === id);
+        const stageStatus = new Map((run?.stages || []).map(stage => [stage.name, stage.ok]));
+        const counts = run?.validation_counts;
+        $('#pipeline-run-summary').textContent = counts?.passed !== undefined
+            ? [
+                fmt(counts.passed) + ' passed',
+                counts.warned ? fmt(counts.warned) + (counts.warned === 1 ? ' warning' : ' warnings') : '',
+                counts.failed ? fmt(counts.failed) + ' failed' : '',
+            ].filter(Boolean).join(' · ')
+            : run?.verdict || 'Run a pipeline to inspect its steps.';
+        const join = run?.join;
+        $('#pipeline-run-sources').textContent = run
+            ? [sourceLabel(join?.sources || run.sources), run.snapshot_id].filter(Boolean).join(' · ') : '';
+        const stages = Object.entries(pipelineStages).map(([name, label]) => {
+            const item = document.createElement('li');
+            const ok = stageStatus.get(name);
+            item.dataset.state = ok === undefined ? 'pending' : ok ? 'complete' : 'failed';
+            const marker = document.createElement('span');
+            marker.textContent = ok === undefined ? '–' : ok ? '✓' : '×';
+            marker.setAttribute('aria-hidden', 'true');
+            item.setAttribute('aria-label', label + ', ' + (ok === undefined ? 'not run' : item.dataset.state));
+            item.append(marker, label);
+            return item;
+        });
+        $('#pipeline-stages').replaceChildren(...stages);
+        pipelineList($('#pipeline-changes'), (run?.changes || [])
+            .filter(change => change.status !== 'unchanged')
+            .map(change => [
+                change.table, change.status,
+                change.rows_before === change.rows_after ? '' : fmt(change.rows_before) + ' → ' + fmt(change.rows_after) + ' rows',
+                change.columns_added.length ? 'Added: ' + change.columns_added.join(', ') : '',
+                change.columns_removed.length ? 'Removed: ' + change.columns_removed.join(', ') : '',
+            ].filter(Boolean).join(' · ')));
+        $('#pipeline-open-snapshot').hidden = !run?.snapshot_available;
+    }
+
+    async function loadPipeline() {
+        if (!workspaceReady) return;
+        const request = ++pipelineView.revision;
+        const status = $('#pipeline-workbench-status');
+        status.textContent = 'Loading pipeline…';
+        try {
+            const overview = await api('GET', '/api/pipeline/workbench');
+            if (request !== pipelineView.revision) return;
+            $('#pipeline-dataset').textContent = overview.table
+                ? [overview.dataset, overview.table, overview.snapshot_id].filter(Boolean).join(' · ')
+                : 'Import a dataset to start a pipeline.';
+            $('#pipeline-run').disabled = !overview.sources.length;
+            pipelineList($('#pipeline-inputs'), overview.sources.map(path => sourceLabel([path])));
+            const join = overview.join;
+            $('#pipeline-join').textContent = join
+                ? `${join.kind === 'left' ? 'Left' : 'Inner'} join on ${join.left}.${join.left_key} and ${join.right}.${join.right_key} · ${fmt(join.rows)} rows`
+                    + (join.sources.length ? ' · ' + sourceLabel(join.sources) : '')
+                : '';
+            const runs = $('#pipeline-run-select');
+            const chosenRun = runs.value;
+            pipelineView.runs = overview.runs;
+            optionsFor(runs, overview.runs.map(run => [
+                run.id, (run.created_at ? new Date(run.created_at).toLocaleString() : 'Previous run')
+                    + (run.id === overview.runs[0].id ? ' · Latest' : ''),
+            ]));
+            if (overview.runs.some(run => run.id === chosenRun)) runs.value = chosenRun;
+            runs.disabled = !overview.runs.length;
+            showPipelineRun();
+            const profile = $('#pipeline-profile-table');
+            const selected = overview.tables.includes(profile.value) ? profile.value : overview.table;
+            optionsFor(profile, overview.tables.map(table => [table, table]));
+            profile.value = selected || '';
+            profile.disabled = !overview.tables.length;
+            pipelineView.page = 1;
+            status.textContent = '';
+            loadPipelineProfile();
+        } catch (error) {
+            if (request === pipelineView.revision) status.textContent = error.message;
+        }
+    }
+
+    async function loadPipelineProfile() {
+        const request = ++pipelineView.profileRevision;
+        const table = $('#pipeline-profile-table').value;
+        const status = $('#pipeline-profile-status');
+        const target = $('#pipeline-profile-data');
+        const previous = $('#pipeline-profile-prev');
+        const next = $('#pipeline-profile-next');
+        previous.disabled = next.disabled = true;
+        target.replaceChildren();
+        status.textContent = table ? 'Inspecting column values…' : 'Choose a dataset to inspect its columns.';
+        if (!table) return;
+        const query = new URLSearchParams({ table_name: table, page: pipelineView.page });
+        try {
+            const profile = await api('GET', '/api/pipeline/profile?' + query);
+            if (request !== pipelineView.profileRevision) return;
+            pipelineView.page = profile.page;
+            previous.disabled = profile.page <= 1;
+            next.disabled = profile.page >= profile.pages;
+            status.textContent = (profile.inspected_rows === profile.row_count
+                ? fmt(profile.row_count) + ' rows inspected'
+                : fmt(profile.inspected_rows) + ' of ' + fmt(profile.row_count) + ' rows inspected · Preview')
+                + ' · Column page ' + profile.page + ' of ' + profile.pages;
+            drawTable(target, ['Column', 'Type', 'Missing', 'Distinct', 'Min', 'Mean', 'Max'], profile.columns.map(col => ({
+                Column: col.name, Type: col.type,
+                Missing: col.missing_pct == null ? null : fmt(col.missing) + ' (' + fmt(col.missing_pct) + '%)',
+                Distinct: col.distinct, Min: col.min, Mean: col.mean, Max: col.max,
+            })));
+        } catch (error) {
+            if (request === pipelineView.profileRevision) status.textContent = error.message;
+        }
+    }
+
+    $('#pipeline-run-select').addEventListener('change', showPipelineRun);
+    $('#pipeline-profile-table').addEventListener('change', () => {
+        pipelineView.page = 1;
+        loadPipelineProfile();
+    });
+    $('#pipeline-profile-prev').addEventListener('click', () => { pipelineView.page--; loadPipelineProfile(); });
+    $('#pipeline-profile-next').addEventListener('click', () => { pipelineView.page++; loadPipelineProfile(); });
+    $('#pipeline-open-snapshot').addEventListener('click', async () => {
+        if (workInProgress || activeJob) return;
+        const run = pipelineView.runs.find(item => item.id === $('#pipeline-run-select').value);
+        if (!run?.snapshot_available) return;
+        workInProgress = true;
+        try {
+            await api('POST', '/api/snapshots/' + encodeURIComponent(run.snapshot_id) + '/open');
+            resetStage();
+            await refreshStatus();
+            await loadWorkspace();
+        } catch (error) { $('#pipeline-workbench-status').textContent = error.message; }
+        finally { workInProgress = false; }
+    });
 
     const dataView = { page: 1, sort: '', direction: 'asc', search: '', revision: 0, source: null };
 
@@ -945,6 +1094,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const result = await runWorkspaceJob('/api/jobs/pipeline', {});
             if (result.version_id) resetStage();
+            $('#pipeline-run-select').value = '';
             await refreshStatus();
             summary.textContent = [result.verdict, (result.sources || []).join(', '),
                 result.active_snapshot_id ? 'Active snapshot ' + result.active_snapshot_id : 'Live import']
@@ -1044,6 +1194,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#session-search').addEventListener('input', renderSessions);
     $('#snapshots-button').addEventListener('click', openSnapshots);
     $('#validate-data-button').addEventListener('click', runPipeline);
+    $('#pipeline-run').addEventListener('click', runPipeline);
     $('#data-search-form').addEventListener('submit', event => {
         event.preventDefault();
         dataView.search = $('#data-search').value.trim();
@@ -1503,6 +1654,7 @@ document.addEventListener('DOMContentLoaded', () => {
             await refreshStatus();
             workspaceReady = true;
             if (state.view === 'datasets') openData();
+            if (state.view === 'pipelines') loadPipeline();
             const [preferences] = await Promise.all([api('GET', '/api/preferences'), loadSessions(), loadWorkspace()]);
             if (preferences.theme) saveTheme(preferences.theme);
             const latest = [...state.sessions].reverse().find(turn => turn.conversation_id === state.status.conversation_id);

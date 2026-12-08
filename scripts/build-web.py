@@ -1,7 +1,7 @@
 """Copy the canonical Cipher UI into a standalone web distribution."""
 
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, copytree
 
 import plotly
 
@@ -12,3 +12,4 @@ for name in ("index.html", "app.js", "style.css", "config.js"):
     copyfile(ROOT / "cipher-ui" / name, DESTINATION / name)
 copyfile(Path(plotly.__file__).parent / "package_data" / "plotly.min.js",
          DESTINATION / "plotly.min.js")
+copytree(ROOT / "licenses", DESTINATION / "licenses", dirs_exist_ok=True)

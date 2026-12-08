@@ -72,6 +72,38 @@ def test_join_preview_matches_independent_row_counts(workbench):
     assert result["many_to_many_keys"] == 1 and result["left_rows_repeated"]
     joined = workbench.post("/api/joins/apply", json=request).json()
     assert joined["row_count"] == result["output_rows"]
+    overview = workbench.get("/api/pipeline/workbench").json()
+    lineage = {**request, "sources": ["data/raw/orders.csv", "data/raw/products.csv"], "rows": 6}
+    assert overview["join"] == lineage
+    run = wait_for_job(workbench, workbench.post("/api/jobs/pipeline", json={}))
+    assert run["join"] == lineage
+    assert workbench.get("/api/pipeline/workbench").json()["runs"][0]["join"] == lineage
+
+
+def test_pipeline_profile_and_partial_runs(workbench, monkeypatch):
+    from dtp.api import server
+
+    csv = b"region,amount\nEast,10\nEast,\nWest,30\n"
+    assert workbench.post("/api/upload", files={"files": ("amounts.csv", csv)}).json()["success"]
+    assert workbench.get("/api/pipeline/workbench").json()["runs"] == []
+    profile = workbench.get("/api/pipeline/profile", params={"table_name": "amounts"}).json()
+    assert profile["row_count"] == profile["inspected_rows"] == 3
+    numeric = next(column for column in profile["columns"] if column["name"] == "amount")
+    assert numeric["missing"] == 1 and numeric["missing_pct"] == 33.33
+    assert (numeric["distinct"], numeric["min"], numeric["mean"], numeric["max"]) == (2, 10, 20, 30)
+    assert workbench.get("/api/pipeline/profile", params={"table_name": "other"}).status_code == 404
+
+    monkeypatch.setattr(server, "PROFILE_ROW_LIMIT", 2)
+    monkeypatch.setattr(server, "PROFILE_COLUMN_LIMIT", 1)
+    response = workbench.get("/api/pipeline/profile", params={"page": 10}).json()
+    assert (response["row_count"], response["inspected_rows"], response["page"], response["pages"]) == (3, 2, 2, 2)
+    assert [column["name"] for column in response["columns"]] == ["amount"]
+    result = workbench.post("/api/pipeline/run", json={"stop_after": "validate"}).json()
+    assert result["version_id"] is None
+    run = workbench.get("/api/pipeline/workbench").json()["runs"][0]
+    assert run["id"] == result["run_id"]
+    assert [stage["name"] for stage in run["stages"]] == ["clean", "validate"]
+    assert not run["snapshot_available"]
 
 
 def test_import_review_sheet_and_type_are_used_by_later_validation(workbench):
@@ -99,7 +131,8 @@ def test_import_review_sheet_and_type_are_used_by_later_validation(workbench):
 def test_backup_roundtrip_includes_reports_snapshots_and_analyses(workbench):
     files = {"files": ("small.csv", b"region,amount\nEast,10\nWest,30\n")}
     assert workbench.post("/api/upload", files=files).json()["success"]
-    snapshot = workbench.post("/api/pipeline/run", json={}).json()["version_id"]
+    result = workbench.post("/api/pipeline/run", json={}).json()
+    snapshot = result["version_id"]
     answer = workbench.post("/api/ask", json={"question": "total amount by region"}).json()
     pin = workbench.post("/api/analyses", json={"answer_id": answer["id"]}).json()
     backup = workbench.get("/api/workspace/backup")
@@ -110,6 +143,10 @@ def test_backup_roundtrip_includes_reports_snapshots_and_analyses(workbench):
     assert workbench.get("/api/status?compact=true").json()["snapshot_id"] == snapshot
     assert workbench.get("/api/analyses").json()["analyses"][0]["id"] == pin["id"]
     assert workbench.get("/api/export/json", params={"answer_id": answer["id"]}).status_code == 200
+    pipeline = workbench.get("/api/pipeline/workbench").json()
+    assert pipeline["runs"][0]["id"] == result["run_id"]
+    assert pipeline["runs"][0]["snapshot_id"] == snapshot
+    assert pipeline["runs"][0]["snapshot_available"]
     unsafe = io.BytesIO()
     with ZipFile(unsafe, "w") as archive:
         archive.writestr("../outside", "reject")

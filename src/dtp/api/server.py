@@ -44,6 +44,7 @@ from .. import (
     export,
     ingest,
     metrics as M,
+    pipeline_profiles,
     validate,
     versioning,
     warehouse,
@@ -58,6 +59,9 @@ SAMPLE_DIR = REPO_ROOT / "data" / "sample_datasets"
 SAMPLE_DATASET_PATH = SAMPLE_DIR / "cybersecurity_threat_logs.csv"
 SUPPORTED_FILES = {".csv", ".tsv", ".xlsx"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+PIPELINE_HISTORY_LIMIT = 25
+PROFILE_ROW_LIMIT = 20_000
+PROFILE_COLUMN_LIMIT = 24
 COOKIE = "cipher_workspace"
 log = logging.getLogger(__name__)
 
@@ -84,6 +88,8 @@ class Workspace:
     validation: dict[str, Any] | None = None
     dictionary: dict[str, Any] = field(default_factory=dict)
     source_paths: list[str] = field(default_factory=list)
+    source_join: dict[str, Any] | None = None
+    pipeline_runs: list[dict[str, Any]] = field(default_factory=list)
     conversation_id: str | None = None
     session_turns: list[dict[str, Any]] = field(default_factory=list)
     restored: bool = False
@@ -105,6 +111,12 @@ class Workspace:
             self.preferences = stored.get("preferences") or {}
             self.analyses = stored.get("analyses") or {}
             self.import_settings = stored.get("import_settings") or {}
+            runs = stored.get("pipeline_runs")
+            if isinstance(runs, list):
+                self.pipeline_runs = [
+                    run for run in runs[:PIPELINE_HISTORY_LIMIT]
+                    if isinstance(run, dict) and isinstance(run.get("id"), str)
+                ]
             self.conversation_id = stored.get("conversation_id")
 
 
@@ -215,6 +227,7 @@ DATASET_FIELDS = (
     "active_dataset_name", "active_table_name", "active_file_path", "active_snapshot_id",
     "validation_status", "row_count", "col_count", "quality_score", "profile_summary",
     "candidate_joins", "latest_pipeline", "validation", "dictionary", "source_paths", "dataset_id", "source_options",
+    "source_join",
 )
 
 
@@ -229,6 +242,7 @@ def persist_workspace() -> None:
         "version": 1, "dataset": state.saved_dataset, "turns": state.session_turns,
         "preferences": state.preferences, "conversation_id": state.conversation_id, "analyses": state.analyses,
         "import_settings": state.import_settings,
+        "pipeline_runs": state.pipeline_runs,
     })
 
 
@@ -258,7 +272,8 @@ def prepare_dataset(sources: list[tuple[bytes, str]], options: dict[str, dict] |
 
 
 def activate_dataset(prepared, paths: list[str], snapshot_id: str | None = None,
-                     preferred_table: str | None = None, options: dict[str, dict] | None = None) -> None:
+                     preferred_table: str | None = None, options: dict[str, dict] | None = None,
+                     source_join: dict[str, Any] | None = None) -> None:
     wh, primary, tables, joins = prepared
     cells = sum(t.profile.n_cells for t in tables.values())
     missing = sum(t.profile.n_missing_cells for t in tables.values())
@@ -269,6 +284,7 @@ def activate_dataset(prepared, paths: list[str], snapshot_id: str | None = None,
     state.active_dataset_name = paths[0].rsplit("/", 1)[-1] if len(paths) == 1 else f"{len(paths)} tables"
     state.active_snapshot_id = snapshot_id
     state.source_paths = paths
+    state.source_join = source_join
     state.source_options = options or {}
     state.row_count = sum(t.profile.n_rows for t in tables.values())
     state.col_count = sum(t.profile.n_cols for t in tables.values())
@@ -362,6 +378,7 @@ def restore_snapshot(snapshot_id: str, metadata: dict[str, Any]) -> None:
                 for table in manifest.tables for column, dtype in table.dtypes.items()
             ]},
         }
+    state.source_join = None
     for field_name in DATASET_FIELDS:
         if field_name in metadata:
             setattr(state, field_name, metadata[field_name])
@@ -386,7 +403,8 @@ def initialize_default_dataset() -> None:
                 targets = [workspace_file(path) for path in saved["source_paths"]]
                 options = saved.get("source_options", {})
                 activate_dataset(prepare_dataset([(p.read_bytes(), p.name) for p in targets], options),
-                                 saved["source_paths"], preferred_table=saved.get("active_table_name"), options=options)
+                                 saved["source_paths"], preferred_table=saved.get("active_table_name"),
+                                 options=options, source_join=saved.get("source_join"))
                 for name in ("dataset_id", "validation", "validation_status", "latest_pipeline"):
                     setattr(state, name, saved[name])
             state.conversation_id = previous_conversation
@@ -912,6 +930,74 @@ def get_pipeline_status() -> dict[str, Any]:
     return state.latest_pipeline or {"ok": None, "verdict": "No validation run for this dataset."}
 
 
+def pipeline_record(outcome: dict[str, Any], created_at: str | None = None) -> dict[str, Any]:
+    return {
+        "id": outcome["run_id"],
+        "created_at": outcome.get("created_at") or created_at,
+        "sources": outcome.get("sources", []),
+        "join": outcome.get("join"),
+        "snapshot_id": outcome.get("version_id"),
+        "stages": outcome.get("stages", []),
+        "ok": outcome.get("ok"),
+        "verdict": outcome.get("verdict", ""),
+        "validation_counts": (outcome.get("validation") or {}).get("counts", {}),
+        "changes": outcome.get("changes", []),
+    }
+
+
+@app.get("/api/pipeline/workbench")
+def pipeline_workbench() -> dict[str, Any]:
+    snapshots = list_snapshots()["snapshots"]
+    snapshot_ids = {snapshot["id"] for snapshot in snapshots}
+    runs = {run["id"]: run for run in state.pipeline_runs}
+    # Workspaces created before run history stored successful runs with their snapshots.
+    for snapshot in snapshots[:PIPELINE_HISTORY_LIMIT]:
+        metadata = read_json(state.root / "snapshots" / snapshot["id"] / "dataset.json")
+        prior = metadata.get("latest_pipeline") or {}
+        if prior.get("run_id") and prior["run_id"] not in runs:
+            runs[prior["run_id"]] = pipeline_record(prior, snapshot["created_at"])
+    latest = state.latest_pipeline or {}
+    if latest.get("run_id") and latest["run_id"] not in runs:
+        runs[latest["run_id"]] = pipeline_record(latest)
+    ordered = sorted(runs.values(), key=lambda run: str(run.get("created_at") or ""), reverse=True)
+    return {
+        "dataset": state.active_dataset_name,
+        "table": state.active_table_name if state.warehouse else None,
+        "tables": list(state.warehouse.tables) if state.warehouse else [],
+        "sources": state.source_paths,
+        "join": state.source_join,
+        "snapshot_id": state.active_snapshot_id,
+        "runs": [
+            {**run, "snapshot_available": run.get("snapshot_id") in snapshot_ids}
+            for run in ordered[:PIPELINE_HISTORY_LIMIT]
+        ],
+    }
+
+
+@app.get("/api/pipeline/profile")
+def pipeline_profile(table_name: str | None = None, page: int = Query(1, ge=1)) -> dict[str, Any]:
+    initialize_default_dataset()
+    wh = state.warehouse
+    table = table_name or state.active_table_name
+    if wh is None or table not in wh.tables:
+        raise HTTPException(404, "Table is not available in the active dataset.")
+    manifest = wh.manifest.table(table)
+    dtypes = manifest.dtypes
+    pages = max(1, (len(dtypes) + PROFILE_COLUMN_LIMIT - 1) // PROFILE_COLUMN_LIMIT)
+    page = min(page, pages)
+    start = (page - 1) * PROFILE_COLUMN_LIMIT
+    columns = list(dtypes)[start:start + PROFILE_COLUMN_LIMIT]
+    projection = ", ".join(map(warehouse._ident, columns))
+    frame = wh.sql(
+        f"SELECT {projection} FROM {warehouse._ident(table)} LIMIT $limit",
+        limit=PROFILE_ROW_LIMIT,
+    ) if columns else pd.DataFrame()
+    return {
+        "table": table, "row_count": manifest.rows, "inspected_rows": len(frame),
+        "page": page, "pages": pages, "columns": pipeline_profiles.summarize_columns(frame, dtypes),
+    }
+
+
 def validate_dataset(tables: dict[str, Any]) -> validate.ValidationReport:
     report = validate.ValidationReport()
     for name, table in tables.items():
@@ -951,6 +1037,7 @@ def execute_pipeline(payload: PipelineRunRequest, prepared=None, job=None) -> di
         raise HTTPException(status_code=400, detail="Unknown pipeline stage.")
     run_id = job.id if job else uuid4().hex
     outcome: dict[str, Any] = {"run_id": run_id, "sources": paths, "version_id": None,
+                               "created_at": datetime.now(timezone.utc).isoformat(), "join": state.source_join,
                                "active_snapshot_id": state.active_snapshot_id, "stages": []}
     try:
         options = state.source_options
@@ -989,7 +1076,8 @@ def execute_pipeline(payload: PipelineRunRequest, prepared=None, job=None) -> di
                     shutil.rmtree(staging, ignore_errors=True)
                 previous = state.warehouse.manifest if state.active_snapshot_id else None
                 wh.manifest = manifest
-                activate_dataset(prepared, paths, snapshot_id, preferred_table=state.active_table_name, options=options)
+                activate_dataset(prepared, paths, snapshot_id, preferred_table=state.active_table_name,
+                                 options=options, source_join=outcome["join"])
                 outcome.update(version_id=snapshot_id, active_snapshot_id=snapshot_id)
                 outcome["stages"].append({"name": "snapshot", "ok": True})
                 if payload.stop_after != "snapshot":
@@ -1012,6 +1100,8 @@ def execute_pipeline(payload: PipelineRunRequest, prepared=None, job=None) -> di
         log.exception("Pipeline run %s failed", run_id)
         outcome.update(ok=False, verdict="Pipeline failed while processing the selected files.")
     state.latest_pipeline = outcome
+    state.pipeline_runs.insert(0, pipeline_record(outcome))
+    del state.pipeline_runs[PIPELINE_HISTORY_LIMIT:]
     if outcome["version_id"]:
         write_json(state.root / "snapshots" / outcome["version_id"] / "dataset.json", dataset_metadata())
     persist_workspace()
@@ -1149,7 +1239,7 @@ def read_import_files(files, options: str):
     return sources, selected
 
 
-def save_import(sources, options=None, prepared=None):
+def save_import(sources, options=None, prepared=None, source_join=None):
     uploads = state.root / "uploads"
     try:
         prepared = prepared or prepare_dataset(sources, options)
@@ -1172,7 +1262,7 @@ def save_import(sources, options=None, prepared=None):
         prepared[0].close()
         raise HTTPException(status_code=500, detail="Cipher could not save the uploaded files.")
     state.import_settings.update(options or {})
-    activate_dataset(prepared, [f"data/raw/{target.name}" for target in saved], options=options)
+    activate_dataset(prepared, [f"data/raw/{target.name}" for target in saved], options=options, source_join=source_join)
     persist_workspace()
     return dataset_response()
 
@@ -1438,7 +1528,10 @@ def apply_join(payload: JoinRequest):
     content = frame.to_csv(index=False).encode("utf-8")
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "The resulting dataset exceeds 50 MB.")
-    return save_import([(content, name)])
+    sources = state.profile_summary.get("sources_by_table", {})
+    lineage = {**payload.model_dump(), "rows": len(frame),
+               "sources": [sources[table] for table in (payload.left, payload.right) if table in sources]}
+    return save_import([(content, name)], source_join=lineage)
 
 
 def member_allowed(name: str) -> bool:
@@ -1575,6 +1668,9 @@ def restore_workspace(backup: UploadFile = File(...)):
         if (journal.get("version") != 1 or not isinstance(journal.get("turns"), list)
             or not all(isinstance(journal.get(key, {}), dict)
                        for key in ("dataset", "preferences", "analyses", "import_settings"))
+            or not isinstance(journal.get("pipeline_runs", []), list)
+            or not all(isinstance(run, dict) and isinstance(run.get("id"), str)
+                       for run in journal.get("pipeline_runs", []))
             or not all(isinstance(turn, dict) and isinstance(turn.get("id"), str)
                        and re.fullmatch(r"[0-9a-f]{32}", turn["id"]) for turn in journal["turns"])):
             raise ValueError("The archive is missing a supported workspace journal.")

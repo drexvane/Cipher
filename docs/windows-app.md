@@ -6,7 +6,7 @@ server runs on a temporary loopback port and stops when you close the window.
 Uploads, snapshots, questions, generated reports and theme preferences are
 stored under `%LOCALAPPDATA%\Cipher\workspaces`.
 
-Open **Workspace → Browse data** for searchable, sortable tables and the column
+Open **Datasets** for searchable, sortable tables and the column
 dictionary. With several files open, choose **Analyze this table** to scope the
 next question to the selected table. Possible relationships show observed sample
 overlap and flag repeated keys that could multiply rows.
@@ -17,11 +17,21 @@ as CSV, Markdown, HTML, or JSON. JSON includes the complete answer table and its
 query plan. Clearing sessions removes saved questions and report exports from
 that workspace.
 
-Use **Workspace → Analysis tools** to build a calculation, refresh a saved
-analysis against the active table, preview and apply a join, or review storage.
+Use **Analysis** to build a calculation or refresh a saved analysis against the
+active table. Preview and apply joins in **Datasets** and review storage in
+**Workspace**.
 An answer's **How this was calculated** panel explains filter and display limits.
 JSON, Markdown and HTML include those details. **CSV with calculation details**
 downloads a ZIP containing the data and its accompanying JSON.
+
+Open **Pipelines** to inspect the active inputs and recorded join details, run
+cleaning and validation in the background, or review recent runs and open their
+snapshots. Dataset profiles show missing and distinct counts and numeric ranges
+for the rows inspected. Large tables are profiled over up to 20,000 rows per
+column page, and the view reports the number inspected.
+
+The Windows bundle includes the [MIT notice and source attribution](../licenses/provenance.md)
+for the adapted dataset profiling code.
 
 **Review import** lets you pick one worksheet per Excel file and set column types
 before importing. Imports and validation run in the background. Cancellation
