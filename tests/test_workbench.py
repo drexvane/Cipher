@@ -106,6 +106,47 @@ def test_pipeline_profile_and_partial_runs(workbench, monkeypatch):
     assert not run["snapshot_available"]
 
 
+def test_studio_discovers_four_views_and_shares_only_the_selected_table(workbench, monkeypatch):
+    import sqlite3
+    from pathlib import Path
+    import sys
+
+    import pandas as pd
+
+    from dtp.api import studio_runtime
+
+    monkeypatch.delenv("CIPHER_ENABLE_STUDIO", raising=False)
+    assert workbench.get("/api/studio").json()["available"] is False
+    assert workbench.post("/api/studio/open", json={"view": "explore"}).status_code == 403
+    monkeypatch.setenv("CIPHER_ENABLE_STUDIO", "1")
+    monkeypatch.setenv("CIPHER_STUDIO_PYTHON", sys.executable)
+    status = workbench.get("/api/studio").json()
+    assert status["ready"]
+    assert [view["id"] for view in status["views"]] == ["pipelines", "explore", "data", "sql"]
+    assert workbench.post("/api/studio/open", json={"view": "../other"}).status_code == 404
+    response = workbench.post("/api/upload", files={
+        "files": ("sales.csv", b"region,amount\nEast,10\nWest,25\n"),
+    })
+    assert response.json()["success"]
+    observed = []
+
+    def fake_launch(source: Path, workspace: Path, view: str, *, dark: bool) -> str:
+        observed.append((workspace / "studio" / "inputs", view, dark))
+        assert (source / "cipher_studio" / "entry.py").is_file()
+        return "http://127.0.0.1:8100/explore"
+
+    monkeypatch.setattr(studio_runtime, "open_view", fake_launch)
+    response = workbench.post("/api/studio/open", json={"view": "explore"})
+    assert response.json() == {"url": "http://127.0.0.1:8100/explore"}
+    assert not observed[0][0].exists()
+    response = workbench.post("/api/studio/open", json={"view": "explore", "use_active": True})
+    assert response.status_code == 200
+    inputs = observed[1][0]
+    assert pd.read_parquet(inputs / "active-table.parquet")["amount"].tolist() == [10, 25]
+    with sqlite3.connect(inputs / "active-table.sqlite") as connection:
+        assert connection.execute("SELECT sum(amount) FROM active_table").fetchone() == (35,)
+
+
 def test_import_review_sheet_and_type_are_used_by_later_validation(workbench):
     workbook = Workbook()
     workbook.active.append(["ignored", "price"])

@@ -213,6 +213,12 @@ h1, h2, h3 { line-height: 1.18; }
 }
 .pipeline-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr); gap: 16px; }
 .pipeline-profile { margin-top: 16px; }
+.studio-share { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+.studio-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.studio-card { display: flex; flex-direction: column; align-items: flex-start; }
+.studio-card p { color: var(--muted); }
+.studio-card button { margin-top: auto; }
+#studio-launch-link { margin-top: 16px; }
 .pipeline-card-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .pipeline-select { min-width: 0; max-width: 100%; }
 .pipeline-status:empty, .pipeline-profile p:empty, .pipeline-inputs:empty, #pipeline-join:empty, #pipeline-run-sources:empty { display: none; }
@@ -357,7 +363,7 @@ details[open] > summary { margin-bottom: 8px; }
     .sidecar-bottom { grid-column: 1 / -1; display: flex; justify-content: flex-end; margin-top: 6px; }
     .sidecar-bottom > button { margin-inline-start: 0; }
     .sidecar-top .sidebar-toggle { width: min(160px, 100%); min-height: 38px; }
-    .sidebar-tabs { display: grid; grid-column: 1 / -1; grid-row: 2; grid-template-columns: repeat(6, minmax(0, 1fr)); margin-top: 6px; gap: 3px; }
+    .sidebar-tabs { display: grid; grid-column: 1 / -1; grid-row: 2; grid-template-columns: repeat(auto-fit, minmax(47px, 1fr)); margin-top: 6px; gap: 3px; }
     .sidebar-tab { justify-content: center; gap: 3px; flex-direction: column; padding: 6px 2px; font-size: clamp(10px, 2.7vw, 13px); }
     .sidebar-tab .nav-icon { width: 20px; height: 20px; }
     .sidebar-tab .nav-text, .sidebar-toggle .nav-text { inline-size: auto; }
@@ -371,6 +377,7 @@ details[open] > summary { margin-bottom: 8px; }
     .home-canvas { flex: 1; padding: 16px 12px; }
     .page, .session-canvas { padding: 20px 12px; }
     .panel { padding: 14px; }
+    .studio-grid { grid-template-columns: minmax(0, 1fr); }
     .workspace-editor { padding: 0; }
     .prompt-bar { bottom: 8px; }
 }

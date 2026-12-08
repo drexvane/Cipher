@@ -30,8 +30,10 @@ snapshots. Dataset profiles show missing and distinct counts and numeric ranges
 for the rows inspected. Large tables are profiled over up to 20,000 rows per
 column page, and the view reports the number inspected.
 
-The Windows bundle includes the [MIT notice and source attribution](../licenses/provenance.md)
-for the adapted dataset profiling code.
+Open **Studio** for visual pipelines, exploratory analysis, spreadsheet and SQL
+assistants, and model training. Run `Install-Studio.ps1` from the Cipher folder
+to set up its separate runtime. See the [Cipher Studio guide](studio.md) and
+[MIT notice and source attribution](../licenses/provenance.md).
 
 **Review import** lets you pick one worksheet per Excel file and set column types
 before importing. Imports and validation run in the background. Cancellation

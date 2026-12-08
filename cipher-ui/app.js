@@ -345,6 +345,7 @@ document.addEventListener('DOMContentLoaded', () => {
         $('#sidebar-workspace-view').hidden = view !== 'workspace';
         if (view === 'datasets') openData();
         if (view === 'pipelines') loadPipeline();
+        if (view === 'studio') loadStudio();
         if (view === 'workspace' && !state.workspace && workspaceReady) loadWorkspace();
         if (view === 'charts') renderCharts();
         if (view === 'analysis' && state.answer) plot(chartFor(state.answer));
@@ -742,6 +743,63 @@ document.addEventListener('DOMContentLoaded', () => {
         dictionary: 'Build dictionary', monitor: 'Compare snapshots',
     };
     const sourceLabel = paths => (paths || []).map(path => path.split('/').at(-1)).join(', ');
+
+    let openingStudio = false;
+
+    async function loadStudio() {
+        if (!workspaceReady || openingStudio) return;
+        const status = $('#studio-status');
+        const grid = $('#studio-views');
+        try {
+            const studio = await api('GET', '/api/studio');
+            grid.replaceChildren();
+            status.textContent = studio.ready ? 'Studio opens in a local browser window.' :
+                studio.available ? 'Run Install-Studio.ps1 from the Cipher folder to set up Studio.' :
+                    'Open the Cipher Windows app to launch Studio.';
+            $('#studio-share-label').hidden = !studio.ready;
+            for (const view of studio.views) {
+                const card = document.createElement('article');
+                card.className = 'panel studio-card';
+                const heading = document.createElement('h2');
+                heading.textContent = view.name;
+                const description = document.createElement('p');
+                description.textContent = view.description;
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'button';
+                button.textContent = 'Prepare ' + view.name;
+                button.disabled = !studio.ready;
+                button.addEventListener('click', () => openStudio(view));
+                card.append(heading, description, button);
+                grid.append(card);
+            }
+        } catch (error) { status.textContent = error.message; }
+    }
+
+    async function openStudio(view) {
+        if (openingStudio) return;
+        openingStudio = true;
+        const buttons = $$('#studio-views button');
+        const status = $('#studio-status');
+        const link = $('#studio-launch-link');
+        buttons.forEach(button => { button.disabled = true; });
+        link.hidden = true;
+        status.textContent = 'Starting ' + view.name + '…';
+        try {
+            const launch = await api('POST', '/api/studio/open', {
+                view: view.id, use_active: $('#studio-share').checked,
+            });
+            link.href = launch.url;
+            link.textContent = 'Open ' + view.name;
+            link.hidden = false;
+            status.textContent = view.name + ' is ready.';
+            if (state.view === 'studio') link.focus();
+        } catch (error) { status.textContent = error.message; }
+        finally {
+            buttons.forEach(button => { button.disabled = false; });
+            openingStudio = false;
+        }
+    }
 
     function pipelineList(target, values) {
         target.replaceChildren(...values.map(value => {
@@ -1655,6 +1713,7 @@ document.addEventListener('DOMContentLoaded', () => {
             workspaceReady = true;
             if (state.view === 'datasets') openData();
             if (state.view === 'pipelines') loadPipeline();
+            if (state.view === 'studio') loadStudio();
             const [preferences] = await Promise.all([api('GET', '/api/preferences'), loadSessions(), loadWorkspace()]);
             if (preferences.theme) saveTheme(preferences.theme);
             const latest = [...state.sessions].reverse().find(turn => turn.conversation_id === state.status.conversation_id);

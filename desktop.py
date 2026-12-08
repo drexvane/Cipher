@@ -20,10 +20,12 @@ def main() -> None:
     os.environ.setdefault("CIPHER_WORKSPACE_DIR", str(app_data / "workspaces"))
     os.environ.pop("CIPHER_WORKSPACE_USERS", None)
     os.environ.setdefault("DTP_AGENT_PROVIDER", "keyword")
+    os.environ.setdefault("CIPHER_ENABLE_STUDIO", "1")
     import uvicorn
     import webview
 
     from dtp.api.server import app
+    from dtp.api.studio_runtime import stop_all
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -50,6 +52,7 @@ def main() -> None:
         finally:
             server.should_exit = True
             worker.join(timeout=3)
+            stop_all()
 
 
 def launch() -> None:

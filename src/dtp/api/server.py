@@ -50,11 +50,13 @@ from .. import (
     warehouse,
 )
 from ..agent import Session, client, plan
+from . import studio_runtime
 from .storage import read_json, write_file, write_json
 from ..agent.prompts import get_follow_up_suggestions, get_starter_prompts
 
 REPO_ROOT = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[3]
 WEB_DIR = REPO_ROOT / "cipher-ui"
+STUDIO_DIR = REPO_ROOT / "studio"
 SAMPLE_DIR = REPO_ROOT / "data" / "sample_datasets"
 SAMPLE_DATASET_PATH = SAMPLE_DIR / "cybersecurity_threat_logs.csv"
 SUPPORTED_FILES = {".csv", ".tsv", ".xlsx"}
@@ -972,6 +974,49 @@ def pipeline_workbench() -> dict[str, Any]:
             for run in ordered[:PIPELINE_HISTORY_LIMIT]
         ],
     }
+
+
+class StudioRequest(BaseModel):
+    view: str
+    use_active: bool = False
+
+
+@app.get("/api/studio")
+def studio_status() -> dict[str, Any]:
+    available = studio_runtime.enabled()
+    return {
+        "available": available,
+        "ready": available and studio_runtime.python_for(STUDIO_DIR) is not None,
+        "views": [
+            {"id": key, "name": name, "description": description}
+            for key, (name, _, description) in studio_runtime.VIEWS.items()
+        ],
+    }
+
+
+@app.post("/api/studio/open")
+def start_studio(payload: StudioRequest) -> dict[str, str]:
+    if not studio_runtime.enabled():
+        raise HTTPException(403, "Cipher Studio runs in a local desktop workspace.")
+    if payload.view not in studio_runtime.VIEWS:
+        raise HTTPException(404, "Unknown Cipher Studio view.")
+    if studio_runtime.python_for(STUDIO_DIR) is None:
+        raise HTTPException(409, "Run Install-Studio.ps1 from the Cipher folder first.")
+    try:
+        if payload.use_active:
+            initialize_default_dataset()
+            if state.warehouse is None:
+                raise HTTPException(409, "Open a dataset before sharing an active table with Studio.")
+            table = warehouse._ident(state.active_table_name)
+            studio_runtime.publish_active_table(state.root, state.warehouse.sql(f"SELECT * FROM {table}"))
+        theme = state.preferences.get("theme", "dark")
+        url = studio_runtime.open_view(STUDIO_DIR, state.root, payload.view, dark=theme != "light")
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except OSError as exc:
+        log.exception("Could not prepare Cipher Studio")
+        raise HTTPException(503, "Cipher could not prepare the Studio workspace.") from exc
+    return {"url": url}
 
 
 @app.get("/api/pipeline/profile")

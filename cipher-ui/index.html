@@ -39,6 +39,10 @@
                 <circle class="icon-detail" cx="17" cy="12" r="2"/>
                 <circle class="icon-detail" cx="7" cy="19" r="2"/>
             </symbol>
+            <symbol id="icon-studio" viewBox="0 0 24 24">
+                <rect class="icon-detail" x="3.5" y="4" width="17" height="16" rx="3"/>
+                <path d="M3.5 9h17m-11 0v11m3.5-4 2-2 2 2M6.5 6.5h1"/>
+            </symbol>
             <symbol id="icon-settings" viewBox="0 0 24 24">
                 <path d="M4 6h4m4 0h8M4 12h9m4 0h3M4 18h3m4 0h9"/>
                 <circle class="icon-detail" cx="10" cy="6" r="2"/>
@@ -78,6 +82,9 @@
                 </button>
                 <button class="sidebar-tab" id="tab-pipelines" type="button" role="tab" aria-controls="pipelines-view" data-view="pipelines" aria-selected="false" tabindex="-1">
                     <svg class="nav-icon" aria-hidden="true"><use href="#icon-pipelines"/></svg><span class="nav-text">Pipelines</span>
+                </button>
+                <button class="sidebar-tab" id="tab-studio" type="button" role="tab" aria-controls="studio-view" data-view="studio" aria-selected="false" tabindex="-1">
+                    <svg class="nav-icon" aria-hidden="true"><use href="#icon-studio"/></svg><span class="nav-text">Studio</span>
                 </button>
                 <button class="sidebar-tab" id="tab-workspace" type="button" role="tab" aria-controls="workspace-view" data-view="workspace" aria-selected="false" tabindex="-1">
                     <svg class="nav-icon" aria-hidden="true"><use href="#icon-workspace"/></svg><span class="nav-text">Workspace</span>
@@ -363,6 +370,19 @@
                             <button class="button" type="button" id="pipeline-profile-next" disabled>Next columns</button>
                         </div>
                     </section>
+                </div>
+            </section>
+
+            <section class="app-view" id="studio-view" role="tabpanel" aria-labelledby="tab-studio" hidden tabindex="0">
+                <div class="page">
+                    <div class="page-heading"><div><h1>Studio</h1><p>Open Cipher’s visual workflows and specialized analysts.</p></div></div>
+                    <p id="studio-status" class="pipeline-status" role="status">Checking the local Studio runtime…</p>
+                    <label class="studio-share" id="studio-share-label" hidden>
+                        <input type="checkbox" id="studio-share">
+                        Share the active table with Studio
+                    </label>
+                    <div class="studio-grid" id="studio-views"></div>
+                    <a class="button primary" id="studio-launch-link" target="_blank" rel="noopener noreferrer" hidden>Open Studio</a>
                 </div>
             </section>
 
