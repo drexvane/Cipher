@@ -1,11 +1,11 @@
-/** Cipher - NAMI-style agent workspace controller. */
+/** Cipher workspace controller. */
 document.addEventListener('DOMContentLoaded', () => {
     const $ = selector => document.querySelector(selector);
     const $$ = selector => [...document.querySelectorAll(selector)];
-    const state = { status: null, sessions: [], selectedSession: null, answer: null, workspace: null, openFolders: new Set(['.']), openFiles: [], loadingFiles: new Set(), activeFile: null, activeSidebarTab: 'sessions' };
+    const state = { status: null, sessions: [], selectedSession: null, answer: null, workspace: null, openFolders: new Set(['.']), openFiles: [], loadingFiles: new Set(), activeFile: null, view: 'home', chartId: null };
 
     const sidebarTabButtons = $$('.sidebar-tab');
-    const sidebarViews = $$('.sidebar-view');
+    const appViews = $$('.app-view');
     const loadingLine = $('#loading-line');
     const sessionList = $('#session-list');
     const sessionCount = $('#session-count');
@@ -27,18 +27,133 @@ document.addEventListener('DOMContentLoaded', () => {
     const settingsMenu = $('#settings-menu');
     const profileMenu = $('#profile-menu');
     const fileUploadInput = $('#file-upload-input');
-    const sessionsView = $('#sessions-view');
-    const workspaceEditor = $('#workspace-editor');
     const editorTabstrip = $('#editor-tabstrip');
     const editorPanel = $('#editor-panel');
     const sidebarResizer = $('.sidebar-resizer');
     const sidebarToggle = $('#sidebar-toggle');
-    const namiShell = $('.nami-shell');
+    const appShell = $('.app-shell');
     const sidecar = $('.sidecar');
     const themeOptions = $$('.theme-option');
     const themeStorageKey = 'cipher-theme';
     const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
-    let preferredTheme = 'system';
+    const narrowLayout = window.matchMedia('(max-width: 680px)');
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let preferredTheme = 'dark';
+    let sidebarPreference = null;
+    const taglines = [
+        'What would you like to explore?',
+        'Find the pattern in your data.',
+        'What changed, and where?',
+        'Give your numbers a closer look.',
+    ];
+    const tagline = $('#home-tagline');
+    const taglineToggle = $('#tagline-toggle');
+    const taglineInterval = 7000;
+    let taglineIndex = 0;
+    let taglineTimer;
+    let taglinePaused = reduceMotion.matches;
+
+    function syncTaglineRotation() {
+        clearInterval(taglineTimer);
+        const title = taglinePaused ? 'Resume tagline rotation' : 'Pause tagline rotation';
+        taglineToggle.toggleAttribute('data-paused', taglinePaused);
+        taglineToggle.setAttribute('aria-label', title);
+        taglineToggle.title = title;
+        if (taglinePaused || document.hidden || state.view !== 'home') return;
+        taglineTimer = setInterval(() => {
+            taglineIndex = (taglineIndex + 1) % taglines.length;
+            tagline.textContent = taglines[taglineIndex];
+            if (!reduceMotion.matches) {
+                tagline.animate([{ opacity: 0, translate: '0 4px' }, { opacity: 1, translate: '0 0' }],
+                    { duration: 200, easing: 'ease-out' });
+            }
+        }, taglineInterval);
+    }
+
+    taglineToggle.addEventListener('click', () => {
+        taglinePaused = !taglinePaused;
+        syncTaglineRotation();
+    });
+    reduceMotion.addEventListener('change', event => {
+        taglinePaused = event.matches;
+        syncTaglineRotation();
+    });
+    document.addEventListener('visibilitychange', syncTaglineRotation);
+
+    function refractionMap(width, height, radius) {
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d');
+        const map = context.createImageData(width, height);
+        const bevel = 10;
+        // R and G offset the backdrop in two axes. The center of the lens stays clear.
+        for (let y = 0; y < height; y++) {
+            const dy = Math.max(radius, Math.min(height - radius, y + .5)) - (y + .5);
+            for (let x = 0; x < width; x++) {
+                const dx = Math.max(radius, Math.min(width - radius, x + .5)) - (x + .5);
+                const distance = Math.hypot(dx, dy);
+                const depth = Math.max(0, radius - distance);
+                const bend = distance && Math.max(0, 1 - depth / bevel) ** 2 / distance;
+                const pixel = (y * width + x) * 4;
+                map.data[pixel] = 128 + dx * bend * 120;
+                map.data[pixel + 1] = 128 + dy * bend * 120;
+                map.data[pixel + 3] = 255;
+            }
+        }
+        context.putImageData(map, 0, 0);
+        return canvas.toDataURL();
+    }
+
+    function initPromptRefraction() {
+        if (!CSS.supports('backdrop-filter', 'url("#lens") blur(2px)')) return;
+        const svg = (tag, attrs) => {
+            const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
+            Object.entries(attrs).forEach(([key, value]) => element.setAttribute(key, value));
+            return element;
+        };
+        const filters = svg('svg', { width: 0, height: 0, 'aria-hidden': true, style: 'position: absolute' });
+        document.body.append(filters);
+        for (const prompt of $$('.prompt-bar')) {
+            const id = prompt.id + '-lens';
+            const filter = svg('filter', { id, x: 0, y: 0, width: '100%', height: '100%', 'color-interpolation-filters': 'sRGB' });
+            const map = svg('feImage', { x: 0, y: 0, width: '100%', height: '100%', preserveAspectRatio: 'none', result: 'bevel' });
+            const displacement = svg('feDisplacementMap', {
+                in: 'SourceGraphic', in2: 'bevel', scale: 24, xChannelSelector: 'R', yChannelSelector: 'G',
+            });
+            filter.append(map, displacement);
+            filters.append(filter);
+            let lensUpdate;
+            let lastSize;
+            new ResizeObserver(([entry]) => {
+                clearTimeout(lensUpdate);
+                const { inlineSize, blockSize } = entry.borderBoxSize[0];
+                const width = Math.ceil(inlineSize);
+                const height = Math.ceil(blockSize);
+                const size = width + 'x' + height;
+                if (!width || !height || size === lastSize) return;
+                lensUpdate = setTimeout(() => {
+                    const radius = parseFloat(getComputedStyle(prompt).borderTopLeftRadius);
+                    map.setAttribute('href', refractionMap(width, height, radius));
+                    prompt.style.setProperty('--prompt-optics', `url("#${id}") blur(2px)`);
+                    lastSize = size;
+                }, 80);
+            }).observe(prompt, { box: 'border-box' });
+        }
+    }
+
+    function observeChartSize() {
+        let resizeTimer;
+        new ResizeObserver(() => {
+            clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(() => {
+                const plot = $('.app-view:not([hidden]) .js-plotly-plot');
+                if (plot?.offsetWidth) {
+                    Plotly.Plots.resize(plot).catch(() => { /* The chart may be hidden before resizing. */ });
+                }
+            }, 80);
+        }).observe($('.workbench'));
+    }
 
     // Sidebar resize functionality
     let isResizing = false;
@@ -56,6 +171,7 @@ document.addEventListener('DOMContentLoaded', () => {
             startX = e.clientX;
             startWidth = sidecar.offsetWidth;
             sidebarResizer.classList.add('resizing');
+            appShell.classList.add('sidebar-resizing');
             document.body.style.cursor = 'col-resize';
             document.body.style.userSelect = 'none';
             e.preventDefault();
@@ -64,7 +180,7 @@ document.addEventListener('DOMContentLoaded', () => {
         document.addEventListener('mousemove', (e) => {
             if (!isResizing) return;
             const delta = e.clientX - startX;
-            const newWidth = Math.max(200, Math.min(600, startWidth + delta));
+            const newWidth = Math.max(200, Math.min(380, startWidth + delta));
             document.documentElement.style.setProperty('--sidebar-width', newWidth + 'px');
         });
 
@@ -72,6 +188,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (isResizing) {
                 isResizing = false;
                 sidebarResizer.classList.remove('resizing');
+                appShell.classList.remove('sidebar-resizing');
                 document.body.style.cursor = '';
                 document.body.style.userSelect = '';
                 const currentWidth = sidecar.offsetWidth;
@@ -81,29 +198,33 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function toggleSidebar() {
-        const isMinimized = namiShell.classList.toggle('sidebar-minimized');
+        const isMinimized = !appShell.classList.contains('sidebar-minimized');
+        sidebarPreference = isMinimized;
         localStorage.setItem('cipher-sidebar-minimized', isMinimized ? 'true' : 'false');
-        sidebarToggle.setAttribute('aria-label', isMinimized ? 'Show sidebar' : 'Hide sidebar');
+        setSidebarCollapsed(isMinimized);
     }
 
-    function initSidebarState() {
-        const isMinimized = localStorage.getItem('cipher-sidebar-minimized') === 'true';
-        if (isMinimized) {
-            namiShell.classList.add('sidebar-minimized');
-            sidebarToggle.setAttribute('aria-label', 'Show sidebar');
-        }
+    function setSidebarCollapsed(collapsed) {
+        appShell.classList.toggle('sidebar-minimized', collapsed);
+        $('#sidebar-context').inert = collapsed;
+        sidebarToggle.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
+        sidebarToggle.title = sidebarToggle.getAttribute('aria-label');
+        sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
+        sidebarToggle.querySelector('.nav-text').textContent = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
     }
 
     function storedTheme() {
-        try { return localStorage.getItem(themeStorageKey) || 'system'; }
-        catch (_) { return 'system'; }
+        try { return localStorage.getItem(themeStorageKey) || 'dark'; }
+        catch (_) { return 'dark'; }
     }
     function applyTheme(theme) {
         preferredTheme = ['light', 'dark', 'system'].includes(theme) ? theme : 'system';
         const resolved = preferredTheme === 'system' ? (systemTheme.matches ? 'dark' : 'light') : preferredTheme;
         document.documentElement.dataset.theme = resolved;
+        $('meta[name="theme-color"]').content = resolved === 'dark' ? '#0b0b0b' : '#efefef';
         themeOptions.forEach(option => option.setAttribute('aria-pressed', String(option.dataset.themeOption === preferredTheme)));
-        if (state.answer) plot(state.answer.primary_chart || state.answer.figure);
+        if (state.view === 'analysis' && state.answer) plot(chartFor(state.answer));
+        if (state.view === 'charts') renderCharts();
     }
     function saveTheme(theme) {
         try { localStorage.setItem(themeStorageKey, theme); } catch (_) { /* Storage may be disabled. */ }
@@ -146,53 +267,108 @@ document.addEventListener('DOMContentLoaded', () => {
         status.classList.toggle('is-ready', ready);
     }
 
-    function plotTheme() {
-        const dark = document.documentElement.dataset.theme === 'dark';
+    // Keep the meaning of each source color when recoloring older and saved charts.
+    const chartColors = {
+        '#0072b2': ['#606060', '#a6a6a6'],
+        '#e69f00': ['#414141', '#d0d0d0'],
+        '#009e73': ['#737373', '#b5b5b5'],
+        '#d55e00': ['#262626', '#f0f0f0'],
+        '#cc79a7': ['#818181', '#858585'],
+        '#56b4e9': ['#075283', '#0075bc'],
+        '#c9d1d9': ['#c9c9c9', '#5c5c5c'],
+        '#f2f6fa': ['#f1f1f1', '#262626'],
+    };
+    function chartColor(color, themeIndex) {
+        if (Array.isArray(color)) return color.map(value => chartColor(value, themeIndex));
+        return typeof color === 'string' ? chartColors[color.toLowerCase()]?.[themeIndex] ?? color : color;
+    }
+    function plotTheme(dark) {
         return {
-            paper_bgcolor: dark ? '#262626' : '#f5f5f5',
-            plot_bgcolor: dark ? '#262626' : '#f5f5f5',
-            font: { family: 'DM Sans, sans-serif', color: dark ? '#fafafa' : '#171717', size: 12 },
-            margin: { l: 42, r: 18, t: 22, b: 38 },
-            xaxis: { gridcolor: dark ? 'rgba(250,250,250,.15)' : 'rgba(23,23,23,.15)', linecolor: dark ? 'rgba(250,250,250,.28)' : 'rgba(23,23,23,.28)', tickfont: { family: 'DM Mono, monospace', color: dark ? '#a3a3a3' : '#737373', size: 9 } },
-            yaxis: { gridcolor: dark ? 'rgba(250,250,250,.15)' : 'rgba(23,23,23,.15)', linecolor: dark ? 'rgba(250,250,250,.28)' : 'rgba(23,23,23,.28)', tickfont: { family: 'DM Mono, monospace', color: dark ? '#a3a3a3' : '#737373', size: 9 } },
-            hoverlabel: { bgcolor: dark ? '#171717' : '#171717', bordercolor: dark ? '#171717' : '#171717', font: { family: 'DM Sans, sans-serif', color: '#fafafa', size: 12 } },
-            trace: dark ? '#a3a3a3' : '#525252',
+            paper_bgcolor: dark ? '#191919' : '#ffffff',
+            plot_bgcolor: dark ? '#191919' : '#ffffff',
+            font: { family: 'Segoe UI, sans-serif', color: dark ? '#f5f5f5' : '#171717', size: 13 },
+            margin: { l: 54, r: 26, t: 32, b: 53 },
+            hoverlabel: { bgcolor: '#171717', bordercolor: '#747474', font: { family: 'Segoe UI, sans-serif', color: '#f5f5f5', size: 12 } },
+            colorway: Object.values(chartColors).slice(0, 6).map(pair => pair[Number(dark)]),
         };
     }
-    function plot(spec) {
-        if (!spec || !spec.data || !window.Plotly) { mainPlot.innerHTML = '<p class="plot-empty">No chart was returned for this question.</p>'; return; }
-        const theme = plotTheme();
-        const layout = Object.assign({}, theme, spec.layout || {});
-        layout.paper_bgcolor = theme.paper_bgcolor;
-        layout.plot_bgcolor = theme.plot_bgcolor;
-        layout.font = theme.font;
-        layout.hoverlabel = theme.hoverlabel;
-        ['xaxis', 'yaxis'].forEach(axis => { if (layout[axis]) Object.assign(layout[axis], theme[axis]); });
-        (spec.data || []).forEach(trace => {
-            if (trace.marker) { trace.marker.color = trace.marker.color || theme.trace; if (trace.marker.line) trace.marker.line.color = theme.paper_bgcolor; }
-            if (trace.line) trace.line.color = theme.trace;
-        });
-        Plotly.newPlot(mainPlot, spec.data, layout, { responsive: true, displayModeBar: false });
+    function chartFor(answer) {
+        const spec = answer?.primary_chart || answer?.figure;
+        return spec?.data?.length ? spec : null;
+    }
+    function plot(spec, target = mainPlot, expanded = false) {
+        if (!spec?.data?.length || !window.Plotly) {
+            target.textContent = spec ? 'Chart rendering is unavailable.' : 'No chart was returned for this question.';
+            return;
+        }
+        const { data, layout: storedLayout } = structuredClone(spec);
+        const dark = document.documentElement.dataset.theme === 'dark';
+        const theme = plotTheme(dark);
+        const muted = dark ? '#b1b1b1' : '#555555';
+        const layout = { ...storedLayout, ...theme, margin: { ...theme.margin, ...storedLayout?.margin }, autosize: true };
+        delete layout.width;
+        delete layout.height;
+        if (layout.title?.font) layout.title.font.color = theme.font.color;
+        for (const [key, axis] of Object.entries(layout)) {
+            if (!/^[xy]axis\d*$/.test(key)) continue;
+            axis.gridcolor = dark ? '#363636' : '#dedede';
+            axis.linecolor = dark ? '#585858' : '#ababab';
+            axis.tickfont = { ...axis.tickfont, family: 'Consolas, monospace', color: muted, size: 11 };
+            if (axis.title?.font) axis.title.font.color = muted;
+            axis.automargin = true;
+        }
+        for (const trace of data) {
+            for (const part of [trace.marker, trace.marker?.line, trace.line, trace.textfont]) {
+                if (part?.color != null) part.color = chartColor(part.color, Number(dark));
+            }
+            if (Array.isArray(trace.colorscale)) {
+                trace.colorscale = trace.colorscale.map(([stop, color]) => [stop, chartColor(color, Number(dark))]);
+            }
+        }
+        Plotly.react(target, data, layout, { responsive: true, displayModeBar: expanded, displaylogo: false });
     }
 
-    function switchSidebarTab(tab) {
-        state.activeSidebarTab = tab;
+    function switchView(view, focus = false) {
+        const activeTab = sidebarTabButtons.find(button => button.dataset.view === view);
+        state.view = view;
+        syncTaglineRotation();
+        closeMenus();
+        setSidebarCollapsed(sidebarPreference ?? (view === 'home'));
         sidebarTabButtons.forEach(button => {
-            const selected = button.dataset.sidebarTab === tab;
-            button.classList.toggle('active', selected);
+            const selected = button === activeTab;
             button.setAttribute('aria-selected', String(selected));
+            button.tabIndex = selected ? 0 : -1;
         });
-        sidebarViews.forEach(view => {
-            const active = view.id === `sidebar-${tab}-view`;
-            view.classList.toggle('active', active);
-            view.hidden = !active;
-        });
-        if (tab === 'sessions') hideWorkspaceEditor();
-        if (tab === 'workspace' && !state.workspace) loadWorkspace();
-        if (tab === 'agents') renderLibrarySidebar();
+        const panel = $('#' + activeTab.getAttribute('aria-controls'));
+        appViews.forEach(section => { section.hidden = section !== panel; });
+        $('#sidebar-sessions-view').hidden = view !== 'analysis';
+        $('#sidebar-workspace-view').hidden = view !== 'workspace';
+        if (view === 'datasets') openData();
+        if (view === 'workspace' && !state.workspace && workspaceReady) loadWorkspace();
+        if (view === 'charts') renderCharts();
+        if (view === 'analysis' && state.answer) plot(chartFor(state.answer));
+        if (focus) panel.focus();
+    }
+
+    function renderCharts() {
+        const choices = [...state.sessions].reverse().filter(entry => chartFor(entry.result));
+        const select = $('#chart-select');
+        select.replaceChildren(...choices.map(entry => new Option(entry.subject || entry.question, entry.id)));
+        $('#charts-panel').hidden = !choices.length;
+        $('#charts-empty').hidden = Boolean(choices.length);
+        if (!choices.length) {
+            state.chartId = null;
+            return;
+        }
+        const choice = choices.find(entry => entry.id === state.chartId) || choices[0];
+        state.chartId = select.value = choice.id;
+        const result = choice.result;
+        $('#chart-source').textContent = [result.dataset_name, result.table_name, result.snapshot_id].filter(Boolean).join(' · ');
+        plot(chartFor(result), $('#gallery-plot'), true);
     }
 
     function renderSessions() {
+        if (state.view === 'charts') renderCharts();
         const filter = $('#session-search').value.trim().toLowerCase();
         const sessions = [...state.sessions].reverse().filter(item =>
             [item.subject, item.question, item.result?.dataset_name].some(value => (value || '').toLowerCase().includes(filter)));
@@ -204,7 +380,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     <span class="session-item-subject">${esc(short(item.subject, 44))}</span>
                     <span class="session-item-time">${esc(timeAgo(item.time))}</span>
                 </button>
-                <button type="button" class="session-delete-btn" data-delete-session-id="${esc(item.id)}" aria-label="Delete chat" title="Delete chat">
+                <button type="button" class="session-delete-btn" data-delete-session-id="${esc(item.id)}" aria-label="Delete session" title="Delete session">
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="13" height="13">
                         <line x1="18" y1="6" x2="6" y2="18"></line>
                         <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -241,6 +417,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function clearResultDetails() {
         analysisGrid.classList.add('hidden');
+        if (mainPlot.classList.contains('js-plotly-plot')) Plotly.purge(mainPlot);
         mainPlot.replaceChildren();
         state.answer = null;
     }
@@ -276,8 +453,8 @@ document.addEventListener('DOMContentLoaded', () => {
         notice.hidden = !message;
     }
 
-    function selectSession(id) {
-        hideWorkspaceEditor();
+    function selectSession(id, navigate = true) {
+        if (navigate && state.view !== 'analysis') switchView('analysis', true);
         state.selectedSession = id;
         const selected = state.sessions.find(item => item.id === id);
         renderSessions();
@@ -309,13 +486,14 @@ document.addEventListener('DOMContentLoaded', () => {
         answerSummary.textContent = result.summary || 'Cipher completed this analysis.';
         answerModel.textContent = `${result.model || 'Cipher engine'} / ${result.snapshot_id || 'current workspace'}`;
         plotCaption.textContent = result.caption || 'Computed from the active dataset';
+        $('#view-answer-chart').hidden = !chartFor(result);
         renderEvidence(result);
         renderSuggestions(result.follow_ups);
         planOutput.textContent = JSON.stringify(result.plan || {}, null, 2);
-        planOutput.hidden = true; togglePlan.textContent = 'QUERY PLAN'; togglePlan.setAttribute('aria-expanded', 'false');
+        planOutput.hidden = true; togglePlan.textContent = 'Query plan'; togglePlan.setAttribute('aria-expanded', 'false');
         const takeaways = result.takeaways || [];
         takeawaysCard.innerHTML = takeaways.length ? `<h2>What to notice</h2><ul>${takeaways.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : '';
-        plot(result.primary_chart || result.figure);
+        if (state.view === 'analysis') plot(chartFor(result));
     }
     function renderEvidence(result) {
         const target = $('#answer-evidence');
@@ -367,14 +545,15 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const exports = document.createElement('nav');
-        (result.exports || ['csv', 'markdown', 'html']).forEach(format => {
+        const formats = result.exports || ['csv', 'markdown', 'html'];
+        formats.forEach(format => {
             const href = apiBase + '/' + link(format);
             const anchor = document.createElement('a');
             anchor.href = href;
             anchor.textContent = 'Export ' + format.toUpperCase();
             exports.append(anchor);
         });
-        if (result.evidence && result.exports.includes('csv') && result.exports.includes('json')) {
+        if (result.evidence && formats.includes('csv') && formats.includes('json')) {
             const bundle = document.createElement('a');
             bundle.href = apiBase + '/' + link('data-bundle');
             bundle.textContent = 'CSV with calculation details';
@@ -388,7 +567,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (name === null) return;
             try {
                 await api('POST', '/api/analyses', { answer_id: result.id, name });
-                showNotice('Analysis saved. Open Workspace → Analysis tools to refresh it.');
+                showNotice('Analysis saved. Open Saved analyses to refresh it.');
             } catch (error) { showNotice(error.message); }
         });
         exports.append(pin);
@@ -434,24 +613,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function renderWorkspaceSidebar() {
         if (!state.workspace) return;
-        $('#tree-status-sidebar').textContent = state.workspace.validation_status || 'ready';
         const sidebarTree = $('#workspace-tree-sidebar');
         sidebarTree.innerHTML = renderWorkspaceTree(state.workspace.tree);
         bindWorkspaceTree(sidebarTree);
-    }
-
-    function showWorkspaceEditor() {
-        sessionsView.hidden = true;
-        sessionsView.classList.remove('active');
-        workspaceEditor.hidden = false;
-        document.body.classList.add('workspace-editor-open');
-    }
-
-    function hideWorkspaceEditor() {
-        workspaceEditor.hidden = true;
-        sessionsView.hidden = false;
-        sessionsView.classList.add('active');
-        document.body.classList.remove('workspace-editor-open');
     }
 
     function renderEditor() {
@@ -468,7 +632,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (!activeFile) {
             editorPanel.setAttribute('aria-labelledby', '');
-            editorPanel.innerHTML = `<div class="editor-empty-state"><h2>No file open</h2><p>Select a file from the Workspace sidebar to open it here.</p></div>`;
+            editorPanel.innerHTML = `<div class="editor-empty-state"><h2>Workspace files</h2><p>Select a file from the sidebar to preview it here.</p></div>`;
             return;
         }
 
@@ -504,14 +668,12 @@ document.addEventListener('DOMContentLoaded', () => {
         state.openFiles.splice(closingIndex, 1);
         if (wasActive) state.activeFile = state.openFiles[Math.min(closingIndex, state.openFiles.length - 1)]?.path || null;
         renderWorkspaceSidebar();
-        if (state.openFiles.length) renderEditor();
-        else hideWorkspaceEditor();
+        renderEditor();
     }
 
     async function openWorkspaceFile(path) {
         const existing = state.openFiles.find(file => file.path === path);
         if (existing) {
-            showWorkspaceEditor();
             activateWorkspaceFile(path);
             return;
         }
@@ -520,7 +682,6 @@ document.addEventListener('DOMContentLoaded', () => {
         state.loadingFiles.add(path);
         showLoading();
         state.activeFile = path;
-        showWorkspaceEditor();
         renderWorkspaceSidebar();
         editorPanel.innerHTML = `<div class="editor-empty-state"><h2>Opening file</h2><p>${esc(path)}</p></div>`;
         try {
@@ -549,7 +710,7 @@ document.addEventListener('DOMContentLoaded', () => {
             await refreshStatus();
             await loadWorkspace();
             resetStage();
-            switchSidebarTab('sessions');
+            switchView('analysis', true);
         } catch (error) {
             window.alert(`Could not load this dataset: ${error.message}`);
         } finally {
@@ -558,35 +719,22 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function renderLibrarySidebar() {
-        const target = $('#library-list-sidebar');
-        const label = document.createElement('p');
-        label.textContent = 'Ask Cipher about ' + (state.status?.dataset_name || 'an open dataset') + '.';
-        const action = document.createElement('button');
-        action.type = 'button';
-        action.textContent = 'Open suggested questions';
-        action.addEventListener('click', () => {
-            hideWorkspaceEditor();
-            switchSidebarTab('sessions');
-            renderSuggestions(state.status?.starter_prompts);
-            promptInput.focus();
-        });
-        target.replaceChildren(label, action);
-    }
-
     async function refreshStatus() {
         state.status = await api('GET', '/api/status?compact=true');
         const ready = ['passed', 'warning'].includes(state.status.validation_status);
         const score = state.status.quality_score;
         const status = state.status.validation_status || 'unvalidated';
-        const scope = (state.status.profile?.tables?.length || 0) > 1 ? state.status.table_name + ' · ' : '';
+        const scope = state.status.table_name ? state.status.table_name + ' · ' : '';
         setStatus(scope + (score == null ? status : status + ' · ' + score + '% complete'), ready);
         showNotice(state.status.recovery_message);
         if (!state.selectedSession) renderSuggestions(state.status.starter_prompts);
-        renderLibrarySidebar();
+        const context = $('#home-context');
+        context.textContent = state.status.table_name || state.status.dataset_name || 'Browse datasets';
+        context.parentElement.title = context.textContent;
+        if (state.view === 'datasets') openData();
     }
 
-    const dataView = { page: 1, sort: '', direction: 'asc', search: '', revision: 0 };
+    const dataView = { page: 1, sort: '', direction: 'asc', search: '', revision: 0, source: null };
 
     function drawTable(target, columns, rows, sort) {
         const table = document.createElement('table');
@@ -652,7 +800,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function openData() {
-        if (!workspaceReady || workInProgress) return;
+        if (!workspaceReady || dataView.source === state.status) return;
+        const source = state.status;
+        dataView.source = source;
         const options = $('#data-table-select');
         const fields = $('#data-dictionary');
         fields.replaceChildren();
@@ -663,7 +813,6 @@ document.addEventListener('DOMContentLoaded', () => {
         options.value = state.status.table_name || '';
         $('#data-search').value = '';
         Object.assign(dataView, { page: 1, sort: '', direction: 'asc', search: '' });
-        $('#data-dialog').showModal();
         fetchTable();
         const relationships = $('#dataset-relationship-list');
         relationships.replaceChildren();
@@ -683,11 +832,12 @@ document.addEventListener('DOMContentLoaded', () => {
         $('#dataset-import-notes').hidden = !notes.children.length;
         try {
             const dictionary = await api('GET', '/api/pipeline/dictionary');
+            if (dataView.source !== source) return;
             drawTable(fields, ['table', 'column', 'type', 'role', '% missing'], (dictionary.fields || []).map(field => ({
                 table: field.table, column: field.name, type: field.dtype, role: field.role, '% missing': field.missing_pct,
             })));
         } catch (error) {
-            fields.textContent = error.message;
+            if (dataView.source === source) fields.textContent = error.message;
         }
     }
 
@@ -734,7 +884,23 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (error) { status.textContent = error.message; }
     }
 
-    function closeMenus() { settingsMenu.hidden = true; profileMenu.hidden = true; settingsButton.setAttribute('aria-expanded', 'false'); profileButton.setAttribute('aria-expanded', 'false'); }
+    function closeMenus() {
+        for (const menu of [settingsMenu, profileMenu]) {
+            menu.inert = true;
+            menu.hidden = true;
+        }
+        settingsButton.setAttribute('aria-expanded', 'false');
+        profileButton.setAttribute('aria-expanded', 'false');
+    }
+    function toggleMenu(button, menu) {
+        const opening = menu.hidden;
+        closeMenus();
+        if (!opening) return;
+        menu.hidden = false;
+        menu.inert = false;
+        button.setAttribute('aria-expanded', 'true');
+        (menu.querySelector('button') || menu).focus();
+    }
     let activeJob = null;
 
     async function runWorkspaceJob(endpoint, body) {
@@ -809,7 +975,7 @@ document.addEventListener('DOMContentLoaded', () => {
     async function clearSessions() {
         if (!workspaceReady || workInProgress || !window.confirm('Clear all saved questions and exports in this workspace?')) return;
         closeMenus(); showLoading();
-        try { await api('POST', '/api/reset', {}); state.sessions = []; resetStage(); setStatus('sessions cleared', state.status?.validation_status === 'passed'); }
+        try { await api('POST', '/api/reset', {}); state.sessions = []; resetStage(); showNotice('Sessions cleared.'); }
         catch (error) { window.alert(`Could not clear sessions: ${error.message}`); }
         finally { hideLoading(); }
     }
@@ -825,7 +991,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    async function submitQuestion(question) {
+    async function submitQuestion(question, newConversation = false) {
         const value = question.trim();
         if (!value || !workspaceReady || workInProgress) return;
         workInProgress = true;
@@ -835,18 +1001,23 @@ document.addEventListener('DOMContentLoaded', () => {
         sessionContext.hidden = false;
         clearResultDetails();
         renderSessions();
+        if (newConversation) switchView('analysis', true);
         showLoading();
         try {
+            if (newConversation) {
+                await api('POST', '/api/sessions/new');
+                conversationId = null;
+            }
             const result = await api('POST', '/api/ask', { question: value, conversation_id: conversationId });
             await loadSessions();
             const latest = state.sessions.find(turn => turn.id === result.id);
             if (latest) {
                 if (result.ok) latest.result = result;
-                selectSession(latest.id);
-            }
-            if (result.ok) {
+                selectSession(latest.id, false);
+            } else if (result.ok) {
                 renderAnswer(result);
-            } else {
+            }
+            if (!result.ok) {
                 sessionHeading.textContent = 'Could not answer question';
                 sessionContext.textContent = result.refusal || 'Cipher could not answer this question.';
                 sessionContext.hidden = false;
@@ -871,7 +1042,6 @@ document.addEventListener('DOMContentLoaded', () => {
         catch (error) { showNotice(error.message); }
     }));
     $('#session-search').addEventListener('input', renderSessions);
-    $('#browse-data-button').addEventListener('click', openData);
     $('#snapshots-button').addEventListener('click', openSnapshots);
     $('#validate-data-button').addEventListener('click', runPipeline);
     $('#data-search-form').addEventListener('submit', event => {
@@ -894,8 +1064,7 @@ document.addEventListener('DOMContentLoaded', () => {
             await api('PUT', '/api/table/active', { table_name: name });
             await refreshStatus();
             await loadWorkspace();
-            $('#data-dialog').close();
-            switchSidebarTab('sessions');
+            switchView('analysis');
             resetStage();
             showNotice('Analyzing table: ' + name);
             promptInput.focus();
@@ -909,8 +1078,38 @@ document.addEventListener('DOMContentLoaded', () => {
     systemTheme.addEventListener('change', () => { if (preferredTheme === 'system') applyTheme('system'); });
     applyTheme(storedTheme());
 
-    sidebarTabButtons.forEach(button => button.addEventListener('click', () => switchSidebarTab(button.dataset.sidebarTab)));
+    sidebarTabButtons.forEach(button => {
+        button.title = button.querySelector('.nav-text').textContent;
+        button.addEventListener('click', () => switchView(button.dataset.view));
+    });
+    $$('[data-open-view]').forEach(button => button.addEventListener('click', () => switchView(button.dataset.openView, true)));
+    $$('[data-import]').forEach(button => button.addEventListener('click', () => fileUploadInput.click()));
+    const viewTabs = $('.sidebar-tabs');
+    const updateTabOrientation = () => viewTabs.setAttribute('aria-orientation', narrowLayout.matches ? 'horizontal' : 'vertical');
+    narrowLayout.addEventListener('change', updateTabOrientation);
+    updateTabOrientation();
+    viewTabs.addEventListener('keydown', event => {
+        const directions = narrowLayout.matches ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'];
+        if (![...directions, 'Home', 'End'].includes(event.key)) return;
+        const current = sidebarTabButtons.indexOf(event.target);
+        if (current < 0) return;
+        event.preventDefault();
+        const count = sidebarTabButtons.length;
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 :
+            (current + (event.key === directions[0] ? -1 : 1) + count) % count;
+        sidebarTabButtons[next].focus();
+        switchView(sidebarTabButtons[next].dataset.view);
+    });
     sidebarToggle.addEventListener('click', toggleSidebar);
+    $('#chart-select').addEventListener('change', event => {
+        state.chartId = event.target.value;
+        renderCharts();
+    });
+    $('#view-answer-chart').addEventListener('click', () => {
+        state.chartId = state.answer?.id;
+        switchView('charts', true);
+    });
+    $('#open-chart-analysis').addEventListener('click', () => selectSession(state.chartId));
     editorTabstrip.addEventListener('keydown', event => {
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
         const tabs = [...editorTabstrip.querySelectorAll('.editor-tab-button')];
@@ -922,7 +1121,14 @@ document.addEventListener('DOMContentLoaded', () => {
         activateWorkspaceFile(tabs[nextIndex].dataset.path);
     });
     document.addEventListener('keydown', event => {
-        if (event.key !== 'Escape' || !state.activeFile) return;
+        if (event.key !== 'Escape' || $('dialog[open]')) return;
+        const menuButton = !settingsMenu.hidden ? settingsButton : !profileMenu.hidden ? profileButton : null;
+        if (menuButton) {
+            closeMenus();
+            menuButton.focus();
+            return;
+        }
+        if (state.view !== 'workspace' || !state.activeFile) return;
         const treeItem = $(`.workspace-tree-item[data-path="${CSS.escape(state.activeFile)}"]`);
         if (treeItem) treeItem.focus();
     });
@@ -931,21 +1137,32 @@ document.addEventListener('DOMContentLoaded', () => {
         workInProgress = true;
         try {
             await api('POST', '/api/sessions/new');
-            hideWorkspaceEditor();
-            switchSidebarTab('sessions');
+            switchView('analysis');
             resetStage();
             promptInput.focus();
         } catch (error) {
-            setStatus(error.message);
+            showNotice(error.message);
         } finally { workInProgress = false; }
     });
-    settingsButton.addEventListener('click', event => { event.stopPropagation(); const open = settingsMenu.hidden; closeMenus(); settingsMenu.hidden = !open; settingsButton.setAttribute('aria-expanded', String(open)); });
-    profileButton.addEventListener('click', event => { event.stopPropagation(); const open = profileMenu.hidden; closeMenus(); profileMenu.hidden = !open; profileButton.setAttribute('aria-expanded', String(open)); });
-    document.addEventListener('click', event => { if (!event.target.closest('.menu-popover') && !event.target.closest('.mini-button') && !event.target.closest('.profile-button')) closeMenus(); });
+    settingsButton.addEventListener('click', () => toggleMenu(settingsButton, settingsMenu));
+    profileButton.addEventListener('click', () => toggleMenu(profileButton, profileMenu));
+    document.addEventListener('click', event => {
+        if (!event.target.closest('.menu-popover, #settings-button, #profile-button')) closeMenus();
+    });
     $('#run-pipeline-button').addEventListener('click', runPipeline);
     $('#reset-button').addEventListener('click', clearSessions);
-    promptForm.addEventListener('submit', event => { event.preventDefault(); const question = promptInput.value; if (!workspaceReady || workInProgress) return; promptInput.value = ''; submitQuestion(question); });
-    togglePlan.addEventListener('click', () => { const visible = planOutput.hidden; planOutput.hidden = !visible; togglePlan.textContent = visible ? 'HIDE PLAN' : 'QUERY PLAN'; togglePlan.setAttribute('aria-expanded', String(visible)); });
+    function bindPrompt(form, input, newConversation = false) {
+        form.addEventListener('submit', event => {
+            event.preventDefault();
+            if (!workspaceReady || workInProgress || !input.value.trim()) return;
+            const question = input.value;
+            input.value = '';
+            submitQuestion(question, newConversation);
+        });
+    }
+    bindPrompt(promptForm, promptInput);
+    bindPrompt($('#home-prompt-form'), $('#home-prompt-input'), true);
+    togglePlan.addEventListener('click', () => { const visible = planOutput.hidden; planOutput.hidden = !visible; togglePlan.textContent = visible ? 'Hide plan' : 'Query plan'; togglePlan.setAttribute('aria-expanded', String(visible)); });
     async function importFiles(selected, options = {}) {
         const files = [...selected];
         if (!workspaceReady || workInProgress || !files.length || activeJob) return;
@@ -963,9 +1180,8 @@ document.addEventListener('DOMContentLoaded', () => {
             resetStage();
             state.workspace = null;
             await loadWorkspace();
-            if (result.profile?.import_warnings?.some(warning => warning.includes('kept as text'))) {
-                showNotice('Some numeric columns were kept as text. See Browse data → Import notes.');
-            }
+            const warning = result.profile?.import_warnings?.some(note => note.includes('kept as text'));
+            showNotice(warning ? 'Import complete. See Datasets → Import notes for columns kept as text.' : 'Import complete.');
         } catch (error) {
             showNotice('Import failed: ' + error.message);
         }
@@ -1053,7 +1269,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 chart.addEventListener('click', () => {
                     const target = $('#saved-analysis-chart');
                     target.hidden = false;
-                    Plotly.react(target, item.chart.data, { ...item.chart.layout, autosize: true }, { responsive: true });
+                    plot(item.chart, target);
                 });
                 row.append(chart);
             }
@@ -1071,17 +1287,28 @@ document.addEventListener('DOMContentLoaded', () => {
             .map(field => [field.name, field.name]), 'Select a key');
     }
 
-    $('#open-analysis-tools').addEventListener('click', async () => {
+    async function openAnalysisTool(tool) {
         if (!workspaceReady) return;
+        const toolPanel = $(`[data-tool-panel="${tool}"]`);
+        $('#analysis-tools-heading').textContent = toolPanel.dataset.label;
+        $$('[data-tool-panel]').forEach(panel => {
+            panel.hidden = panel !== toolPanel;
+        });
         toolsStatus.textContent = '';
         toolsDialog.showModal();
         try {
-            const [catalog, dictionary] = await Promise.all([
-                api('GET', '/api/analysis/catalog'), api('GET', '/api/pipeline/dictionary'), renderSavedAnalyses(),
-            ]);
-            optionsFor($('#builder-metric'), Object.entries(catalog.metrics), 'Select a metric');
-            optionsFor($('#builder-group'), Object.entries(catalog.dimensions), 'No grouping');
-            optionsFor($('#builder-filter'), Object.entries(catalog.dimensions), 'No filter');
+            if (tool === 'saved') {
+                await renderSavedAnalyses();
+                return;
+            }
+            if (tool === 'builder') {
+                const catalog = await api('GET', '/api/analysis/catalog');
+                optionsFor($('#builder-metric'), Object.entries(catalog.metrics), 'Select a metric');
+                optionsFor($('#builder-group'), Object.entries(catalog.dimensions), 'No grouping');
+                optionsFor($('#builder-filter'), Object.entries(catalog.dimensions), 'No filter');
+                return;
+            }
+            const dictionary = await api('GET', '/api/pipeline/dictionary');
             joinFields = dictionary.fields || [];
             const tables = (state.status.profile?.tables || []).map(table => [table, table]);
             for (const side of ['left', 'right']) {
@@ -1092,7 +1319,8 @@ document.addEventListener('DOMContentLoaded', () => {
             $('#join-apply').disabled = true;
             $('#join-preview').textContent = tables.length < 2 ? 'Import two tables to preview a join.' : '';
         } catch (error) { toolsStatus.textContent = error.message; }
-    });
+    }
+    $$('[data-tool]').forEach(button => button.addEventListener('click', () => openAnalysisTool(button.dataset.tool)));
 
     $('#analysis-builder').addEventListener('submit', async event => {
         event.preventDefault();
@@ -1112,7 +1340,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!answer.ok) throw new Error(answer.refusal);
             await loadSessions();
             toolsDialog.close();
-            switchSidebarTab('sessions');
             selectSession(answer.id);
         } catch (error) { toolsStatus.textContent = error.message; }
     });
@@ -1174,13 +1401,13 @@ document.addEventListener('DOMContentLoaded', () => {
                         await showStorage();
                         await loadWorkspace();
                         await loadSessions();
-                        if (state.selectedSession) selectSession(state.selectedSession);
-                    } catch (error) { toolsStatus.textContent = error.message; }
+                        if (state.selectedSession) selectSession(state.selectedSession, false);
+                    } catch (error) { showNotice(error.message); }
                 });
                 row.append(name, remove);
                 target.append(row);
             }
-        } catch (error) { toolsStatus.textContent = error.message; }
+        } catch (error) { showNotice(error.message); }
     }
     $('#list-storage').addEventListener('click', showStorage);
     $('#workspace-backup-link').href = apiBase + '/api/workspace/backup';
@@ -1194,7 +1421,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             await api('POST', '/api/workspace/restore', body);
             window.location.reload();
-        } catch (error) { toolsStatus.textContent = error.message; }
+        } catch (error) { showNotice(error.message); }
     });
 
     let reviewFiles = [];
@@ -1265,16 +1492,27 @@ document.addEventListener('DOMContentLoaded', () => {
     (async function boot() {
         showLoading();
         initSidebarResize();
-        initSidebarState();
+        initPromptRefraction();
+        observeChartSize();
+        syncTaglineRotation();
+        const storedSidebar = localStorage.getItem('cipher-sidebar-minimized');
+        if (storedSidebar !== null) sidebarPreference = storedSidebar === 'true';
+        setSidebarCollapsed(sidebarPreference ?? true);
+        requestAnimationFrame(() => appShell.classList.add('motion-ready'));
         try {
             await refreshStatus();
             workspaceReady = true;
+            if (state.view === 'datasets') openData();
             const [preferences] = await Promise.all([api('GET', '/api/preferences'), loadSessions(), loadWorkspace()]);
             if (preferences.theme) saveTheme(preferences.theme);
             const latest = [...state.sessions].reverse().find(turn => turn.conversation_id === state.status.conversation_id);
-            if (latest) selectSession(latest.id);
+            if (latest) selectSession(latest.id, false);
         }
-        catch (error) { setStatus('offline'); sessionContext.textContent = `Cipher could not reach the local API: ${error.message}`; }
+        catch (error) {
+            setStatus('Offline');
+            $('#home-context').textContent = 'Workspace offline';
+            showNotice(`Cipher could not reach the local API: ${error.message}`);
+        }
         finally { hideLoading(); }
     }());
 });
