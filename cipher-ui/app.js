@@ -2,14 +2,30 @@
 document.addEventListener('DOMContentLoaded', () => {
     const $ = selector => document.querySelector(selector);
     const $$ = selector => [...document.querySelectorAll(selector)];
-    const state = { status: null, sessions: [], selectedSession: null, answer: null, workspace: null, openFolders: new Set(['.']), openFiles: [], loadingFiles: new Set(), activeFile: null, view: 'home', chartId: null };
+    const state = { status: null, sessions: [], chats: {}, selectedSession: null, answer: null, workspace: null, openFolders: new Set(['.']), openFiles: [], loadingFiles: new Set(), activeFile: null, view: 'home', chartId: null };
 
+    const viewTabs = $('.sidebar-tabs');
     const sidebarTabButtons = $$('.sidebar-tab');
+    const sidebarHighlight = $('.sidebar-highlight');
     const appViews = $$('.app-view');
     const loadingLine = $('#loading-line');
     const sessionList = $('#session-list');
     const sessionCount = $('#session-count');
-    const sessionHeading = $('#sessions-heading');
+    const chatMenu = $('#chat-menu');
+    const chatDialog = $('#chat-dialog');
+    const chatDialogInput = $('#chat-dialog-input');
+    const contextSidebar = $('#context-sidebar');
+    const chatPanel = $('#chats-panel');
+    const datasetsPanel = $('#datasets-panel');
+    const filesPanel = $('#files-panel');
+    const contextPanels = {
+        home: {panel: chatPanel, label: 'chats', key: 'cipher-chats-minimized', collapsed: null},
+        datasets: {panel: datasetsPanel, label: 'datasets', key: 'cipher-datasets-minimized', collapsed: false},
+        workspace: {panel: filesPanel, label: 'Explorer', key: 'cipher-explorer-minimized', collapsed: false},
+    };
+    const homeIntro = $('.home-intro');
+    const homeThread = $('#home-thread');
+    const chatMessages = $('#chat-messages');
     const sessionContext = $('#session-context');
     const analysisGrid = $('#analysis-grid');
     const metricStrip = $('#metric-strip');
@@ -20,8 +36,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const planOutput = $('#plan-output');
     const togglePlan = $('#toggle-plan');
     const takeawaysCard = $('#takeaways-card');
-    const promptForm = $('#prompt-form');
-    const promptInput = $('#prompt-input');
+    const promptForm = $('#home-prompt-form');
+    const promptInput = $('#home-prompt-input');
+    const sendPrompt = promptForm.querySelector('.prompt-send');
+    const newChatButton = $('#new-session-button');
     const settingsButton = $('#settings-button');
     const profileButton = $('#profile-button');
     const settingsMenu = $('#settings-menu');
@@ -31,15 +49,20 @@ document.addEventListener('DOMContentLoaded', () => {
     const editorPanel = $('#editor-panel');
     const sidebarResizer = $('.sidebar-resizer');
     const sidebarToggle = $('#sidebar-toggle');
+    const sidebarToggleLabel = sidebarToggle.querySelector('.sidebar-label');
+    let toggleHintShown = false;
     const appShell = $('.app-shell');
-    const sidecar = $('.sidecar');
     const themeOptions = $$('.theme-option');
     const themeStorageKey = 'cipher-theme';
     const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
     const narrowLayout = window.matchMedia('(max-width: 680px)');
     const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
     let preferredTheme = 'dark';
-    let sidebarPreference = null;
+    const folderChildren = new Map();
+    const loadingFolders = new Set();
+    let folderRevision = 0;
+    let folderDatasets = null;
+    let folderDatasetRequest = null;
     const taglines = [
         'What would you like to explore?',
         'Find the pattern in your data.',
@@ -47,57 +70,58 @@ document.addEventListener('DOMContentLoaded', () => {
         'Give your numbers a closer look.',
     ];
     const tagline = $('#home-tagline');
-    const taglineToggle = $('#tagline-toggle');
-    const taglineInterval = 7000;
-    let taglineIndex = 0;
-    let taglineTimer;
-    let taglinePaused = reduceMotion.matches;
+    const taglineCookie = 'cipher_home_headline=';
+    // Cookies survive the desktop server choosing a new port on the next launch.
+    const savedTagline = document.cookie.split('; ').find(cookie => cookie.startsWith(taglineCookie));
+    const previousTagline = Number(savedTagline?.slice(taglineCookie.length));
+    if (taglines[previousTagline]) tagline.textContent = taglines[previousTagline];
+    let launchHeadlinePending = true;
 
-    function syncTaglineRotation() {
-        clearInterval(taglineTimer);
-        const title = taglinePaused ? 'Resume tagline rotation' : 'Pause tagline rotation';
-        taglineToggle.toggleAttribute('data-paused', taglinePaused);
-        taglineToggle.setAttribute('aria-label', title);
-        taglineToggle.title = title;
-        if (taglinePaused || document.hidden || state.view !== 'home') return;
-        taglineTimer = setInterval(() => {
-            taglineIndex = (taglineIndex + 1) % taglines.length;
-            tagline.textContent = taglines[taglineIndex];
-            if (!reduceMotion.matches) {
-                tagline.animate([{ opacity: 0, translate: '0 4px' }, { opacity: 1, translate: '0 0' }],
-                    { duration: 200, easing: 'ease-out' });
-            }
-        }, taglineInterval);
+    function advanceHomeHeadline() {
+        const current = taglines.indexOf(tagline.textContent);
+        const next = (current + 1) % taglines.length;
+        tagline.textContent = taglines[next];
+        document.cookie = `${taglineCookie}${next}; Max-Age=31536000; Path=/; SameSite=Strict`;
+        if (!reduceMotion.matches) {
+            tagline.animate([{ opacity: 0, translate: '0 4px' }, { opacity: 1, translate: '0 0' }],
+                { duration: 200, easing: 'ease-out' });
+        }
     }
 
-    taglineToggle.addEventListener('click', () => {
-        taglinePaused = !taglinePaused;
-        syncTaglineRotation();
-    });
-    reduceMotion.addEventListener('change', event => {
-        taglinePaused = event.matches;
-        syncTaglineRotation();
-    });
-    document.addEventListener('visibilitychange', syncTaglineRotation);
+    function setLaunchHeadline() {
+        if (!launchHeadlinePending || state.view !== 'home' || homeIntro.hidden) return;
+        if (document.hidden) {
+            document.addEventListener('visibilitychange', setLaunchHeadline, {once: true});
+            return;
+        }
+        launchHeadlinePending = false;
+        advanceHomeHeadline();
+    }
 
-    function refractionMap(width, height, radius) {
+    function refractionMap(width, height, radius, bevel) {
         const canvas = document.createElement('canvas');
         canvas.width = width;
         canvas.height = height;
         const context = canvas.getContext('2d');
         const map = context.createImageData(width, height);
-        const bevel = 10;
-        // R and G offset the backdrop in two axes. The center of the lens stays clear.
+        // Trace a vertical ray through a quarter-round glass rim. Encode the
+        // sampling offset along its inward normal in the red and green channels.
+        const indexOfRefraction = 1.5;
         for (let y = 0; y < height; y++) {
             const dy = Math.max(radius, Math.min(height - radius, y + .5)) - (y + .5);
             for (let x = 0; x < width; x++) {
                 const dx = Math.max(radius, Math.min(width - radius, x + .5)) - (x + .5);
                 const distance = Math.hypot(dx, dy);
-                const depth = Math.max(0, radius - distance);
-                const bend = distance && Math.max(0, 1 - depth / bevel) ** 2 / distance;
+                const rim = Math.min(1, Math.max(0, (distance - radius + bevel) / bevel));
+                let bend = 0;
+                if (rim > 0 && distance > 0) {
+                    const incident = Math.asin(rim);
+                    const refracted = Math.asin(rim / indexOfRefraction);
+                    bend = Math.tan(incident - refracted) / distance;
+                }
                 const pixel = (y * width + x) * 4;
-                map.data[pixel] = 128 + dx * bend * 120;
-                map.data[pixel + 1] = 128 + dy * bend * 120;
+                map.data[pixel] = 128 + dx * bend * 110;
+                map.data[pixel + 1] = 128 + dy * bend * 110;
                 map.data[pixel + 3] = 255;
             }
         }
@@ -105,7 +129,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return canvas.toDataURL();
     }
 
-    function initPromptRefraction() {
+    function initGlassRefraction() {
         if (!CSS.supports('backdrop-filter', 'url("#lens") blur(2px)')) return;
         const svg = (tag, attrs) => {
             const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -114,9 +138,10 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         const filters = svg('svg', { width: 0, height: 0, 'aria-hidden': true, style: 'position: absolute' });
         document.body.append(filters);
-        for (const prompt of $$('.prompt-bar')) {
-            const id = prompt.id + '-lens';
-            const filter = svg('filter', { id, x: 0, y: 0, width: '100%', height: '100%', 'color-interpolation-filters': 'sRGB' });
+        const controls = $$('.prompt-bar, .glass-action-button, .glass-control');
+        for (const [index, control] of controls.entries()) {
+            const id = (control.id || 'cipher-glass-' + index) + '-lens';
+            const filter = svg('filter', { id, x: 0, y: 0, filterUnits: 'userSpaceOnUse', 'color-interpolation-filters': 'sRGB' });
             const map = svg('feImage', { x: 0, y: 0, width: '100%', height: '100%', preserveAspectRatio: 'none', result: 'bevel' });
             const displacement = svg('feDisplacementMap', {
                 in: 'SourceGraphic', in2: 'bevel', scale: 24, xChannelSelector: 'R', yChannelSelector: 'G',
@@ -133,12 +158,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 const size = width + 'x' + height;
                 if (!width || !height || size === lastSize) return;
                 lensUpdate = setTimeout(() => {
-                    const radius = parseFloat(getComputedStyle(prompt).borderTopLeftRadius);
-                    map.setAttribute('href', refractionMap(width, height, radius));
-                    prompt.style.setProperty('--prompt-optics', `url("#${id}") blur(2px)`);
+                    const radius = parseFloat(getComputedStyle(control).borderTopLeftRadius);
+                    const bevel = Math.max(1, Math.min(radius, height / 4, 18));
+                    for (const layer of [filter, map]) {
+                        layer.setAttribute('width', width);
+                        layer.setAttribute('height', height);
+                    }
+                    displacement.setAttribute('scale', String(bevel * 3));
+                    map.setAttribute('href', refractionMap(width, height, radius, bevel));
+                    control.style.setProperty('--glass-optics', `url("#${id}") blur(.65px)`);
                     lastSize = size;
                 }, 80);
-            }).observe(prompt, { box: 'border-box' });
+            }).observe(control, { box: 'border-box' });
         }
     }
 
@@ -163,13 +194,13 @@ document.addEventListener('DOMContentLoaded', () => {
     function initSidebarResize() {
         const storedWidth = localStorage.getItem('cipher-sidebar-width');
         if (storedWidth) {
-            document.documentElement.style.setProperty('--sidebar-width', storedWidth + 'px');
+            document.documentElement.style.setProperty('--chat-width', storedWidth + 'px');
         }
 
         sidebarResizer.addEventListener('mousedown', (e) => {
             isResizing = true;
             startX = e.clientX;
-            startWidth = sidecar.offsetWidth;
+            startWidth = contextSidebar.offsetWidth;
             sidebarResizer.classList.add('resizing');
             appShell.classList.add('sidebar-resizing');
             document.body.style.cursor = 'col-resize';
@@ -181,7 +212,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!isResizing) return;
             const delta = e.clientX - startX;
             const newWidth = Math.max(200, Math.min(380, startWidth + delta));
-            document.documentElement.style.setProperty('--sidebar-width', newWidth + 'px');
+            document.documentElement.style.setProperty('--chat-width', newWidth + 'px');
         });
 
         document.addEventListener('mouseup', () => {
@@ -191,26 +222,54 @@ document.addEventListener('DOMContentLoaded', () => {
                 appShell.classList.remove('sidebar-resizing');
                 document.body.style.cursor = '';
                 document.body.style.userSelect = '';
-                const currentWidth = sidecar.offsetWidth;
+                const currentWidth = contextSidebar.offsetWidth;
                 localStorage.setItem('cipher-sidebar-width', currentWidth);
             }
         });
     }
 
-    function toggleSidebar() {
-        const isMinimized = !appShell.classList.contains('sidebar-minimized');
-        sidebarPreference = isMinimized;
-        localStorage.setItem('cipher-sidebar-minimized', isMinimized ? 'true' : 'false');
-        setSidebarCollapsed(isMinimized);
+    function recordToggleHint() {
+        const appearance = getComputedStyle(sidebarToggleLabel);
+        if (appearance.display !== 'none' && appearance.pointerEvents === 'auto') toggleHintShown = true;
     }
 
-    function setSidebarCollapsed(collapsed) {
-        appShell.classList.toggle('sidebar-minimized', collapsed);
-        $('#sidebar-context').inert = collapsed;
-        sidebarToggle.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
-        sidebarToggle.title = sidebarToggle.getAttribute('aria-label');
-        sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
-        sidebarToggle.querySelector('.nav-text').textContent = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+    function dismissToggleHint() {
+        if (toggleHintShown) sidebarToggle.dataset.labelDismissed = '';
+    }
+
+    function toggleContextSidebar() {
+        const context = contextPanels[state.view];
+        if (!context) return;
+        context.collapsed = !contextSidebar.inert;
+        if (context.collapsed) closeChatMenu();
+        localStorage.setItem(context.key, String(context.collapsed));
+        updateContextSidebar();
+    }
+
+    function updateContextSidebar() {
+        const context = contextPanels[state.view];
+        const showToggle = Boolean(context);
+        const collapsed = context?.collapsed ?? narrowLayout.matches;
+        const panel = collapsed ? null : context?.panel;
+        const focused = document.activeElement;
+        if ((contextSidebar.contains(focused) && !panel?.contains(focused)) || (!showToggle && focused === sidebarToggle)) {
+            (showToggle ? sidebarToggle : viewTabs.querySelector('[aria-selected="true"]'))?.focus();
+        }
+        for (const section of [chatPanel, datasetsPanel, filesPanel]) section.hidden = section !== panel;
+        appShell.classList.toggle('context-hidden', !panel);
+        contextSidebar.inert = !panel;
+        contextSidebar.setAttribute('aria-label', panel === datasetsPanel ? 'Datasets' :
+            panel === filesPanel ? 'Workspace files' : 'Recent chats');
+        if (!showToggle) dismissToggleHint();
+        sidebarToggle.setAttribute('aria-hidden', String(!showToggle));
+        sidebarToggle.tabIndex = showToggle ? 0 : -1;
+        sidebarToggle.inert = !showToggle;
+        sidebarToggle.setAttribute('aria-expanded', String(Boolean(panel)));
+        if (context) {
+            sidebarToggle.setAttribute('aria-controls', context.panel.id);
+            const label = (collapsed ? 'Show ' : 'Hide ') + context.label;
+            sidebarToggle.setAttribute('aria-label', label);
+        } else sidebarToggle.removeAttribute('aria-controls');
     }
 
     function storedTheme() {
@@ -221,9 +280,9 @@ document.addEventListener('DOMContentLoaded', () => {
         preferredTheme = ['light', 'dark', 'system'].includes(theme) ? theme : 'system';
         const resolved = preferredTheme === 'system' ? (systemTheme.matches ? 'dark' : 'light') : preferredTheme;
         document.documentElement.dataset.theme = resolved;
-        $('meta[name="theme-color"]').content = resolved === 'dark' ? '#0b0b0b' : '#efefef';
+        $('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim();
         themeOptions.forEach(option => option.setAttribute('aria-pressed', String(option.dataset.themeOption === preferredTheme)));
-        if (state.view === 'analysis' && state.answer) plot(chartFor(state.answer));
+        if (state.view === 'home' && chartFor(state.answer)) plot(chartFor(state.answer));
         if (state.view === 'charts') renderCharts();
     }
     function saveTheme(theme) {
@@ -238,7 +297,6 @@ document.addEventListener('DOMContentLoaded', () => {
         return String(value ?? '').replace(/[&<>"']/g, character => entities[character]);
     }
     function fmt(value) { return value == null ? '-' : typeof value === 'number' ? value.toLocaleString() : String(value); }
-    function short(value, length = 60) { const text = String(value || '').trim(); return text.length > length ? `${text.slice(0, length - 1).trimEnd()}...` : text; }
     function timeAgo(iso) {
         const timestamp = Date.parse(iso);
         if (Number.isNaN(timestamp)) return 'now';
@@ -250,8 +308,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     const apiBase = (window.CIPHER_CONFIG?.API_BASE_URL || '').replace(/\/$/, '');
     let conversationId = null;
+    let pendingQuestion = '';
     let workInProgress = false;
     let workspaceReady = false;
+    let chatMenuContext = null;
 
     async function api(method, path, body) {
         const options = { method, headers: {}, credentials: 'include' };
@@ -261,34 +321,34 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!response.ok) { const error = await response.json().catch(() => ({ detail: response.statusText })); throw new Error(error.detail || response.statusText); }
         return response.json();
     }
-    function setStatus(text, ready = false) {
+    function setStatus(text) {
         const status = $('#status-text');
         status.textContent = text;
-        status.classList.toggle('is-ready', ready);
+        status.title = text;
     }
 
     // Keep the meaning of each source color when recoloring older and saved charts.
     const chartColors = {
-        '#0072b2': ['#606060', '#a6a6a6'],
-        '#e69f00': ['#414141', '#d0d0d0'],
-        '#009e73': ['#737373', '#b5b5b5'],
-        '#d55e00': ['#262626', '#f0f0f0'],
-        '#cc79a7': ['#818181', '#858585'],
-        '#56b4e9': ['#075283', '#0075bc'],
-        '#c9d1d9': ['#c9c9c9', '#5c5c5c'],
-        '#f2f6fa': ['#f1f1f1', '#262626'],
+        '#0072b2': ['#456479', '#93AFBF'],
+        '#e69f00': ['#354B60', '#B8D0DE'],
+        '#009e73': ['#58798D', '#A5C1D1'],
+        '#d55e00': ['#243543', '#F0F5F7'],
+        '#cc79a7': ['#647F90', '#819EB0'],
+        '#56b4e9': ['#29495F', '#7394AC'],
+        '#c9d1d9': ['#B8D0DE', '#506B80'],
+        '#f2f6fa': ['#E6EFF3', '#243543'],
     };
     function chartColor(color, themeIndex) {
         if (Array.isArray(color)) return color.map(value => chartColor(value, themeIndex));
         return typeof color === 'string' ? chartColors[color.toLowerCase()]?.[themeIndex] ?? color : color;
     }
-    function plotTheme(dark) {
+    function plotTheme(dark, token) {
         return {
-            paper_bgcolor: dark ? '#191919' : '#ffffff',
-            plot_bgcolor: dark ? '#191919' : '#ffffff',
-            font: { family: 'Segoe UI, sans-serif', color: dark ? '#f5f5f5' : '#171717', size: 13 },
+            paper_bgcolor: token('--panel'),
+            plot_bgcolor: token('--panel'),
+            font: { family: 'Segoe UI, sans-serif', color: token('--ink'), size: 13 },
             margin: { l: 54, r: 26, t: 32, b: 53 },
-            hoverlabel: { bgcolor: '#171717', bordercolor: '#747474', font: { family: 'Segoe UI, sans-serif', color: '#f5f5f5', size: 12 } },
+            hoverlabel: { bgcolor: '#101820', bordercolor: '#7394AC', font: { family: 'Segoe UI, sans-serif', color: '#F0F5F7', size: 12 } },
             colorway: Object.values(chartColors).slice(0, 6).map(pair => pair[Number(dark)]),
         };
     }
@@ -303,16 +363,18 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         const { data, layout: storedLayout } = structuredClone(spec);
         const dark = document.documentElement.dataset.theme === 'dark';
-        const theme = plotTheme(dark);
-        const muted = dark ? '#b1b1b1' : '#555555';
+        const style = getComputedStyle(document.documentElement);
+        const token = name => style.getPropertyValue(name).trim();
+        const theme = plotTheme(dark, token);
+        const muted = token('--muted');
         const layout = { ...storedLayout, ...theme, margin: { ...theme.margin, ...storedLayout?.margin }, autosize: true };
         delete layout.width;
         delete layout.height;
         if (layout.title?.font) layout.title.font.color = theme.font.color;
         for (const [key, axis] of Object.entries(layout)) {
             if (!/^[xy]axis\d*$/.test(key)) continue;
-            axis.gridcolor = dark ? '#363636' : '#dedede';
-            axis.linecolor = dark ? '#585858' : '#ababab';
+            axis.gridcolor = dark ? token('--line') : '#D7E5EC';
+            axis.linecolor = dark ? '#555555' : '#7394AC';
             axis.tickfont = { ...axis.tickfont, family: 'Consolas, monospace', color: muted, size: 11 };
             if (axis.title?.font) axis.title.font.color = muted;
             axis.automargin = true;
@@ -328,27 +390,57 @@ document.addEventListener('DOMContentLoaded', () => {
         Plotly.react(target, data, layout, { responsive: true, displayModeBar: expanded, displaylogo: false });
     }
 
+    function positionSidebarHighlight(animate = false) {
+        const tab = viewTabs.querySelector('[aria-selected="true"]');
+        const previous = animate && !reduceMotion.matches && !sidebarHighlight.hidden
+            ? sidebarHighlight.getBoundingClientRect() : null;
+        sidebarHighlight.getAnimations().forEach(animation => animation.cancel());
+
+        const bounds = viewTabs.getBoundingClientRect();
+        const target = tab.getBoundingClientRect();
+        sidebarHighlight.style.left = (target.left - bounds.left) + 'px';
+        sidebarHighlight.style.top = (target.top - bounds.top) + 'px';
+        sidebarHighlight.style.width = target.width + 'px';
+        sidebarHighlight.style.height = target.height + 'px';
+        sidebarHighlight.hidden = false;
+        viewTabs.setAttribute('data-highlight-ready', '');
+
+        if (previous) {
+            sidebarHighlight.animate([
+                { transform: `translate(${previous.left - target.left}px, ${previous.top - target.top}px)` },
+                { transform: 'translate(0, 0)' },
+            ], { duration: 240, easing: 'cubic-bezier(.2, .75, .25, 1)' });
+        }
+    }
+
     function switchView(view, focus = false) {
         const activeTab = sidebarTabButtons.find(button => button.dataset.view === view);
+        const changed = view !== state.view;
         state.view = view;
-        syncTaglineRotation();
         closeMenus();
-        setSidebarCollapsed(sidebarPreference ?? (view === 'home'));
+        closeChatMenu();
         sidebarTabButtons.forEach(button => {
             const selected = button === activeTab;
             button.setAttribute('aria-selected', String(selected));
             button.tabIndex = selected ? 0 : -1;
         });
+        updateContextSidebar();
+        if (changed) positionSidebarHighlight(true);
         const panel = $('#' + activeTab.getAttribute('aria-controls'));
         appViews.forEach(section => { section.hidden = section !== panel; });
-        $('#sidebar-sessions-view').hidden = view !== 'analysis';
-        $('#sidebar-workspace-view').hidden = view !== 'workspace';
-        if (view === 'datasets') openData();
+        $$('.view-tools[open]').forEach(menu => { menu.open = false; });
+        if (view === 'datasets') {
+            openData();
+            refreshFolderDatasets();
+        }
         if (view === 'pipelines') loadPipeline();
         if (view === 'studio') loadStudio();
-        if (view === 'workspace' && !state.workspace && workspaceReady) loadWorkspace();
+        if (view === 'workspace' && workspaceReady) {
+            if (state.workspace) renderWorkspaceSidebar();
+            else loadWorkspace();
+        }
         if (view === 'charts') renderCharts();
-        if (view === 'analysis' && state.answer) plot(chartFor(state.answer));
+        if (view === 'home' && chartFor(state.answer)) plot(chartFor(state.answer));
         if (focus) panel.focus();
     }
 
@@ -369,50 +461,282 @@ document.addEventListener('DOMContentLoaded', () => {
         plot(chartFor(result), $('#gallery-plot'), true);
     }
 
-    function renderSessions() {
-        if (state.view === 'charts') renderCharts();
-        const filter = $('#session-search').value.trim().toLowerCase();
-        const sessions = [...state.sessions].reverse().filter(item =>
-            [item.subject, item.question, item.result?.dataset_name].some(value => (value || '').toLowerCase().includes(filter)));
-        sessionCount.textContent = filter ? sessions.length + '/' + state.sessions.length : state.sessions.length;
-        if (!sessions.length) { sessionList.innerHTML = '<p class="session-list-empty">No matching questions.</p>'; return; }
-        sessionList.innerHTML = sessions.map(item => `
-            <div class="session-item-row ${item.id === state.selectedSession ? 'active' : ''}">
-                <button type="button" class="session-item" data-session-id="${esc(item.id)}">
-                    <span class="session-item-subject">${esc(short(item.subject, 44))}</span>
-                    <span class="session-item-time">${esc(timeAgo(item.time))}</span>
-                </button>
-                <button type="button" class="session-delete-btn" data-delete-session-id="${esc(item.id)}" aria-label="Delete session" title="Delete session">
-                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="13" height="13">
-                        <line x1="18" y1="6" x2="6" y2="18"></line>
-                        <line x1="6" y1="6" x2="18" y2="18"></line>
-                    </svg>
-                </button>
-            </div>`).join('');
-        $$('.session-item').forEach(item => item.addEventListener('click', () => selectSession(item.dataset.sessionId)));
-        $$('.session-delete-btn').forEach(btn => btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            deleteSession(btn.dataset.deleteSessionId);
-        }));
+    const chatId = turn => turn.conversation_id || turn.id;
+
+    function chatRow(chat) {
+        const row = document.createElement('div');
+        row.className = 'session-row';
+        row.innerHTML = `<button type="button" class="session-item">
+            <span class="session-item-subject"></span><span class="session-item-time"></span></button>
+            <button type="button" class="session-options" aria-expanded="false" aria-controls="chat-menu"><span aria-hidden="true">···</span></button>`;
+        const button = row.querySelector('.session-item');
+        const options = row.querySelector('.session-options');
+        const last = chat.turns.at(-1);
+        if (chat.id === (conversationId || state.selectedSession)) button.setAttribute('aria-current', 'true');
+        button.toggleAttribute('data-unread', Boolean(chat.metadata.unread));
+        button.title = chat.title;
+        button.querySelector('.session-item-subject').textContent = chat.title;
+        button.querySelector('.session-item-time').textContent = timeAgo(last.time);
+        button.setAttribute('aria-label', `${chat.title}${chat.metadata.unread ? ', unread' : ''}`);
+        options.dataset.chatId = chat.id;
+        options.setAttribute('aria-label', 'Options for ' + chat.title);
+        options.title = 'Chat options';
+        button.addEventListener('click', () => selectSession(last.id));
+        options.addEventListener('click', () => {
+            if (chatMenuContext?.trigger === options) closeChatMenu(true);
+            else openChatMenu(chat, options);
+        });
+        row.addEventListener('contextmenu', event => {
+            event.preventDefault();
+            openChatMenu(chat, options);
+        });
+        return row;
     }
 
-    async function deleteSession(id) {
-        showLoading();
+    function chatGroup(title, chats, collapsible = false) {
+        const group = document.createElement(collapsible ? 'details' : 'section');
+        const name = document.createElement(collapsible ? 'summary' : 'h3');
+        name.className = 'session-group-title';
+        name.textContent = title;
+        group.className = 'session-group';
+        group.append(name, ...chats.map(chatRow));
+        return group;
+    }
+
+    function renderSessions() {
+        closeChatMenu();
+        $('#home-analyses').textContent = state.sessions.length;
+        $('#home-charts').textContent = state.sessions.filter(entry => chartFor(entry.result)).length;
+        if (state.view === 'charts') renderCharts();
+        const filter = $('#session-search').value.trim().toLowerCase();
+        const chats = new Map();
+        for (const turn of state.sessions) {
+            const id = chatId(turn);
+            if (!chats.has(id)) chats.set(id, []);
+            chats.get(id).push(turn);
+        }
+        const visible = [...chats].map(([id, turns]) => {
+            const metadata = state.chats[id] || {};
+            const title = metadata.title || turns[0].subject || turns[0].question || 'Chat';
+            return {id, turns, metadata, title};
+        }).filter(({title, metadata, turns}) => [title, metadata.project, metadata.section,
+            ...turns.flatMap(turn => [turn.subject, turn.question, turn.result?.dataset_name])]
+            .some(value => (value || '').toLowerCase().includes(filter)));
+        visible.sort((a, b) => (b.turns.at(-1).time || '').localeCompare(a.turns.at(-1).time || ''));
+        sessionCount.textContent = filter ? visible.length + '/' + chats.size : chats.size;
+        if (!visible.length) {
+            sessionList.innerHTML = filter ? '<p class="session-list-empty">No matching chats.</p>' :
+                '<p class="session-list-empty">Your chats will appear here.</p>';
+            return;
+        }
+        const pinned = [], recent = [], archived = [], sections = new Map();
+        for (const chat of visible) {
+            const {pinned: isPinned, archived: isArchived, project, section} = chat.metadata;
+            const label = [project, section].filter(Boolean).join(' / ');
+            if (isArchived) archived.push(chat);
+            else if (isPinned) pinned.push(chat);
+            else if (!label) recent.push(chat);
+            else {
+                if (!sections.has(label)) sections.set(label, []);
+                sections.get(label).push(chat);
+            }
+        }
+        const groups = [];
+        if (pinned.length) groups.push(chatGroup('Pinned', pinned));
+        for (const [label, entries] of sections) groups.push(chatGroup(label, entries));
+        if (recent.length) groups.push(chatGroup('Recent', recent));
+        if (archived.length) {
+            const group = chatGroup('Archived', archived, true);
+            group.open = Boolean(filter || sessionList.querySelector('details[open]'));
+            groups.push(group);
+        }
+        sessionList.replaceChildren(...groups);
+    }
+
+    function closeChatMenu(restoreFocus = false) {
+        if (!chatMenuContext) return;
+        const {trigger} = chatMenuContext;
+        chatMenuContext = null;
+        if (chatMenu.matches(':popover-open')) chatMenu.hidePopover();
+        trigger.setAttribute('aria-expanded', 'false');
+        if (restoreFocus) trigger.focus({preventScroll: true});
+    }
+
+    function openChatMenu(chat, trigger) {
+        closeChatMenu();
+        chatMenuContext = {chat, trigger};
+        trigger.setAttribute('aria-expanded', 'true');
+        chatMenu.querySelector('[data-action="pinned"] span').textContent = chat.metadata.pinned ? 'Unpin' : 'Pin';
+        chatMenu.querySelector('[data-action="unread"] span').textContent = chat.metadata.unread ? 'Mark as read' : 'Mark as unread';
+        chatMenu.querySelector('[data-action="archived"] span').textContent = chat.metadata.archived ? 'Unarchive' : 'Archive';
+        chatMenu.showPopover({source: trigger});
+        positionChatMenu();
+        if (chatMenuContext) chatMenu.querySelector('button').focus({preventScroll: true});
+    }
+
+    function positionChatMenu() {
+        if (!chatMenuContext || !chatMenu.matches(':popover-open')) return;
+        const rect = chatMenuContext.trigger.getBoundingClientRect();
+        const list = sessionList.getBoundingClientRect();
+        if (!rect.width || rect.bottom <= Math.max(0, list.top) || rect.top >= Math.min(window.innerHeight, list.bottom)) {
+            closeChatMenu();
+            return;
+        }
+        const left = Math.min(rect.right + 5, document.documentElement.clientWidth - chatMenu.offsetWidth - 8);
+        const top = Math.min(rect.top, window.innerHeight - chatMenu.offsetHeight - 8);
+        chatMenu.style.left = `${Math.max(8, left)}px`;
+        chatMenu.style.top = `${Math.max(8, top)}px`;
+    }
+
+    function chatPath(id) { return '/api/chats/' + encodeURIComponent(id); }
+
+    async function saveChat(id, changes) {
+        state.chats[id] = await api('PATCH', chatPath(id), changes);
+        renderSessions();
+    }
+
+    function promptChatAction(title, help, value, maxLength = 120) {
+        const deleting = value === null;
+        $('#chat-dialog-heading').textContent = title;
+        $('#chat-dialog-help').textContent = help;
+        const confirm = $('#chat-dialog-confirm');
+        confirm.textContent = deleting ? 'Permanently delete' : 'Save';
+        confirm.classList.toggle('primary', !deleting);
+        chatDialogInput.hidden = chatDialogInput.disabled = deleting;
+        chatDialogInput.value = value ?? '';
+        chatDialogInput.maxLength = maxLength;
+        chatDialog.returnValue = '';
+        const result = new Promise(resolve => {
+            chatDialog.addEventListener('close', () => {
+                resolve(chatDialog.returnValue === 'confirm' ? chatDialogInput.value.trim() : null);
+            }, {once: true});
+        });
+        chatDialog.showModal();
+        if (deleting) chatDialog.querySelector('[value="cancel"]').focus();
+        else {
+            chatDialogInput.focus();
+            chatDialogInput.select();
+        }
+        return result;
+    }
+
+    function chatTranscript(chat) {
+        const parts = chat.turns.map(turn => `## You\n\n${turn.question || turn.subject}\n\n## Cipher\n\n${turn.summary || turn.result?.summary || ''}`);
+        return `# ${chat.title}\n\n${parts.join('\n\n---\n\n')}\n`;
+    }
+
+    async function openChatWindow(id) {
+        const openNative = window.pywebview?.api?.open_chat_window;
+        if (openNative) {
+            if (!await openNative(id)) throw new Error('Could not open a new Cipher window.');
+            return;
+        }
+        const url = new URL(window.location.href);
+        url.searchParams.set('chat', id);
+        window.open(url, '_blank', 'noopener');
+    }
+
+    async function runChatAction(chat, action) {
+        if (workInProgress) return;
+        workInProgress = true;
         try {
-            await api('DELETE', `/api/sessions/${encodeURIComponent(id)}`);
-            state.sessions = state.sessions.filter(s => String(s.id) !== String(id));
-            if (state.selectedSession === id) {
-                if (state.sessions.length > 0) {
-                    selectSession(state.sessions[state.sessions.length - 1].id);
-                } else {
-                    resetStage();
+            if (action === 'window') await openChatWindow(chat.id);
+            else if (action === 'copy') {
+                await navigator.clipboard.writeText(chatTranscript(chat));
+                showNotice('Chat transcript copied.');
+            } else if (action === 'share') {
+                const url = URL.createObjectURL(new Blob([chatTranscript(chat)], {type: 'text/markdown;charset=utf-8'}));
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = `cipher-chat-${chat.id.slice(0, 8)}.md`;
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+            } else if (action === 'branch') {
+                const branch = await api('POST', chatPath(chat.id) + '/branch');
+                await loadSessions();
+                selectSession(branch.turn_id, false);
+                homeThread.focus();
+                showNotice('Chat branch created.');
+                return;
+            } else if (action === 'delete') {
+                const confirm = await promptChatAction('Permanently delete chat?', `“${chat.title}” and all its turns and chat exports will be deleted.`, null);
+                if (confirm === null) return;
+                const wasCurrent = chat.id === (conversationId || state.selectedSession);
+                await api('DELETE', chatPath(chat.id));
+                await loadSessions();
+                if (wasCurrent) resetStage();
+                showNotice('Chat deleted.');
+            } else if (['pinned', 'unread', 'archived'].includes(action)) {
+                const enabled = !chat.metadata[action];
+                await saveChat(chat.id, {[action]: enabled});
+                if (action === 'archived') {
+                    if (enabled && chat.id === (conversationId || state.selectedSession)) resetStage();
+                    showNotice(enabled ? 'Chat moved to Archived.' : 'Chat unarchived.');
                 }
             } else {
+                const fields = {
+                    title: ['Rename chat', 'Clear the name to use the first question again.', chat.title],
+                    project: ['Set project', 'Group this chat under a project name in the sidebar.', chat.metadata.project || ''],
+                    section: ['Move to section', 'Enter a section name or leave it blank to remove the section.', chat.metadata.section || ''],
+                };
+                const [title, help, value] = fields[action];
+                const updated = await promptChatAction(title, help, value, action === 'title' ? 120 : 60);
+                if (updated === null) return;
+                await saveChat(chat.id, {[action]: updated});
+            }
+            const options = sessionList.querySelector(`[data-chat-id="${CSS.escape(chat.id)}"]`);
+            if (options?.offsetWidth) options.focus({preventScroll: true});
+            else (sessionList.querySelector('summary') || $('#session-search')).focus({preventScroll: true});
+        } catch (error) {
+            showNotice(error.message || 'Could not update this chat.');
+        } finally {
+            workInProgress = false;
+        }
+    }
+
+    chatMenu.addEventListener('toggle', () => {
+        if (!chatMenu.matches(':popover-open')) closeChatMenu();
+    });
+    chatMenu.addEventListener('click', event => {
+        const action = event.target.closest('[data-action]')?.dataset.action;
+        if (!action || !chatMenuContext) return;
+        const {chat} = chatMenuContext;
+        closeChatMenu(true);
+        runChatAction(chat, action);
+    });
+    chatMenu.addEventListener('keydown', event => {
+        if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const buttons = [...chatMenu.querySelectorAll('button')];
+        const index = buttons.indexOf(document.activeElement);
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 :
+            (index + (event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length;
+        buttons[next].focus();
+    });
+    window.addEventListener('scroll', positionChatMenu, {capture: true, passive: true});
+    window.addEventListener('resize', positionChatMenu);
+
+    async function deleteSession(id) {
+        if (workInProgress || !window.confirm('Delete this question and its result?')) return;
+        workInProgress = true;
+        showLoading();
+        try {
+            await api('DELETE', '/api/sessions/' + encodeURIComponent(id));
+            const deleted = state.sessions.find(turn => turn.id === id);
+            state.sessions = state.sessions.filter(turn => turn.id !== id);
+            const remaining = deleted ? state.sessions.filter(turn => chatId(turn) === chatId(deleted)) : [];
+            if (deleted && !remaining.length) delete state.chats[chatId(deleted)];
+            if (state.selectedSession === id) {
+                if (remaining.length) selectSession(remaining.at(-1).id, false);
+                else resetStage();
+            } else {
+                renderChat();
                 renderSessions();
             }
         } catch (error) {
-            window.alert(`Could not delete session: ${error.message}`);
+            showNotice('Could not delete this question. ' + error.message);
         } finally {
+            workInProgress = false;
             hideLoading();
         }
     }
@@ -423,14 +747,76 @@ document.addEventListener('DOMContentLoaded', () => {
         mainPlot.replaceChildren();
         state.answer = null;
     }
+
+    function renderChat(scroll = false) {
+        const current = conversationId || state.selectedSession;
+        const turns = current ? state.sessions.filter(turn => chatId(turn) === current) : [];
+        const visible = Boolean(turns.length || pendingQuestion || !sessionContext.hidden);
+        if (visible !== homeIntro.hidden) {
+            homeIntro.hidden = visible;
+            homeThread.hidden = !visible;
+            $('.home-canvas').classList.toggle('has-chat', visible);
+            promptInput.placeholder = visible ? 'Ask a follow-up' : 'Ask Cipher about your data';
+        }
+        clearResultDetails();
+        chatMessages.replaceChildren();
+        let anchor;
+        const questionNode = text => {
+            const bubble = document.createElement('p');
+            bubble.className = 'chat-question';
+            bubble.textContent = text;
+            return bubble;
+        };
+        for (const turn of turns) {
+            const row = document.createElement('article');
+            row.className = 'chat-turn';
+            row.append(questionNode(turn.question || turn.subject || 'Question'));
+            chatMessages.append(row);
+            const selected = turn.id === state.selectedSession;
+            if (selected) anchor = row;
+            if (selected && turn.result) {
+                row.append(analysisGrid);
+                renderAnswer(turn.result);
+            } else {
+                const summary = document.createElement('p');
+                summary.className = 'chat-reply';
+                summary.textContent = turn.summary || turn.result?.summary || 'Cipher could not answer this question.';
+                row.append(summary);
+            }
+            const actions = document.createElement('div');
+            actions.className = 'chat-turn-actions';
+            if (!selected && turn.result) {
+                const show = document.createElement('button');
+                show.type = 'button';
+                show.className = 'button';
+                show.textContent = 'View result';
+                show.addEventListener('click', () => selectSession(turn.id));
+                actions.append(show);
+            }
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'chat-delete';
+            remove.textContent = 'Delete';
+            remove.setAttribute('aria-label', 'Delete question: ' + (turn.subject || turn.question));
+            remove.addEventListener('click', () => deleteSession(turn.id));
+            actions.append(remove);
+            row.append(actions);
+        }
+        if (pendingQuestion) {
+            anchor = questionNode(pendingQuestion);
+            chatMessages.append(anchor);
+        }
+        if (scroll && anchor) homeThread.scrollTop = anchor.offsetTop;
+    }
+
     function resetStage() {
         state.selectedSession = null;
         conversationId = null;
-        sessionHeading.textContent = 'What would you like to know?';
+        pendingQuestion = '';
         sessionContext.textContent = '';
         sessionContext.hidden = true;
-        clearResultDetails();
-        renderSuggestions(state.status?.starter_prompts);
+        renderSuggestions();
+        renderChat();
         renderSessions();
     }
 
@@ -456,27 +842,21 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function selectSession(id, navigate = true) {
-        if (navigate && state.view !== 'analysis') switchView('analysis', true);
-        state.selectedSession = id;
-        const selected = state.sessions.find(item => item.id === id);
-        renderSessions();
+        if (navigate && workInProgress) return;
+        const selected = state.sessions.find(turn => turn.id === id);
         if (!selected) return;
-        conversationId = selected.conversation_id;
-        sessionHeading.textContent = selected.subject || selected.question || 'Analysis Session';
-        if (selected.question) {
-            sessionContext.textContent = `“${selected.question}”`;
-            sessionContext.hidden = false;
-        } else {
-            sessionContext.textContent = '';
-            sessionContext.hidden = true;
-        }
-        if (selected.result) {
-            renderAnswer(selected.result);
-        } else if (!state.answer || state.answer.question !== (selected.question || selected.subject)) {
-            clearResultDetails();
-            sessionContext.textContent = selected.summary || selected.question;
-            sessionContext.hidden = !sessionContext.textContent;
-            renderSuggestions(selected.suggestions || state.status?.starter_prompts);
+        state.selectedSession = id;
+        conversationId = selected.conversation_id || null;
+        pendingQuestion = '';
+        sessionContext.hidden = true;
+        if (navigate) switchView('home');
+        renderSuggestions(selected.result?.follow_ups || selected.suggestions || []);
+        renderChat(true);
+        renderSessions();
+        if (navigate) {
+            homeThread.focus();
+            const chat = chatId(selected);
+            if (state.chats[chat]?.unread) saveChat(chat, {unread: false}).catch(error => showNotice(error.message));
         }
     }
 
@@ -490,12 +870,13 @@ document.addEventListener('DOMContentLoaded', () => {
         plotCaption.textContent = result.caption || 'Computed from the active dataset';
         $('#view-answer-chart').hidden = !chartFor(result);
         renderEvidence(result);
-        renderSuggestions(result.follow_ups);
         planOutput.textContent = JSON.stringify(result.plan || {}, null, 2);
         planOutput.hidden = true; togglePlan.textContent = 'Query plan'; togglePlan.setAttribute('aria-expanded', 'false');
         const takeaways = result.takeaways || [];
         takeawaysCard.innerHTML = takeaways.length ? `<h2>What to notice</h2><ul>${takeaways.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : '';
-        if (state.view === 'analysis') plot(chartFor(result));
+        const chart = chartFor(result);
+        $('#plot-wrap').hidden = !chart;
+        if (state.view === 'home' && chart) plot(chart);
     }
     function renderEvidence(result) {
         const target = $('#answer-evidence');
@@ -579,6 +960,7 @@ document.addEventListener('DOMContentLoaded', () => {
     async function loadSessions() {
         const response = await api('GET', '/api/sessions');
         state.sessions = response.sessions || [];
+        state.chats = response.chats || {};
         if (state.selectedSession && !state.sessions.some(item => item.id === state.selectedSession)) state.selectedSession = null;
         renderSessions();
     }
@@ -591,12 +973,18 @@ document.addEventListener('DOMContentLoaded', () => {
         return (nodes || []).map(node => {
             const isDirectory = node.type === 'directory';
             const isOpen = isDirectory && directoryIsOpen(node.path);
+            const children = node.children ?? folderChildren.get(node.path);
+            if (isOpen && !children) loadFolderDirectory(node.path);
             const depthStyle = `--tree-depth:${depth}`;
-            const disclosure = isDirectory ? `<span class="tree-disclosure" aria-hidden="true">${isOpen ? '⌄' : '›'}</span>` : '<span class="tree-disclosure tree-disclosure-empty" aria-hidden="true"></span>';
+            const disclosure = isDirectory
+                ? '<svg class="tree-disclosure nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>'
+                : '';
+            const icon = isDirectory ? '<use href="#icon-workspace"/>' :
+                '<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>';
             return `<div class="workspace-tree-node" style="${depthStyle}">
                 <button type="button" class="workspace-tree-item ${isDirectory ? 'workspace-tree-folder' : 'workspace-tree-file'} ${node.path === state.activeFile ? 'active' : ''}" role="treeitem" ${isDirectory ? `aria-expanded="${isOpen}"` : ''} data-path="${esc(node.path)}" data-kind="${esc(node.type)}" title="${esc(node.path)}">
-                    ${disclosure}<span class="workspace-tree-label">${esc(node.name)}</span>
-                </button>${isDirectory && isOpen ? `<div class="workspace-tree-children" role="group">${renderWorkspaceTree(node.children, depth + 1)}</div>` : ''}
+                    ${disclosure}<svg class="tree-icon nav-icon" viewBox="0 0 24 24" aria-hidden="true">${icon}</svg><span class="workspace-tree-label">${esc(node.name)}</span>
+                </button>${isOpen ? `<div class="workspace-tree-children" role="group">${children ? renderWorkspaceTree(children, depth + 1) : '<p class="session-list-empty">Loading folder…</p>'}</div>` : ''}
             </div>`;
         }).join('');
     }
@@ -616,8 +1004,96 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderWorkspaceSidebar() {
         if (!state.workspace) return;
         const sidebarTree = $('#workspace-tree-sidebar');
+        const focused = sidebarTree.contains(document.activeElement) ? document.activeElement.dataset.path : null;
         sidebarTree.innerHTML = renderWorkspaceTree(state.workspace.tree);
         bindWorkspaceTree(sidebarTree);
+        if (focused) sidebarTree.querySelector(`[data-path="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+    }
+
+    async function loadFolderDirectory(path) {
+        if (loadingFolders.has(path) || !path.startsWith('folder')) return;
+        const revision = folderRevision;
+        loadingFolders.add(path);
+        try {
+            const { children } = await api('GET', '/api/workspace/folder/tree?path=' + encodeURIComponent(path));
+            if (revision === folderRevision) folderChildren.set(path, children);
+        } catch (error) {
+            if (revision !== folderRevision) return;
+            folderChildren.set(path, []);
+            showNotice(error.message);
+        } finally {
+            if (revision === folderRevision) {
+                loadingFolders.delete(path);
+                renderWorkspaceSidebar();
+            }
+        }
+    }
+
+    function renderDatasetSidebar() {
+        const list = $('#dataset-sidebar-list');
+        const workspace = state.workspace;
+        if (!workspace) return;
+        list.replaceChildren();
+        function group(title, files, empty = '') {
+            if (!files.length && !empty) return;
+            const section = document.createElement('section');
+            section.className = 'dataset-file-group';
+            const heading = document.createElement('h3');
+            heading.textContent = title;
+            section.append(heading);
+            for (const file of files) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'session-item dataset-file';
+                button.title = file.path;
+                if (file.path === (workspace.folder_source || workspace.active_file)) button.setAttribute('aria-current', 'true');
+                const name = document.createElement('span');
+                name.className = 'session-item-subject';
+                name.textContent = file.name;
+                button.append(name);
+                if (file.directory && file.directory !== '.') {
+                    const directory = document.createElement('span');
+                    directory.className = 'workspace-tree-label dataset-file-directory';
+                    directory.textContent = file.directory;
+                    button.append(directory);
+                }
+                button.addEventListener('click', () => loadWorkspaceDataset(file.path, 'datasets'));
+                section.append(button);
+            }
+            if (!files.length) {
+                const status = document.createElement('p');
+                status.className = 'session-list-empty';
+                status.textContent = empty;
+                section.append(status);
+            }
+            list.append(section);
+        }
+        if (workspace.working_folder) {
+            group(workspace.working_folder, folderDatasets || [], folderDatasets ? 'No supported datasets in this folder.' : 'Finding datasets…');
+        }
+        const managed = workspace.tree.find(node => node.path === '.');
+        for (const entry of managed?.children || []) {
+            if (entry.path !== 'documents') group(entry.name, entry.children);
+        }
+    }
+
+    async function refreshFolderDatasets() {
+        if (!state.workspace?.working_folder || folderDatasets || folderDatasetRequest !== null) return;
+        const revision = folderRevision;
+        folderDatasetRequest = revision;
+        try {
+            const { datasets } = await api('GET', '/api/workspace/folder/datasets');
+            if (revision === folderRevision) folderDatasets = datasets;
+        } catch (error) {
+            if (revision !== folderRevision) return;
+            folderDatasets = [];
+            showNotice(error.message);
+        } finally {
+            if (revision === folderRevision) {
+                folderDatasetRequest = null;
+                renderDatasetSidebar();
+            }
+        }
     }
 
     function renderEditor() {
@@ -633,34 +1109,40 @@ document.addEventListener('DOMContentLoaded', () => {
         editorTabstrip.hidden = !state.openFiles.length;
 
         if (!activeFile) {
-            editorPanel.setAttribute('aria-labelledby', '');
-            editorPanel.innerHTML = `<div class="editor-empty-state"><h2>Workspace files</h2><p>Select a file from the sidebar to preview it here.</p></div>`;
+            editorPanel.removeAttribute('aria-labelledby');
+            editorPanel.innerHTML = '<div class="editor-empty-state"><p>Select a file to open it in a tab.</p></div>';
             return;
         }
 
         const tabIndex = state.openFiles.indexOf(activeFile);
-        const loadable = ['.csv', '.tsv', '.xlsx', '.xls', '.json'].includes(activeFile.extension);
+        const loadable = activeFile.is_tabular;
+        const media = apiBase + '/api/workspace/document-content?path=' + encodeURIComponent(activeFile.path);
+        const preview = activeFile.media_type === 'application/pdf'
+            ? `<iframe class="editor-document" src="${esc(media)}" title="${esc(activeFile.name)}"></iframe>`
+            : activeFile.media_type?.startsWith('image/')
+                ? `<img class="editor-image" src="${esc(media)}" alt="${esc(activeFile.name)}">`
+                : `<pre class="editor-file-content">${esc(activeFile.content)}</pre>`;
         editorPanel.setAttribute('aria-labelledby', `editor-tab-${tabIndex}`);
         editorPanel.innerHTML = `
             <div class="editor-file-view">
                 <div class="editor-file-header">
-                    <div><h2>${esc(activeFile.name || activeFile.path)}</h2><p>${esc(activeFile.path)}</p></div>
+                    <p title="${esc(activeFile.path)}">${esc(activeFile.path)}</p>
                     <div class="editor-file-meta"><span>${esc(activeFile.extension || 'FILE')}</span><span>${esc(activeFile.size_formatted)}</span>${activeFile.lines_count ? `<span>${esc(activeFile.lines_count)} lines</span>` : ''}</div>
                 </div>
-                <pre class="editor-file-content">${esc(activeFile.content)}</pre>
+                ${preview}
                 ${loadable ? '<div class="file-actions"><button type="button" class="file-action-button" id="load-workspace-file">USE AS ACTIVE DATASET</button></div>' : ''}
             </div>`;
         const loadButton = $('#load-workspace-file');
         if (loadButton) loadButton.addEventListener('click', () => loadWorkspaceDataset(activeFile.path));
 
-        editorTabstrip.querySelectorAll('.editor-tab-button').forEach(button => button.addEventListener('click', () => activateWorkspaceFile(button.dataset.path)));
-        editorTabstrip.querySelectorAll('.editor-tab-close').forEach(button => button.addEventListener('click', () => closeWorkspaceFile(button.dataset.path)));
     }
 
     function activateWorkspaceFile(path) {
+        const keepFocus = editorTabstrip.contains(document.activeElement);
         state.activeFile = path;
         renderWorkspaceSidebar();
         renderEditor();
+        if (keepFocus) editorTabstrip.querySelector('[aria-selected="true"]')?.focus();
     }
 
     function closeWorkspaceFile(path) {
@@ -671,6 +1153,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (wasActive) state.activeFile = state.openFiles[Math.min(closingIndex, state.openFiles.length - 1)]?.path || null;
         renderWorkspaceSidebar();
         renderEditor();
+        (editorTabstrip.querySelector('[aria-selected="true"]') || $('#add-workspace-document')).focus();
     }
 
     async function openWorkspaceFile(path) {
@@ -682,15 +1165,19 @@ document.addEventListener('DOMContentLoaded', () => {
         if (state.loadingFiles.has(path)) return;
 
         state.loadingFiles.add(path);
+        const revision = folderRevision;
         showLoading();
         state.activeFile = path;
         renderWorkspaceSidebar();
         editorPanel.innerHTML = `<div class="editor-empty-state"><h2>Opening file</h2><p>${esc(path)}</p></div>`;
         try {
             const file = await api('GET', `/api/workspace/file?path=${encodeURIComponent(path)}`);
+            if (path.startsWith('folder/') && revision !== folderRevision) return;
             if (!state.openFiles.some(openFile => openFile.path === path)) state.openFiles.push(file);
             if (state.activeFile === path) activateWorkspaceFile(path);
+            else if (!state.loadingFiles.has(state.activeFile)) renderEditor();
         } catch (error) {
+            if (path.startsWith('folder/') && revision !== folderRevision) return;
             if (state.activeFile === path) {
                 state.activeFile = state.openFiles.at(-1)?.path || null;
                 renderWorkspaceSidebar();
@@ -698,12 +1185,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 else editorPanel.innerHTML = `<div class="editor-empty-state"><h2>Could not open file</h2><p>${esc(error.message)}</p></div>`;
             }
         } finally {
-            state.loadingFiles.delete(path);
+            if (!path.startsWith('folder/') || revision === folderRevision) state.loadingFiles.delete(path);
             hideLoading();
         }
     }
 
-    async function loadWorkspaceDataset(path) {
+    async function loadWorkspaceDataset(path, destination = 'home') {
         if (!workspaceReady || workInProgress) return;
         workInProgress = true;
         showLoading();
@@ -712,7 +1199,7 @@ document.addEventListener('DOMContentLoaded', () => {
             await refreshStatus();
             await loadWorkspace();
             resetStage();
-            switchView('analysis', true);
+            if (state.view !== destination) switchView(destination, true);
         } catch (error) {
             window.alert(`Could not load this dataset: ${error.message}`);
         } finally {
@@ -723,11 +1210,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function refreshStatus() {
         state.status = await api('GET', '/api/status?compact=true');
-        const ready = ['passed', 'warning'].includes(state.status.validation_status);
         const score = state.status.quality_score;
         const status = state.status.validation_status || 'unvalidated';
+        $('#home-validation').textContent = status;
         const scope = state.status.table_name ? state.status.table_name + ' · ' : '';
-        setStatus(scope + (score == null ? status : status + ' · ' + score + '% complete'), ready);
+        setStatus(scope + (score == null ? status : status + ' · ' + score + '% complete'));
         showNotice(state.status.recovery_message);
         if (!state.selectedSession) renderSuggestions(state.status.starter_prompts);
         const context = $('#home-context');
@@ -744,61 +1231,242 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     const sourceLabel = paths => (paths || []).map(path => path.split('/').at(-1)).join(', ');
 
-    let openingStudio = false;
-
-    async function loadStudio() {
-        if (!workspaceReady || openingStudio) return;
-        const status = $('#studio-status');
-        const grid = $('#studio-views');
-        try {
-            const studio = await api('GET', '/api/studio');
-            grid.replaceChildren();
-            status.textContent = studio.ready ? 'Studio opens in a local browser window.' :
-                studio.available ? 'Run Install-Studio.ps1 from the Cipher folder to set up Studio.' :
-                    'Open the Cipher Windows app to launch Studio.';
-            $('#studio-share-label').hidden = !studio.ready;
-            for (const view of studio.views) {
-                const card = document.createElement('article');
-                card.className = 'panel studio-card';
-                const heading = document.createElement('h2');
-                heading.textContent = view.name;
-                const description = document.createElement('p');
-                description.textContent = view.description;
-                const button = document.createElement('button');
-                button.type = 'button';
-                button.className = 'button';
-                button.textContent = 'Prepare ' + view.name;
-                button.disabled = !studio.ready;
-                button.addEventListener('click', () => openStudio(view));
-                card.append(heading, description, button);
-                grid.append(card);
-            }
-        } catch (error) { status.textContent = error.message; }
+    const studioDesign = {
+        pipelines: {input: 'Workflow input', action: 'Run workflow', output: 'Workflow runs',
+            prompt: 'Describe the steps you want to run', presets: ['Describe the active dataset using descriptive statistics.', 'Clean the dataset and summarize missing values.']},
+        explore: {input: 'Dataset profile', action: 'Explore data', output: 'Exploration reports',
+            prompt: 'What would you like to investigate?', presets: ['Call describe_dataset and summarize the descriptive statistics.', 'Show the pattern of missing values.']},
+        data: {input: 'Source rows', action: 'Run analysis', output: 'Analysis results',
+            prompt: 'Describe a calculation, transformation, or chart', presets: ['Count the rows and return the count in a table.', 'Summarize the numeric columns in a table.']},
+        sql: {input: 'Database schema', action: 'Query database', output: 'Query results',
+            prompt: 'Ask a question about these tables', presets: ['Count the rows in the first table and return the count.', 'Return five rows from the first table.']},
+    };
+    let studioLoaded = false;
+    let studioLoading = false;
+    const studioChooser = $('#studio-views');
+    const studioDashboards = new Map();
+    function studioTable(table) {
+        const wrap = document.createElement('div');
+        wrap.className = 'studio-table-scroll';
+        wrap.innerHTML = '<table><thead><tr>' + table.columns.map(c => '<th>' + esc(String(c)) + '</th>').join('') +
+            '</tr></thead><tbody>' + table.data.map(row => '<tr>' + row.map(v => '<td>' +
+                esc(String(v ?? '—')) + '</td>').join('') + '</tr>').join('') + '</tbody></table>';
+        return wrap;
     }
 
-    async function openStudio(view) {
-        if (openingStudio) return;
-        openingStudio = true;
-        const buttons = $$('#studio-views button');
-        const status = $('#studio-status');
-        const link = $('#studio-launch-link');
-        buttons.forEach(button => { button.disabled = true; });
-        link.hidden = true;
-        status.textContent = 'Starting ' + view.name + '…';
-        try {
-            const launch = await api('POST', '/api/studio/open', {
-                view: view.id, use_active: $('#studio-share').checked,
-            });
-            link.href = launch.url;
-            link.textContent = 'Open ' + view.name;
-            link.hidden = false;
-            status.textContent = view.name + ' is ready.';
-            if (state.view === 'studio') link.focus();
-        } catch (error) { status.textContent = error.message; }
-        finally {
-            buttons.forEach(button => { button.disabled = false; });
-            openingStudio = false;
+    function renderStudioResult(output, question, result) {
+        const article = document.createElement('article');
+        article.className = 'studio-result';
+        const add = (tag, text) => {
+            const el = document.createElement(tag);
+            el.textContent = text;
+            article.append(el);
+            return el;
+        };
+        add('h4', question);
+        if (result.steps?.length) {
+            const list = add('ol', '');
+            list.className = 'studio-trace';
+            for (const step of result.steps) {
+                const item = document.createElement('li');
+                item.textContent = String(step).replaceAll('_', ' ');
+                list.append(item);
+            }
         }
+        if (result.text) add('p', result.text);
+        if (result.code) {
+            add('h5', output.closest('#native-studio-sql') ? 'Generated SQL' : 'Transformation code');
+            add('pre', result.code);
+        }
+        if (result.table) {
+            add('p', fmt(result.total) + ' result rows' + (result.total > 200 ? ' · first 200 shown' : ''));
+            article.append(studioTable(result.table));
+        }
+        for (const encoded of result.images || []) {
+            const img = document.createElement('img');
+            img.alt = 'Missing-value analysis';
+            img.src = 'data:image/png;base64,' + encoded.replace(/^data:image\/png;base64,/, '');
+            article.append(img);
+        }
+        if (result.report) {
+            const report = document.createElement('iframe');
+            report.setAttribute('sandbox', 'allow-scripts');
+            report.title = 'Exploration report';
+            report.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'">` + result.report;
+            article.append(report);
+        }
+        output.prepend(article);
+        if (result.chart) {
+            const target = add('div', '');
+            target.className = 'plot';
+            plot(result.chart, target, true);
+        }
+        const reuse = document.createElement('button');
+        reuse.type = 'button';
+        reuse.className = 'button';
+        reuse.textContent = 'Edit request';
+        reuse.onclick = () => {
+            const editor = output.closest('.studio-dashboard').querySelector('textarea');
+            editor.value = question;
+            editor.focus();
+        };
+        article.append(reuse);
+    }
+
+    function createStudioDashboard(view, runtime) {
+        const design = studioDesign[view.id];
+        const panel = document.createElement('section');
+        panel.id = 'native-studio-' + view.id;
+        panel.className = 'studio-dashboard';
+        panel.hidden = true;
+        panel.setAttribute('aria-labelledby', panel.id + '-heading');
+        panel.innerHTML = `<h2 id="${panel.id}-heading" class="sr-only">${esc(view.name)}</h2>
+            <div class="studio-body"><section class="panel studio-source">
+            <h3>${design.input}</h3><label>Data source<select class="source"><option value="sample">Studio sample</option>
+            <option value="active">Active Cipher table</option></select></label><div class="input-info" aria-live="polite"></div></section>
+            <section class="panel"><form><label>${design.prompt}<textarea required maxlength="4000" rows="3"></textarea></label>
+            <div class="studio-presets"></div><details><summary>Model settings</summary>
+            <label>Provider<select class="provider"><option>Ollama</option><option>OpenAI</option><option>NVIDIA</option></select></label>
+            <label>Model<input class="model" required maxlength="128" value="qwen3:4b"></label>
+            <label class="key-label" hidden><span class="key-provider">API key</span><input type="password" class="key" autocomplete="off"></label>
+            </details><button class="button primary submit" type="submit">${design.action}</button>
+            <p class="run-state" role="status"></p></form></section></div>
+            <section class="panel studio-output"><h3>${design.output}</h3><div class="results"></div></section>`;
+        $('#studio-dashboards').append(panel);
+        const find = selector => panel.querySelector(selector);
+        const inputInfo = find('.input-info');
+        let revision = 0, hasInput = false, busy = false;
+        const updateButton = () => { find('.submit').disabled = !runtime.ready || busy || !hasInput; };
+        async function preview() {
+            const current = ++revision;
+            hasInput = false;
+            updateButton();
+            inputInfo.textContent = 'Loading input…';
+            try {
+                const input = await api('GET', '/api/studio/input?view=' + view.id + '&use_active=' + (find('.source').value === 'active'));
+                if (revision !== current) return;
+                inputInfo.innerHTML = '<strong>' + esc(input.name) + '</strong><p>' + fmt(input.rows) + ' rows · ' +
+                    fmt(input.columns.length) + ' columns' + (view.id === 'explore' ? ' · ' + fmt(input.missing) + ' missing values' : '') + '</p>';
+                if (view.id === 'sql') {
+                    const schema = document.createElement('div');
+                    schema.className = 'studio-presets';
+                    for (const table of input.tables) {
+                        const button = document.createElement('button');
+                        button.type = 'button';
+                        button.className = 'button';
+                        button.textContent = table;
+                        button.onclick = () => {
+                            find('textarea').value = 'Return five rows from the table "' + table + '".';
+                            find('textarea').focus();
+                        };
+                        schema.append(button);
+                    }
+                    inputInfo.append('Tables', schema);
+                } else if (view.id === 'explore') {
+                    inputInfo.append(studioTable({columns: ['Field', 'Type', 'Missing'],
+                        data: input.fields.map(field => [field.name, field.type, field.missing])}));
+                }
+                if (view.id !== 'explore') inputInfo.append(studioTable(input.preview));
+                hasInput = true;
+            } catch (error) { if (revision === current) inputInfo.textContent = error.message; }
+            updateButton();
+        }
+        find('.source').onchange = preview;
+        if (view.id === 'sql') {
+            const label = document.createElement('label');
+            label.className = 'sql-chart-option';
+            label.innerHTML = '<input type="checkbox" class="with-chart"> Include a chart in the answer';
+            find('.submit').before(label);
+        }
+        if (view.id === 'pipelines') {
+            const builder = document.createElement('div');
+            builder.className = 'studio-presets';
+            builder.setAttribute('role', 'group');
+            builder.setAttribute('aria-label', 'Append workflow steps');
+            for (const [name, instruction] of Object.entries({
+                Profile: 'Profile the active dataset.', Clean: 'Clean missing and duplicate values.',
+                Transform: 'Transform the data and summarize the changes.', Chart: 'Visualize the result.'
+            })) {
+                const step = document.createElement('button');
+                step.type = 'button';
+                step.className = 'button';
+                step.textContent = '+ ' + name;
+                step.onclick = () => {
+                    const editor = find('textarea');
+                    editor.value = [editor.value.trimEnd(), instruction].filter(Boolean).join('\n');
+                    editor.focus();
+                };
+                builder.append(step);
+            }
+            find('form').prepend(builder);
+        }
+        find('.provider').onchange = () => {
+            const provider = find('.provider').value;
+            find('.key-label').hidden = provider === 'Ollama';
+            find('.key-provider').textContent = provider + ' API key';
+            find('.key').value = '';
+            find('.model').value = {Ollama: 'qwen3:4b', OpenAI: 'gpt-4o-mini',
+                NVIDIA: 'nvidia/nemotron-3-ultra-550b-a55b'}[provider];
+        };
+        for (const prompt of design.presets) {
+            const chip = document.createElement('button');
+            chip.className = 'button';
+            chip.type = 'button';
+            chip.textContent = prompt;
+            chip.onclick = () => { find('textarea').value = prompt; find('textarea').focus(); };
+            find('.studio-presets').append(chip);
+        }
+        find('form').onsubmit = async event => {
+            event.preventDefault();
+            if (!hasInput || busy) return;
+            busy = true;
+            updateButton();
+            const question = find('textarea').value.trim();
+            const status = find('.run-state');
+            status.textContent = 'Running…';
+            try {
+                const result = await runWorkspaceJob('/api/jobs/studio', {view: view.id, question,
+                    provider: find('.provider').value, model: find('.model').value.trim(),
+                    key: find('.provider').value !== 'Ollama' ? find('.key').value || null : null,
+                    charts: Boolean(find('.with-chart')?.checked), use_active: find('.source').value === 'active'});
+                renderStudioResult(find('.results'), question, result);
+                status.textContent = 'Complete';
+            } catch (error) { status.textContent = error.message; }
+            finally { busy = false; updateButton(); }
+        };
+        studioDashboards.set(view.id, {panel, preview});
+    }
+
+    function showStudioDashboard() {
+        for (const [id, {panel, preview}] of studioDashboards) {
+            panel.hidden = id !== studioChooser.value;
+            if (panel.hidden) continue;
+            preview();
+            panel.querySelectorAll('.js-plotly-plot').forEach(el => {
+                Plotly.Plots.resize(el).catch(() => { /* A dashboard may be hidden while resizing. */ });
+            });
+        }
+    }
+    studioChooser.addEventListener('change', showStudioDashboard);
+
+    async function loadStudio() {
+        if (!workspaceReady || studioLoading) return;
+        if (studioLoaded) {
+            showStudioDashboard();
+            return;
+        }
+        studioLoading = true;
+        try {
+            const runtime = await api('GET', '/api/studio');
+            for (const view of runtime.views) createStudioDashboard(view, runtime);
+            studioChooser.replaceChildren(...runtime.views.map(view => new Option(view.name, view.id)));
+            studioChooser.disabled = !runtime.views.length;
+            $('#studio-status').textContent = runtime.ready ? '' : runtime.available ?
+                'Install the local agents with Install-Studio.ps1 to run a workflow.' : 'Agent runs require the local Cipher desktop workspace.';
+            studioLoaded = true;
+            showStudioDashboard();
+        } catch (error) { $('#studio-status').textContent = error.message; }
+        finally { studioLoading = false; }
     }
 
     function pipelineList(target, values) {
@@ -855,9 +1523,11 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const overview = await api('GET', '/api/pipeline/workbench');
             if (request !== pipelineView.revision) return;
-            $('#pipeline-dataset').textContent = overview.table
+            const dataset = $('#pipeline-dataset');
+            dataset.textContent = overview.table
                 ? [overview.dataset, overview.table, overview.snapshot_id].filter(Boolean).join(' · ')
                 : 'Import a dataset to start a pipeline.';
+            dataset.title = dataset.textContent;
             $('#pipeline-run').disabled = !overview.sources.length;
             pipelineList($('#pipeline-inputs'), overview.sources.map(path => sourceLabel([path])));
             const join = overview.join;
@@ -1181,63 +1851,103 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
     async function clearSessions() {
-        if (!workspaceReady || workInProgress || !window.confirm('Clear all saved questions and exports in this workspace?')) return;
+        if (!workspaceReady || workInProgress || !window.confirm('Clear all chats and their exports in this workspace?')) return;
         closeMenus(); showLoading();
-        try { await api('POST', '/api/reset', {}); state.sessions = []; resetStage(); showNotice('Sessions cleared.'); }
-        catch (error) { window.alert(`Could not clear sessions: ${error.message}`); }
+        try { await api('POST', '/api/reset', {}); state.sessions = []; state.chats = {}; resetStage(); showNotice('Chats cleared.'); }
+        catch (error) { window.alert(`Could not clear chats: ${error.message}`); }
         finally { hideLoading(); }
     }
     async function loadWorkspace() {
         showLoading();
         try {
-            state.workspace = await api('GET', '/api/workspace/tree');
+            const workspace = await api('GET', '/api/workspace/tree');
+            if (workspace.working_folder && !state.workspace?.working_folder) state.openFolders.add('folder');
+            state.workspace = workspace;
             renderWorkspaceSidebar();
+            renderDatasetSidebar();
+            if (state.view === 'datasets') refreshFolderDatasets();
         } catch (error) {
             $('#workspace-tree-sidebar').innerHTML = `<p class="session-list-empty">${esc(error.message)}</p>`;
+            $('#dataset-sidebar-list').textContent = error.message;
         } finally {
             hideLoading();
         }
     }
 
-    async function submitQuestion(question, newConversation = false) {
+    function invalidateFolderView() {
+        folderRevision += 1;
+        folderChildren.clear();
+        loadingFolders.clear();
+        folderDatasets = null;
+        folderDatasetRequest = null;
+        for (const path of state.loadingFiles) {
+            if (path.startsWith('folder/')) state.loadingFiles.delete(path);
+        }
+    }
+
+    const folderButtons = $$('[data-choose-folder]');
+    function enableFolderPicker() {
+        const available = typeof window.pywebview?.api?.choose_workspace_folder === 'function';
+        folderButtons.forEach(button => { button.hidden = !available; });
+    }
+    window.addEventListener('pywebviewready', enableFolderPicker);
+    enableFolderPicker();
+
+    folderButtons.forEach(button => button.addEventListener('click', async () => {
+        if (!workspaceReady || workInProgress) return;
+        workInProgress = true;
+        folderButtons.forEach(control => { control.disabled = true; });
+        try {
+            const ticket = await window.pywebview.api.choose_workspace_folder();
+            if (!ticket) return;
+            await api('POST', '/api/workspace/folder', { ticket });
+            invalidateFolderView();
+            state.openFolders = new Set([...state.openFolders].filter(path => !path.startsWith('folder/')));
+            state.openFolders.add('folder');
+            state.openFiles = state.openFiles.filter(file => !file.path.startsWith('folder/'));
+            if (state.activeFile?.startsWith('folder/')) state.activeFile = state.openFiles.at(-1)?.path || null;
+            renderEditor();
+            await loadWorkspace();
+        } catch (error) {
+            showNotice(error.message || String(error));
+        } finally {
+            workInProgress = false;
+            folderButtons.forEach(control => { control.disabled = false; });
+        }
+    }));
+    $$('[data-refresh-context]').forEach(button => button.addEventListener('click', async () => {
+        if (!workspaceReady || workInProgress) return;
+        invalidateFolderView();
+        await loadWorkspace();
+    }));
+
+    async function submitQuestion(question) {
         const value = question.trim();
         if (!value || !workspaceReady || workInProgress) return;
         workInProgress = true;
+        sendPrompt.disabled = newChatButton.disabled = true;
         state.selectedSession = null;
-        sessionHeading.textContent = value;
-        sessionContext.textContent = 'Analyzing dataset...';
+        pendingQuestion = value;
+        sessionContext.textContent = 'Analyzing dataset…';
         sessionContext.hidden = false;
-        clearResultDetails();
-        renderSessions();
-        if (newConversation) switchView('analysis', true);
+        renderSuggestions();
+        renderChat(true);
         showLoading();
         try {
-            if (newConversation) {
-                await api('POST', '/api/sessions/new');
-                conversationId = null;
-            }
+            if (!conversationId) await api('POST', '/api/sessions/new');
             const result = await api('POST', '/api/ask', { question: value, conversation_id: conversationId });
             await loadSessions();
             const latest = state.sessions.find(turn => turn.id === result.id);
-            if (latest) {
-                if (result.ok) latest.result = result;
-                selectSession(latest.id, false);
-            } else if (result.ok) {
-                renderAnswer(result);
-            }
-            if (!result.ok) {
-                sessionHeading.textContent = 'Could not answer question';
-                sessionContext.textContent = result.refusal || 'Cipher could not answer this question.';
-                sessionContext.hidden = false;
-                renderSuggestions(result.suggestions);
-            }
+            if (!latest) throw new Error('Reload Home to recover the saved answer.');
+            if (result.ok) latest.result = result;
+            selectSession(latest.id, false);
         } catch (error) {
-            promptInput.value = value;
-            sessionHeading.textContent = 'Could not run analysis';
-            sessionContext.textContent = `Analysis error: ${error.message}`;
-            sessionContext.hidden = false;
+            if (!promptInput.value) promptInput.value = value;
+            sessionContext.textContent = error.message;
+            renderChat(true);
         } finally {
             workInProgress = false;
+            sendPrompt.disabled = newChatButton.disabled = false;
             hideLoading();
         }
     }
@@ -1273,7 +1983,7 @@ document.addEventListener('DOMContentLoaded', () => {
             await api('PUT', '/api/table/active', { table_name: name });
             await refreshStatus();
             await loadWorkspace();
-            switchView('analysis');
+            switchView('home');
             resetStage();
             showNotice('Analyzing table: ' + name);
             promptInput.focus();
@@ -1288,14 +1998,27 @@ document.addEventListener('DOMContentLoaded', () => {
     applyTheme(storedTheme());
 
     sidebarTabButtons.forEach(button => {
-        button.title = button.querySelector('.nav-text').textContent;
         button.addEventListener('click', () => switchView(button.dataset.view));
     });
+    for (const label of $$('.sidecar .sidebar-label')) {
+        const button = label.parentElement;
+        if (button === sidebarToggle) continue;
+        const resetDismissal = () => button.removeAttribute('data-label-dismissed');
+        button.addEventListener('pointerleave', resetDismissal);
+        button.addEventListener('blur', resetDismissal);
+    }
+    sidebarToggle.addEventListener('pointerenter', recordToggleHint);
+    sidebarToggle.addEventListener('focus', recordToggleHint);
+    sidebarToggle.addEventListener('pointerleave', dismissToggleHint);
+    sidebarToggle.addEventListener('blur', dismissToggleHint);
     $$('[data-open-view]').forEach(button => button.addEventListener('click', () => switchView(button.dataset.openView, true)));
     $$('[data-import]').forEach(button => button.addEventListener('click', () => fileUploadInput.click()));
-    const viewTabs = $('.sidebar-tabs');
     const updateTabOrientation = () => viewTabs.setAttribute('aria-orientation', narrowLayout.matches ? 'horizontal' : 'vertical');
-    narrowLayout.addEventListener('change', updateTabOrientation);
+    narrowLayout.addEventListener('change', () => {
+        updateTabOrientation();
+        updateContextSidebar();
+    });
+    reduceMotion.addEventListener('change', () => positionSidebarHighlight());
     updateTabOrientation();
     viewTabs.addEventListener('keydown', event => {
         const directions = narrowLayout.matches ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'];
@@ -1309,7 +2032,7 @@ document.addEventListener('DOMContentLoaded', () => {
         sidebarTabButtons[next].focus();
         switchView(sidebarTabButtons[next].dataset.view);
     });
-    sidebarToggle.addEventListener('click', toggleSidebar);
+    sidebarToggle.addEventListener('click', toggleContextSidebar);
     $('#chart-select').addEventListener('change', event => {
         state.chartId = event.target.value;
         renderCharts();
@@ -1319,35 +2042,63 @@ document.addEventListener('DOMContentLoaded', () => {
         switchView('charts', true);
     });
     $('#open-chart-analysis').addEventListener('click', () => selectSession(state.chartId));
+    editorTabstrip.addEventListener('click', event => {
+        const button = event.target.closest('button[data-path]');
+        if (!button) return;
+        if (button.classList.contains('editor-tab-close')) closeWorkspaceFile(button.dataset.path);
+        else activateWorkspaceFile(button.dataset.path);
+    });
     editorTabstrip.addEventListener('keydown', event => {
-        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Delete'].includes(event.key)) return;
         const tabs = [...editorTabstrip.querySelectorAll('.editor-tab-button')];
         const currentIndex = tabs.indexOf(document.activeElement);
         if (currentIndex < 0 || !tabs.length) return;
         event.preventDefault();
+        if (event.key === 'Delete') {
+            closeWorkspaceFile(tabs[currentIndex].dataset.path);
+            return;
+        }
         const nextIndex = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
-        tabs[nextIndex].focus();
         activateWorkspaceFile(tabs[nextIndex].dataset.path);
     });
     document.addEventListener('keydown', event => {
         if (event.key !== 'Escape' || $('dialog[open]')) return;
+        if (chatMenu.matches(':popover-open')) {
+            event.preventDefault();
+            closeChatMenu(true);
+            return;
+        }
+        const tools = $('.view-tools[open]');
+        if (tools) {
+            tools.open = false;
+            tools.querySelector('summary').focus();
+            return;
+        }
         const menuButton = !settingsMenu.hidden ? settingsButton : !profileMenu.hidden ? profileButton : null;
         if (menuButton) {
             closeMenus();
             menuButton.focus();
             return;
         }
+        const label = $('.sidecar :hover > .sidebar-label') ?? $('.sidecar :focus-visible > .sidebar-label');
+        if (!narrowLayout.matches && label && getComputedStyle(label).pointerEvents === 'auto') {
+            label.parentElement.dataset.labelDismissed = '';
+            return;
+        }
         if (state.view !== 'workspace' || !state.activeFile) return;
         const treeItem = $(`.workspace-tree-item[data-path="${CSS.escape(state.activeFile)}"]`);
         if (treeItem) treeItem.focus();
     });
-    $('#new-session-button').addEventListener('click', async () => {
+    newChatButton.addEventListener('click', async () => {
         if (!workspaceReady || workInProgress) return;
         workInProgress = true;
         try {
             await api('POST', '/api/sessions/new');
-            switchView('analysis');
+            switchView('home');
             resetStage();
+            launchHeadlinePending = false;
+            advanceHomeHeadline();
+            promptInput.value = '';
             promptInput.focus();
         } catch (error) {
             showNotice(error.message);
@@ -1360,17 +2111,14 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     $('#run-pipeline-button').addEventListener('click', runPipeline);
     $('#reset-button').addEventListener('click', clearSessions);
-    function bindPrompt(form, input, newConversation = false) {
-        form.addEventListener('submit', event => {
-            event.preventDefault();
-            if (!workspaceReady || workInProgress || !input.value.trim()) return;
-            const question = input.value;
-            input.value = '';
-            submitQuestion(question, newConversation);
-        });
-    }
-    bindPrompt(promptForm, promptInput);
-    bindPrompt($('#home-prompt-form'), $('#home-prompt-input'), true);
+    promptForm.addEventListener('submit', event => {
+        event.preventDefault();
+        if (!workspaceReady || workInProgress || !promptInput.value.trim()) return;
+        const question = promptInput.value;
+        promptInput.value = '';
+        promptInput.focus({ preventScroll: true });
+        submitQuestion(question);
+    });
     togglePlan.addEventListener('click', () => { const visible = planOutput.hidden; planOutput.hidden = !visible; togglePlan.textContent = visible ? 'Hide plan' : 'Query plan'; togglePlan.setAttribute('aria-expanded', String(visible)); });
     async function importFiles(selected, options = {}) {
         const files = [...selected];
@@ -1592,7 +2340,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const report = await api('GET', '/api/workspace/storage');
             target.replaceChildren();
             const label = document.createElement('p');
-            label.textContent = fmt(report.bytes) + ' bytes in uploads, snapshots and reports';
+            label.textContent = fmt(report.bytes) + ' bytes in workspace storage';
             target.append(label);
             for (const item of report.items) {
                 const row = document.createElement('article');
@@ -1607,6 +2355,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (!window.confirm('Permanently delete ' + item.name + '?')) return;
                     try {
                         await api('DELETE', '/api/workspace/storage/' + item.group + '/' + encodeURIComponent(item.name));
+                        const prefix = {documents: 'documents/', uploads: 'data/raw/'}[item.group];
+                        if (prefix) closeWorkspaceFile(prefix + item.name);
                         await showStorage();
                         await loadWorkspace();
                         await loadSessions();
@@ -1619,6 +2369,25 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (error) { showNotice(error.message); }
     }
     $('#list-storage').addEventListener('click', showStorage);
+    document.addEventListener('click', event => {
+        for (const menu of $$('.view-tools[open]')) {
+            if (!menu.contains(event.target) || event.target.closest('.tool-popover :is(button,a)')) menu.open = false;
+        }
+    });
+    const workspaceDocumentInput = $('#workspace-document-input');
+    $('#add-workspace-document').addEventListener('click', () => workspaceDocumentInput.click());
+    workspaceDocumentInput.addEventListener('change', async () => {
+        if (!workspaceDocumentInput.files.length) return;
+        const body = new FormData();
+        for (const file of workspaceDocumentInput.files) body.append('files', file);
+        workspaceDocumentInput.value = '';
+        try {
+            const {paths} = await api('POST', '/api/workspace/documents', body);
+            state.openFolders.add('documents');
+            await loadWorkspace();
+            for (const path of paths) await openWorkspaceFile(path);
+        } catch (error) { showNotice(error.message); }
+    });
     $('#workspace-backup-link').href = apiBase + '/api/workspace/backup';
     $('#restore-backup-trigger').addEventListener('click', () => $('#restore-backup-input').click());
     $('#restore-backup-input').addEventListener('change', async event => {
@@ -1701,12 +2470,19 @@ document.addEventListener('DOMContentLoaded', () => {
     (async function boot() {
         showLoading();
         initSidebarResize();
-        initPromptRefraction();
+        initGlassRefraction();
         observeChartSize();
-        syncTaglineRotation();
-        const storedSidebar = localStorage.getItem('cipher-sidebar-minimized');
-        if (storedSidebar !== null) sidebarPreference = storedSidebar === 'true';
-        setSidebarCollapsed(sidebarPreference ?? true);
+        const legacyChats = localStorage.getItem('cipher-sidebar-minimized');
+        if (legacyChats !== null) contextPanels.home.collapsed = legacyChats === 'true';
+        for (const context of Object.values(contextPanels)) {
+            const stored = localStorage.getItem(context.key);
+            if (stored !== null) context.collapsed = stored === 'true';
+        }
+        updateContextSidebar();
+        positionSidebarHighlight();
+        const highlightObserver = new ResizeObserver(() => positionSidebarHighlight());
+        highlightObserver.observe(viewTabs);
+        sidebarTabButtons.forEach(tab => highlightObserver.observe(tab));
         requestAnimationFrame(() => appShell.classList.add('motion-ready'));
         try {
             await refreshStatus();
@@ -1716,14 +2492,24 @@ document.addEventListener('DOMContentLoaded', () => {
             if (state.view === 'studio') loadStudio();
             const [preferences] = await Promise.all([api('GET', '/api/preferences'), loadSessions(), loadWorkspace()]);
             if (preferences.theme) saveTheme(preferences.theme);
-            const latest = [...state.sessions].reverse().find(turn => turn.conversation_id === state.status.conversation_id);
-            if (latest) selectSession(latest.id, false);
+            const requestedChat = new URLSearchParams(window.location.search).get('chat');
+            const activeChat = requestedChat || state.status.conversation_id;
+            const latest = [...state.sessions].reverse().find(turn => chatId(turn) === activeChat);
+            if (latest && (requestedChat || !state.chats[activeChat]?.archived)) {
+                selectSession(latest.id, false);
+                if (requestedChat && state.chats[requestedChat]?.unread) {
+                    saveChat(requestedChat, {unread: false}).catch(error => showNotice(error.message));
+                }
+            } else if (requestedChat) showNotice('This chat is no longer available.');
         }
         catch (error) {
             setStatus('Offline');
             $('#home-context').textContent = 'Workspace offline';
             showNotice(`Cipher could not reach the local API: ${error.message}`);
         }
-        finally { hideLoading(); }
+        finally {
+            hideLoading();
+            setLaunchHeadline();
+        }
     }());
 });

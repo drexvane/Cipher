@@ -5,16 +5,15 @@
 
 # Imports
 
-from openai import OpenAI
 
 import streamlit as st
 import pandas as pd
 import plotly.io as pio
 import json
 from cipher_studio.handoff import ACTIVE_TABLE, read_active_table
+from cipher_studio.provider import choose_model
 
 from langchain_community.chat_message_histories import StreamlitChatMessageHistory
-from langchain_openai import ChatOpenAI
 
 from cipher_studio import (
     PandasDataAnalyst,
@@ -55,32 +54,7 @@ with st.expander("Example Questions", expanded=False):
     )
 
 # ---------------------------
-# OpenAI API Key Entry and Test
-# ---------------------------
-
-st.sidebar.header("Enter your OpenAI API Key")
-
-st.session_state["OPENAI_API_KEY"] = st.sidebar.text_input(
-    "API Key",
-    type="password",
-    help="Your OpenAI API key is required for the app to function.",
-)
-
-# Test OpenAI API Key
-if st.session_state["OPENAI_API_KEY"]:
-    # Set the API key for OpenAI
-    client = OpenAI(api_key=st.session_state["OPENAI_API_KEY"])
-
-    # Test the API key (optional)
-    try:
-        # Example: Fetch models to validate the key
-        models = client.models.list()
-        st.success("API Key is valid!")
-    except Exception as e:
-        st.error(f"Invalid API Key: {e}")
-# * OpenAI Model Selection
-
-model_option = st.sidebar.selectbox("Choose OpenAI model", MODEL_LIST, index=0)
+llm = choose_model("data_analyst", MODEL_LIST)
 
 
 # ---------------------------
@@ -107,10 +81,9 @@ else:
     st.info("Please upload a CSV or Excel file to get started.")
     st.stop()
 
-if not st.session_state["OPENAI_API_KEY"]:
-    st.info("Enter an OpenAI API key to use the analyst chat.")
+if llm is None:
+    st.info("Choose an Ollama model or enter an OpenAI API key to use chat.")
     st.stop()
-llm = ChatOpenAI(model=model_option, api_key=st.session_state["OPENAI_API_KEY"])
 
 # ---------------------------
 # Initialize Chat Message History and Storage
@@ -174,10 +147,6 @@ pandas_data_analyst = PandasDataAnalyst(
 # ---------------------------
 
 if question := st.chat_input("Enter your question here:", key="query_input"):
-    if not st.session_state["OPENAI_API_KEY"]:
-        st.error("Please enter your OpenAI API Key to proceed.")
-        st.stop()
-
     with st.spinner("Thinking..."):
         st.chat_message("human").write(question)
         msgs.add_user_message(question)

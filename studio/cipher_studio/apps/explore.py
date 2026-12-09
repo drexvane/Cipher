@@ -5,7 +5,6 @@
 
 # Imports
 
-from openai import OpenAI
 import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
@@ -13,12 +12,12 @@ from pathlib import Path
 import html
 
 from langchain_community.chat_message_histories import StreamlitChatMessageHistory
-from langchain_openai import ChatOpenAI
 
 from cipher_studio.ds_agents import EDAToolsAgent
 from cipher_studio.utils.matplotlib import matplotlib_from_base64
 from cipher_studio.utils.plotly import plotly_from_dict
 from cipher_studio.handoff import ACTIVE_TABLE, read_active_table
+from cipher_studio.provider import choose_model
 
 # Helpers
 
@@ -181,28 +180,7 @@ else:
     else:
         st.info("Please upload a CSV or Excel file or Use Demo Data to proceed.")
 
-# Sidebar: OpenAI API Key and Model Selection
-st.sidebar.header("Enter your OpenAI API Key")
-st.session_state["OPENAI_API_KEY"] = st.sidebar.text_input(
-    "API Key",
-    type="password",
-    help="Your OpenAI API key is required for the app to function.",
-)
-
-if st.session_state["OPENAI_API_KEY"]:
-    client = OpenAI(api_key=st.session_state["OPENAI_API_KEY"])
-    try:
-        models = client.models.list()
-        st.success("API Key is valid!")
-    except Exception as e:
-        st.error(f"Invalid API Key: {e}")
-else:
-    st.info("Please enter your OpenAI API Key to proceed.")
-    st.stop()
-
-model_option = st.sidebar.selectbox("Choose OpenAI model", MODEL_LIST, index=0)
-OPENAI_LLM = ChatOpenAI(model=model_option, api_key=st.session_state["OPENAI_API_KEY"])
-llm = OPENAI_LLM
+llm = choose_model("explore", MODEL_LIST)
 
 # =============================================================================
 # CHAT MESSAGE HISTORY AND ARTIFACT STORAGE
@@ -386,8 +364,8 @@ if st.session_state["DATA_RAW"] is not None:
     # Use the built-in chat input widget
     question = st.chat_input("Enter your question here:", key="query_input")
     if question:
-        if not st.session_state["OPENAI_API_KEY"]:
-            st.error("Please enter your OpenAI API Key to proceed.")
+        if llm is None:
+            st.error("Choose an Ollama model or enter an OpenAI API key to use chat.")
             st.stop()
 
         with st.spinner("Thinking..."):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import socket
 import sys
 import traceback
@@ -26,6 +27,25 @@ def main() -> None:
 
     from dtp.api.server import app
     from dtp.api.studio_runtime import stop_all
+    from dtp.api.workspace_folders import grant_folder
+
+    def create_cipher_window(chat_id: str | None = None) -> None:
+        url = f"http://127.0.0.1:{port}/" + (f"?chat={chat_id}" if chat_id else "")
+
+        def choose_workspace_folder():
+            if window.get_current_url() != url:
+                return None
+            selected = window.create_file_dialog(webview.FileDialog.FOLDER)
+            return grant_folder(Path(selected[0])) if selected else None
+
+        def open_chat_window(selected_chat: str) -> bool:
+            if window.get_current_url() != url or not isinstance(selected_chat, str) or not re.fullmatch(r"[0-9a-f]{32}", selected_chat):
+                return False
+            create_cipher_window(selected_chat)
+            return True
+
+        window = webview.create_window("Cipher", url, width=1350, height=900, min_size=(850, 600))
+        window.expose(choose_workspace_folder, open_chat_window)
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -44,10 +64,7 @@ def main() -> None:
                 sleep(0.05)
 
             webview.settings["ALLOW_DOWNLOADS"] = True
-            webview.create_window(
-                "Cipher", f"http://127.0.0.1:{port}/", width=1350, height=900,
-                min_size=(850, 600),
-            )
+            create_cipher_window()
             webview.start(gui="edgechromium", private_mode=False, storage_path=str(app_data / "WebView"))
         finally:
             server.should_exit = True

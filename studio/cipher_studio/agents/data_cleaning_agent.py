@@ -617,24 +617,21 @@ def make_data_cleaning_agent(
             template="""
             You are a Data Cleaning Agent. Your job is to create a {function_name}() function that can be run on the data provided using the following recommended steps.
 
+            User instructions take priority over general cleaning suggestions:
+            {user_instructions}
+
             Recommended Steps:
             {recommended_steps}
 
             You can use Pandas, Numpy, and Scikit Learn libraries to clean the data.
+            Prefer pandas for simple transforms such as filling one column or dropping duplicate rows.
 
             Below are summaries of all datasets provided. Use this information about the data to help determine how to clean the data:
 
             {all_datasets_summary}
 
-            Return Python code in ```python``` format with a single function definition, {function_name}(data_raw), that includes all imports inside the function.
-
-            Return code to provide the data cleaning function:
-
-            def {function_name}(data_raw):
-                import pandas as pd
-                import numpy as np
-                ...
-                return data_cleaned
+            Return one fenced Python block containing a complete function named {function_name}(data_raw).
+            Place imports inside the function and return the cleaned DataFrame. Do not use placeholders.
 
             Best Practices and Error Preventions:
 
@@ -644,6 +641,7 @@ def make_data_cleaning_agent(
             """,
             input_variables=[
                 "recommended_steps",
+                "user_instructions",
                 "all_datasets_summary",
                 "function_name",
             ],
@@ -654,6 +652,7 @@ def make_data_cleaning_agent(
         response = data_cleaning_agent.invoke(
             {
                 "recommended_steps": steps_for_prompt,
+                "user_instructions": state.get("user_instructions") or "",
                 "all_datasets_summary": all_datasets_summary_str,
                 "function_name": function_name,
             }

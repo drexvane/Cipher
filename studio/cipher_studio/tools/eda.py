@@ -317,6 +317,11 @@ def generate_sweetviz_report(
         artifact: A dictionary with the report file path and optionally the report's HTML content.
     """
     print("    * Tool: generate_sweetviz_report")
+    if os.environ.get("CIPHER_STUDIO_IN_APP") == "1":
+        open_browser = False
+        include_html = True
+        report_directory = None
+        report_name = "profile.html"
 
     # Import sweetviz
     try:

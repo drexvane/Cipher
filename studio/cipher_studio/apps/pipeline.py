@@ -11,7 +11,6 @@ import re
 import uuid
 import os
 import json
-import inspect
 import shutil
 from openai import OpenAI
 import pandas as pd
@@ -24,26 +23,10 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from langchain_community.chat_message_histories import StreamlitChatMessageHistory
 from langchain_openai import ChatOpenAI
 
-try:
-    from langchain_ollama import ChatOllama  # type: ignore
-except Exception:  # pragma: no cover - optional dependency
-    ChatOllama = None
+from cipher_studio.provider import OLLAMA_URL
 from langgraph.checkpoint.memory import MemorySaver
 
-from cipher_studio.agents.data_loader_tools_agent import DataLoaderToolsAgent
-from cipher_studio.agents.data_wrangling_agent import DataWranglingAgent
-from cipher_studio.agents.data_cleaning_agent import DataCleaningAgent
-from cipher_studio.ds_agents.eda_tools_agent import EDAToolsAgent
-from cipher_studio.agents.data_visualization_agent import DataVisualizationAgent
-from cipher_studio.agents.sql_database_agent import SQLDatabaseAgent
-from cipher_studio.agents.feature_engineering_agent import (
-    FeatureEngineeringAgent,
-)
-from cipher_studio.agents.workflow_planner_agent import WorkflowPlannerAgent
-from cipher_studio.ml_agents.h2o_ml_agent import H2OMLAgent
-from cipher_studio.ml_agents.mlflow_tools_agent import MLflowToolsAgent
-from cipher_studio.ml_agents.model_evaluation_agent import ModelEvaluationAgent
-from cipher_studio.multiagents.supervisor_ds_team import make_supervisor_ds_team
+from cipher_studio.team_factory import build_team
 from cipher_studio.utils.pipeline import build_pipeline_snapshot
 from cipher_studio.handoff import ACTIVE_TABLE, snapshot_active_table
 
@@ -4436,11 +4419,12 @@ with st.sidebar:
     llm_provider = st.selectbox(
         "Provider",
         ["OpenAI", "Ollama"],
-        index=0,
+        index=int(st.session_state.get("studio_provider") == "Ollama"),
         key="llm_provider",
         help="Choose OpenAI (cloud) or Ollama (local).",
     )
 
+    st.session_state["studio_provider"] = llm_provider
     ollama_base_url = None
     if llm_provider == "OpenAI":
         openai_key_input = st.text_input(
@@ -4481,15 +4465,10 @@ with st.sidebar:
             key="openai_model_choice",
         )
     else:
-        if ChatOllama is None:
-            st.error(
-                "Ollama support requires `langchain-ollama`. Install it with `pip install langchain-ollama`."
-            )
-
         default_ollama_url = (
-            st.session_state.get("ollama_base_url") or "http://localhost:11434"
+            st.session_state.get("ollama_base_url") or OLLAMA_URL
         )
-        default_ollama_model = st.session_state.get("ollama_model") or "llama3.1:8b"
+        default_ollama_model = st.session_state.get("ollama_model") or ""
         ollama_base_url = st.text_input(
             "Ollama base URL",
             value=default_ollama_url,
@@ -4885,112 +4864,6 @@ with st.sidebar:
 llm_provider_selected = st.session_state.get("llm_provider") or "OpenAI"
 resolved_api_key = (st.session_state.get("OPENAI_API_KEY") or "").strip() or None
 resolved_ollama_model = (st.session_state.get("ollama_model") or "").strip() or None
-
-
-def build_team(
-    llm_provider: str,
-    model_name: str,
-    openai_api_key: str | None,
-    ollama_base_url: str | None,
-    use_memory: bool,
-    sql_url: str,
-    checkpointer,
-    enable_mlflow_logging: bool,
-    mlflow_tracking_uri: str | None,
-    mlflow_artifact_root: str | None,
-    mlflow_experiment_name: str,
-    debug_mode: bool = False,
-):
-    llm_provider = (llm_provider or "OpenAI").strip()
-    if llm_provider.lower() == "ollama":
-        if ChatOllama is None:
-            raise RuntimeError(
-                "Ollama provider selected but `langchain-ollama` is not installed."
-            )
-        kwargs: dict[str, object] = {"model": model_name}
-        base_url = (ollama_base_url or "").strip()
-        if base_url:
-            try:
-                sig = inspect.signature(ChatOllama)
-                if "base_url" in sig.parameters:
-                    kwargs["base_url"] = base_url
-                elif "ollama_base_url" in sig.parameters:
-                    kwargs["ollama_base_url"] = base_url
-            except Exception:
-                kwargs["base_url"] = base_url
-        llm = ChatOllama(**kwargs)
-    else:
-
-        def _openai_requires_responses(model: str | None) -> bool:
-            model = model.strip().lower() if isinstance(model, str) else ""
-            if not model:
-                return False
-            if "codex" in model:
-                return True
-            return model in {"gpt-5.1-codex-mini"}
-
-        llm_kwargs: dict[str, object] = {
-            "model": model_name,
-            "api_key": openai_api_key,
-        }
-        if _openai_requires_responses(model_name):
-            llm_kwargs["use_responses_api"] = True
-            llm_kwargs["output_version"] = "responses/v1"
-        llm = ChatOpenAI(**llm_kwargs)
-    workflow_planner_agent = WorkflowPlannerAgent(llm)
-    data_loader_agent = DataLoaderToolsAgent(
-        llm, invoke_react_agent_kwargs={"recursion_limit": 4}
-    )
-    data_wrangling_agent = DataWranglingAgent(llm, log=False)
-    data_cleaning_agent = DataCleaningAgent(llm, log=False)
-    eda_tools_agent = EDAToolsAgent(llm, log_tool_calls=True)
-    data_visualization_agent = DataVisualizationAgent(
-        llm, log=bool(debug_mode)
-    )
-    # SQL connection is optional; default to in-memory sqlite to satisfy constructor.
-    resolved_sql_url = (sql_url or DEFAULT_SQL_URL).strip() or DEFAULT_SQL_URL
-    engine_kwargs: dict = {}
-    try:
-        url_obj = sql.engine.make_url(resolved_sql_url)
-        if str(getattr(url_obj, "drivername", "")).startswith("sqlite"):
-            # Use check_same_thread=False so the connection can be reused safely in Streamlit threads.
-            engine_kwargs["connect_args"] = {"check_same_thread": False}
-    except Exception:
-        # Best effort: if URL parsing fails, assume sqlite when it looks like sqlite.
-        if resolved_sql_url.lower().startswith("sqlite"):
-            engine_kwargs["connect_args"] = {"check_same_thread": False}
-    conn = sql.create_engine(resolved_sql_url, **engine_kwargs).connect()
-    sql_database_agent = SQLDatabaseAgent(llm, connection=conn, log=False)
-    feature_engineering_agent = FeatureEngineeringAgent(llm, log=False)
-    h2o_ml_agent = H2OMLAgent(
-        llm,
-        log=False,
-        enable_mlflow=enable_mlflow_logging,
-        mlflow_tracking_uri=mlflow_tracking_uri,
-        mlflow_artifact_root=mlflow_artifact_root,
-        mlflow_experiment_name=mlflow_experiment_name,
-    )
-    model_evaluation_agent = ModelEvaluationAgent()
-    mlflow_tools_agent = MLflowToolsAgent(
-        llm, log_tool_calls=True, mlflow_tracking_uri=mlflow_tracking_uri
-    )
-
-    team = make_supervisor_ds_team(
-        model=llm,
-        workflow_planner_agent=workflow_planner_agent,
-        data_loader_agent=data_loader_agent,
-        data_wrangling_agent=data_wrangling_agent,
-        data_cleaning_agent=data_cleaning_agent,
-        eda_tools_agent=eda_tools_agent,
-        data_visualization_agent=data_visualization_agent,
-        sql_database_agent=sql_database_agent,
-        feature_engineering_agent=feature_engineering_agent,
-        h2o_ml_agent=h2o_ml_agent,
-        mlflow_tools_agent=mlflow_tools_agent,
-        model_evaluation_agent=model_evaluation_agent,
-        checkpointer=checkpointer if use_memory else None,
-    )
-    return team
 
 
 # ---------------- Session state ----------------
@@ -5883,9 +5756,6 @@ if prompt:
             )
             st.stop()
     else:
-        if ChatOllama is None:
-            st.error("Install langchain-ollama to use Ollama chat.")
-            st.stop()
         if not resolved_ollama_model:
             st.error("Ollama model name is required. Enter it in the sidebar.")
             st.stop()

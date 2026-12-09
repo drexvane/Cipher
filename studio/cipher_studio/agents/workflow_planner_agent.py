@@ -3,16 +3,28 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional, Sequence, Dict
+from typing import Any, Optional, Sequence, Dict, Literal
 
 from langchain_core.messages import BaseMessage
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_ollama import ChatOllama
+from pydantic import BaseModel, Field
 
 from cipher_studio.templates import BaseAgent
 from cipher_studio.utils.messages import get_last_user_message_content
 
 
 AGENT_NAME = "workflow_planner_agent"
+
+
+class WorkflowPlan(BaseModel):
+    steps: list[Literal[
+        "list_files", "load", "merge", "sql", "wrangle", "clean", "eda", "viz",
+        "feature", "model", "evaluate", "mlflow_log", "mlflow_tools",
+    ]]
+    target_variable: str | None = None
+    questions: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
 
 
 def _safe_json_loads(text: str) -> dict:
@@ -87,12 +99,14 @@ class WorkflowPlannerAgent(BaseAgent):
             "- mlflow_log (log workflow artifacts: metrics/tables/figures to MLflow)\n"
             "- mlflow_tools (inspect MLflow: list/search runs/artifacts, launch UI)\n\n"
             "Rules:\n"
-            "- Output schema: {\"steps\": [..], \"target_variable\": str|null, \"questions\": [..], \"notes\": [..]}.\n"
+            "- Output schema: {{\"steps\": [..], \"target_variable\": str|null, \"questions\": [..], \"notes\": [..]}}.\n"
             "- steps must be a de-duplicated ordered list of step IDs from the allowed set.\n"
             "- The word \"model\" can be ambiguous (e.g., a product \"bike model\" vs an ML model). "
             "Only include the ML step `model` when the user explicitly asks to train/build/predict with an ML model.\n"
             "- If required info is missing (e.g., file path for load, target column for model), "
             "put a short question in questions and omit dependent steps.\n"
+            "- If context says data_ready is true, an active table is already available. Use it for requested cleaning, charting, and analysis without asking for a file path.\n"
+            "- Include each explicitly requested operation. For example, cleaning and charting the active table requires clean followed by viz.\n"
             "- If you include 'model' or 'evaluate', you MUST set target_variable or ask for it and omit those steps.\n"
             "- Prefer a minimal plan that satisfies the user request.\n"
             "- If proactive_workflow_mode is OFF, include ONLY the steps explicitly requested (plus prerequisites).\n"
@@ -110,14 +124,16 @@ class WorkflowPlannerAgent(BaseAgent):
         prompt = ChatPromptTemplate.from_messages([("system", system), ("human", human)])
         import json
 
-        resp = (prompt | llm).invoke(
-            {
-                "user_instructions": user_instructions or "",
-                "context_json": json.dumps(context, default=str),
-            }
-        )
-        content = getattr(resp, "content", "") or str(resp)
-        plan = _safe_json_loads(content)
+        payload = {
+            "user_instructions": user_instructions or "",
+            "context_json": json.dumps(context, default=str),
+        }
+        if isinstance(llm, ChatOllama):
+            response = (prompt | llm.with_structured_output(WorkflowPlan, method="json_schema")).invoke(payload)
+            plan = response.model_dump()
+        else:
+            response = (prompt | llm).invoke(payload)
+            plan = _safe_json_loads(getattr(response, "content", "") or str(response))
 
         # Normalize minimal shape
         steps = plan.get("steps") if isinstance(plan, dict) else None

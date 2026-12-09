@@ -5,12 +5,15 @@ import os
 import json
 from typing_extensions import TypedDict, Annotated, Sequence, Literal, Optional
 import operator
+from textwrap import dedent
 
 import pandas as pd
 from IPython.display import Markdown
 
 from langchain_core.prompts import PromptTemplate
 from langchain_core.messages import BaseMessage
+from langchain_ollama import ChatOllama
+from pydantic import BaseModel, Field
 
 from langgraph.types import Command, Checkpointer
 from langgraph.checkpoint.memory import MemorySaver
@@ -51,6 +54,50 @@ DEFAULT_ML_STEPS = format_recommended_steps(
     """,
     heading="# Recommended ML Steps:",
 )
+
+
+class AutoMLOptions(BaseModel):
+    max_runtime_secs: int = Field(default=30, gt=0)
+    max_models: int = Field(default=5, gt=0)
+    seed: int = 42
+    nfolds: int = Field(default=-1, ge=-1)
+    balance_classes: bool = False
+    include_algos: list[Literal["DRF", "GLM", "GBM", "DeepLearning", "StackedEnsemble", "XGBoost"]] | None = None
+    exclude_algos: list[Literal["DRF", "GLM", "GBM", "DeepLearning", "StackedEnsemble", "XGBoost"]] | None = None
+    sort_metric: Literal["AUTO", "AUC", "AUCPR", "logloss", "mean_per_class_error", "RMSE", "MSE", "MAE", "RMSLE"] = "AUTO"
+
+
+def render_automl_function(function_name, target, output_dir, options):
+    parameters = options.model_dump(exclude_none=True)
+    if parameters.get("include_algos"):
+        parameters.pop("exclude_algos", None)
+    else:
+        parameters.pop("include_algos", None)
+        parameters.setdefault("exclude_algos", ["DeepLearning"])
+    if parameters["nfolds"] == 1:
+        parameters["nfolds"] = 0
+    return dedent(f'''\
+        def {function_name}(data_raw):
+            import h2o
+            from h2o.automl import H2OAutoML
+
+            target = {target!r} or data_raw.columns[-1]
+            h2o.init(ip="127.0.0.1", nthreads=2)
+            frame = h2o.H2OFrame(data_raw)
+            response = data_raw[target]
+            if response.nunique() == 2 or response.dtype.kind not in "iuf":
+                frame[target] = frame[target].asfactor()
+            automl = H2OAutoML(**{parameters!r})
+            automl.train(x=[column for column in frame.columns if column != target],
+                         y=target, training_frame=frame)
+            if automl.leader is None:
+                raise RuntimeError("H2O AutoML did not train a model.")
+            leaderboard = automl.leaderboard.as_data_frame()
+            output_dir = {output_dir!r}
+            path = h2o.save_model(automl.leader, path=output_dir, force=True) if output_dir else None
+            return dict(leaderboard=leaderboard.to_dict(), best_model_id=automl.leader.model_id,
+                        model_path=path, model_results=dict(metrics=leaderboard.iloc[0].to_dict()))
+        ''')
 
 
 class H2OMLAgent(BaseAgent):
@@ -618,8 +665,8 @@ def make_h2o_ml_agent(
             - Focus on maximizing accuracy (or the most relevant metric if it's not classification)
             while remaining flexible to user instructions.
             - Return a dict with keys: leaderboard, best_model_id, model_path, and model_results.
-            - If enable_mlfow is True, log the top metrics and save the model as an artifact. (See example function)
-            - IMPORTANT: if enable_mlflow is True, make sure to set enable_mlflow to True in the function definition.
+            - Return numeric metrics and model artifacts for Cipher to log.
+            - The function must have exactly one argument: data_raw.
             - Function signature must be valid Python: place **kwargs at the end of the parameter list.
 
             Initial User Instructions (Disregard any instructions that are unrelated to modeling):
@@ -631,153 +678,38 @@ def make_h2o_ml_agent(
             Data summary for reference:
                 {all_datasets_summary}
 
-        Return only code in ```python``` with a single function definition. Use this as an example starting template:
+        Return a Python code block with a single function named {function_name}.
+        Cipher calls the function with only data_raw. Configure all options inside the function.
+        Use the following template. Adjust the AutoML options for the user request.
+
         ```python
-            def {function_name}(
-                data_raw,
-                target: str,
-                max_runtime_secs: int,
-                exclude_algos: list[str],
-                balance_classes: bool,
-                nfolds: int,
-                seed: int,
-                max_models: int,
-                stopping_metric: str,
-                stopping_tolerance: float,
-                stopping_rounds: int,
-                sort_metric: str ,
-                model_directory: str | None = None,
-                log_path: str | None = None,
-                enable_mlflow: bool, # If use has specified to enable MLflow, make sure to make this True
-                mlflow_tracking_uri: str | None,
-                mlflow_experiment_name: str,
-                mlflow_run_name: str,
-                **kwargs # Additional parameters for H2OAutoML (feel free to add these based on user instructions and recommended steps)
-            ):
+        def {function_name}(data_raw):
+            import h2o
+            import pandas as pd
+            from h2o.automl import H2OAutoML
 
-                import h2o
-                from h2o.automl import H2OAutoML
-                import pandas as pd
-                import json
+            df = pd.DataFrame(data_raw)
+            target = {target_variable}
+            if target is None:
+                target = df.columns[-1]
+            h2o.init(ip="127.0.0.1", nthreads=2)
+            frame = h2o.H2OFrame(df)
+            if not pd.api.types.is_numeric_dtype(df[target]) or df[target].nunique() == 2:
+                frame[target] = frame[target].asfactor()
+            automl = H2OAutoML(max_runtime_secs=30, max_models=5, seed=42,
+                               exclude_algos=["DeepLearning"])
+            automl.train(x=[column for column in frame.columns if column != target],
+                         y=target, training_frame=frame)
+            leaderboard = automl.leaderboard.as_data_frame()
+            best_model_id = automl.leader.model_id
+            output_dir = {model_directory} or {log_path}
+            model_path = h2o.save_model(automl.leader, path=output_dir, force=True) if output_dir else None
+            return dict(leaderboard=leaderboard.to_dict(), best_model_id=best_model_id,
+                        model_path=model_path, model_results=dict(metrics=leaderboard.iloc[0].to_dict()))
+        ```
 
-                # Optional MLflow usage
-                if enable_mlflow:
-                    import mlflow
-                    if mlflow_tracking_uri:
-                        mlflow.set_tracking_uri(mlflow_tracking_uri)
-                    mlflow.set_experiment(mlflow_experiment_name)
-                    run_context = mlflow.start_run(run_name=mlflow_run_name)
-                else:
-                    # Dummy context manager to skip MLflow if not enabled
-                    from contextlib import nullcontext
-                    run_context = nullcontext()
-
-                exclude_algos = exclude_algos or ["DeepLearning"]  # default if not provided
-
-                # Convert data to DataFrame
-                df = pd.DataFrame(data_raw)
-
-                with run_context as run:
-                    # If using MLflow, track run ID
-                    run_id = None
-                    if enable_mlflow and run is not None:
-                        run_id = run.info.run_id
-                        import mlflow
-
-
-                    # Initialize H2O
-                    h2o.init()
-
-                    # Create H2OFrame
-                    data_h2o = h2o.H2OFrame(df)
-
-                    # Setup AutoML
-                    aml = H2OAutoML(
-                        max_runtime_secs=max_runtime_secs,
-                        exclude_algos=exclude_algos,
-                        balance_classes=balance_classes,
-                        nfolds=nfolds,
-                        seed=seed,
-                        max_models=max_models,
-                        stopping_metric=stopping_metric,
-                        stopping_tolerance=stopping_tolerance,
-                        stopping_rounds=stopping_rounds,
-                        sort_metric=sort_metric,
-                        **kwargs
-                    )
-
-                    # Train
-                    x = [col for col in data_h2o.columns if col != target]
-                    aml.train(x=x, y=target, training_frame=data_h2o)
-
-                    # Save model if we have a directory/log path
-                    if model_directory is None and log_path is None:
-                        model_path = None
-                    else:
-                        path_to_save = model_directory if model_directory else log_path
-                        model_path = h2o.save_model(model=aml.leader, path=path_to_save, force=True)
-
-                    # Leaderboard (DataFrame -> dict)
-                    leaderboard_df = pd.DataFrame(aml.leaderboard)
-                    leaderboard_dict = leaderboard_df.to_dict()
-
-                    # Gather top-model metrics from the first row
-                    top_metrics = leaderboard_df.iloc[0].to_dict()
-
-                    # Construct model_results
-                    model_results = dict(
-                        model_flavor= "H2O AutoML",
-                        model_path= model_path,
-                        best_model_id= aml.leader.model_id,
-                        metrics= top_metrics  # all metrics from the top row
-                    )
-
-                    # IMPORTANT: Log these to MLflow if enabled
-                    if enable_mlflow and run is not None:
-
-                        # Log the top metrics if numeric
-                        numeric_metrics = {{k: v for k, v in top_metrics.items() if isinstance(v, (int, float))}}
-                        mlflow.log_metrics(numeric_metrics)
-
-                        # Log artifact if we saved the model
-                        # MLflow 3.x prefers `name=` (artifact_path is deprecated)
-                        try:
-                            mlflow.h2o.log_model(aml.leader, name="model")
-                        except TypeError:
-                            mlflow.h2o.log_model(aml.leader, artifact_path="model")
-
-                        # Log the leaderboard
-                        mlflow.log_table(leaderboard_dict, "leaderboard.json")
-
-                        # Log these parameters (if specified)
-                        mlflow.log_params(dict(
-                            target= target,
-                            max_runtime_secs= max_runtime_secs,
-                            exclude_algos= str(exclude_algos),
-                            balance_classes= balance_classes,
-                            nfolds= nfolds,
-                            seed= seed,
-                            max_models= max_models,
-                            stopping_metric= stopping_metric,
-                            stopping_tolerance= stopping_tolerance,
-                            stopping_rounds= stopping_rounds,
-                            sort_metric= sort_metric,
-                            model_directory= model_directory,
-                            log_path= log_path
-                        ))
-
-                    # Build the output
-                    output = dict(
-                        leaderboard= leaderboard_dict,
-                        best_model_id= aml.leader.model_id,
-                        model_path= model_path,
-                        model_results= model_results,
-                        mlflow_run_id= run_id
-                    )
-
-                return output
-            ```
-
+            Cipher records results in MLflow after training when enabled. Do not start a separate MLflow run.
+            Never specify include_algos and exclude_algos together.
             Avoid these errors:
 
             - WARNING mlflow.models.model: Model logged without a signature and input example. Please set `input_example` parameter when logging the model to auto infer the model signature.
@@ -816,21 +748,31 @@ def make_h2o_ml_agent(
         recommended_steps = steps_for_prompt
         h2o_code_agent = code_prompt | llm | PythonOutputParser()
 
-        resp = h2o_code_agent.invoke(
+        prompt_values = (
             {
                 "user_instructions": state.get("user_instructions"),
                 "function_name": function_name,
-                "target_variable": state.get("target_variable"),
+                "target_variable": repr(state.get("target_variable")),
                 "recommended_steps": recommended_steps,
                 "all_datasets_summary": all_datasets_summary_str,
-                "model_directory": model_directory,
-                "log_path": log_path,
+                "model_directory": repr(model_directory),
+                "log_path": repr(log_path),
                 "enable_mlflow": enable_mlflow,
                 "mlflow_tracking_uri": mlflow_tracking_uri,
                 "mlflow_experiment_name": mlflow_experiment_name,
                 "mlflow_run_name": mlflow_run_name,
             }
         )
+        if isinstance(llm, ChatOllama):
+            settings = llm.with_structured_output(AutoMLOptions, method="json_schema").invoke(
+                "Select H2O AutoML settings. Use defaults unless the user requests an option. "
+                "nfolds=0 disables cross-validation. Do not infer or generate Python code.\n"
+                f"Request: {state.get('user_instructions') or ''}\n"
+                f"Recommended steps: {recommended_steps}"
+            )
+            resp = render_automl_function(function_name, state.get("target_variable"), model_directory or log_path, settings)
+        else:
+            resp = h2o_code_agent.invoke(prompt_values)
 
         resp = relocate_imports_inside_function(resp)
         resp = add_comments_to_top(resp, agent_name=AGENT_NAME)
@@ -965,6 +907,9 @@ def make_h2o_ml_agent(
         )
         if target_col_final:
             result["target_variable"] = target_col_final
+        trained = result.get("h2o_train_result")
+        if not result["h2o_train_error"] and (not isinstance(trained, dict) or not trained.get("best_model_id")):
+            result["h2o_train_error"] = "H2O training returned no model artifacts. Return the trained model and leaderboard."
 
         # If no error, extract leaderboard, best_model_id, and model_path
         if not result["h2o_train_error"]:
@@ -1206,6 +1151,7 @@ def make_h2o_ml_agent(
         fix_prompt = """
         You are an H2O AutoML agent. The function {function_name} currently has errors.
         Please fix it. Return only the corrected function in ```python``` format.
+        Keep the function signature {function_name}(data_raw). Configure all other values inside the function.
 
         Broken code:
         {code_snippet}

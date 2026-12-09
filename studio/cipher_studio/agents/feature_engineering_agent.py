@@ -778,6 +778,9 @@ def make_feature_engineering_agent(
             template="""
             You are a Feature Engineering Agent. Your job is to create a {function_name}() function that can be run on the data provided using the following recommended steps.
 
+            User instructions take priority over the default feature engineering steps and must be followed explicitly:
+            {user_instructions}
+
             Recommended Steps:
             {recommended_steps}
 
@@ -794,7 +797,7 @@ def make_feature_engineering_agent(
             Do NOT invent domain-specific engineered features (e.g., tenure buckets, custom ratios) unless the user requested them. Stick to generic transformations: type coercion, missing imputation, high-cardinality bucketing, one-hot encoding, boolean to int.
             Bucket high-cardinality categoricals using a frequency threshold (<5% -> "Other") before one-hot encoding.
 
-            Return Python code in ```python``` format with a single function definition, {function_name}(data_raw), including all imports inside the function. The function must:
+            Return one fenced Python block containing a complete function named {function_name}(data_raw). Place imports inside the function and avoid placeholders. Apply these defaults only where they fit the requested transformations:
             - Separate features and target (if provided), encode the target only if categorical, and reattach target to the returned DataFrame.
             - Impute missing values (simple strategies are fine).
             - One-hot encode categorical columns, with high-cardinality bucketing first.
@@ -824,6 +827,7 @@ def make_feature_engineering_agent(
             """,
             input_variables=[
                 "recommended_steps",
+                "user_instructions",
                 "target_variable",
                 "all_datasets_summary",
                 "function_name",
@@ -837,6 +841,7 @@ def make_feature_engineering_agent(
         response = feature_engineering_agent.invoke(
             {
                 "recommended_steps": steps_for_prompt,
+                "user_instructions": state.get("user_instructions") or "",
                 "target_variable": state.get("target_variable"),
                 "all_datasets_summary": all_datasets_summary_str,
                 "function_name": function_name,

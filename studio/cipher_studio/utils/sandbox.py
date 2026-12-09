@@ -306,6 +306,8 @@ def run_code_sandboxed_subprocess(
         "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
         "PYTHONWARNINGS": "ignore",
     }
+    if os.name == "nt" and "SystemRoot" in os.environ:
+        env["SystemRoot"] = os.environ["SystemRoot"]
 
     try:
         completed = subprocess.run(

@@ -20,7 +20,7 @@ try {
     & $Python -m PyInstaller --noconfirm --onedir --windowed --name Cipher --specpath build `
         --paths src --hidden-import tabulate --copy-metadata tabulate --collect-data plotly --collect-data scipy `
         --add-data "$project/cipher-ui/index.html:cipher-ui" --add-data "$project/cipher-ui/app.js:cipher-ui" `
-        --add-data "$project/cipher-ui/style.css:cipher-ui" --add-data "$project/cipher-ui/config.js:cipher-ui" `
+        --add-data "$project/cipher-ui/ocean-reflection.svg:cipher-ui" --add-data "$project/cipher-ui/style.css:cipher-ui" --add-data "$project/cipher-ui/config.js:cipher-ui" `
         --add-data "$project/data/sample_datasets:data/sample_datasets" `
         --add-data "$project/licenses:licenses" --add-data "$studioRoot/requirements.txt:studio" `
         --add-data "$studioRoot/data:studio/data" --add-data "$studioRoot/examples:studio/examples" `

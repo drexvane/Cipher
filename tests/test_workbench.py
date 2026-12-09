@@ -147,6 +147,88 @@ def test_studio_discovers_four_views_and_shares_only_the_selected_table(workbenc
         assert connection.execute("SELECT sum(amount) FROM active_table").fetchone() == (35,)
 
 
+def test_native_studio_previews_and_runs_without_an_external_dashboard(workbench, monkeypatch):
+    import sys
+    from dtp.api import studio_runtime
+
+    monkeypatch.setenv("CIPHER_ENABLE_STUDIO", "1")
+    monkeypatch.setenv("CIPHER_STUDIO_PYTHON", sys.executable)
+    workbench.post("/api/upload", files={"files": ("sales.csv", b"amount\n10\n25\n")}).raise_for_status()
+
+    def run(source, interpreter, workspace, frame, database, request, job):
+        job.checkpoint("Analyzing")
+        assert database is None
+        return {"view": request["view"], "total": int(frame["amount"].sum())}
+
+    monkeypatch.setattr(studio_runtime, "run_native", run)
+    for view in ("pipelines", "explore", "data", "sql"):
+        preview = workbench.get("/api/studio/input", params={"view": view, "use_active": True}).json()
+        assert preview["preview"]["data"] == [[10], [25]]
+        response = workbench.post("/api/jobs/studio", json={
+            "view": view, "question": "Sum amount", "use_active": True, "model": "local",
+        })
+        assert wait_for_job(workbench, response) == {"view": view, "total": 35}
+    assert len(workbench.get("/api/studio/input", params={"view": "sql"}).json()["tables"]) > 1
+
+
+def test_working_folder_lists_datasets_and_previews_files_within_the_grant(workbench, tmp_path):
+    from dtp.api.workspace_folders import grant_folder
+
+    folder = tmp_path / "Project"
+    nested = folder / "data"
+    nested.mkdir(parents=True)
+    dataset = nested / "sales.csv"
+    dataset.write_text("region,amount\nEast,10\nWest,25\n")
+    (folder / "README.md").write_text("# Project")
+    (tmp_path / "outside.txt").write_text("outside the grant")
+    assert workbench.get("/api/workspace/folder/datasets").status_code == 404
+    ticket = grant_folder(folder)
+    assert workbench.post("/api/workspace/folder", json={"ticket": ticket}).json() == {"name": "Project"}
+    assert workbench.post("/api/workspace/folder", json={"ticket": ticket}).status_code == 403
+    root = workbench.get("/api/workspace/folder/tree").json()
+    assert [(item["path"], item["type"]) for item in root["children"]] == [
+        ("folder/data", "directory"), ("folder/README.md", "file"),
+    ]
+    assert workbench.get("/api/workspace/folder/datasets").json()["datasets"] == [
+        {"name": "sales.csv", "path": "folder/data/sales.csv", "directory": "data"}
+    ]
+    assert workbench.get("/api/workspace/file", params={"path": "folder/README.md"}).json()["content"] == "# Project"
+    assert workbench.get("/api/workspace/file", params={"path": "folder/../outside.txt"}).status_code == 404
+    for _ in range(2):
+        response = workbench.post("/api/workspace/load", json={"path": "folder/data/sales.csv"})
+        assert response.status_code == 200, response.text
+    tree = workbench.get("/api/workspace/tree").json()
+    assert tree["folder_source"] == "folder/data/sales.csv"
+    assert tree["active_file"] == "data/raw/sales.csv"
+    assert list(tmp_path.glob("*/uploads/*.csv"))[0].read_bytes() == dataset.read_bytes()
+    assert len(list(tmp_path.glob("*/uploads/*.csv"))) == 1
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50001)) as other:
+        assert other.get("/api/workspace/folder/tree").status_code == 404
+
+
+def test_workspace_documents_open_in_place_and_are_included_in_backups(workbench):
+    document = io.BytesIO()
+    with ZipFile(document, "w") as archive:
+        archive.writestr("word/document.xml",
+                         '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                         '<w:body><w:p><w:r><w:t>Project brief</w:t></w:r></w:p></w:body></w:document>')
+    response = workbench.post("/api/workspace/documents", files=[
+        ("files", ("brief.docx", document.getvalue())),
+        ("files", ("image.png", b"fixture")),
+    ])
+    assert response.status_code == 201
+    assert response.json()["paths"] == ["documents/brief.docx", "documents/image.png"]
+    preview = workbench.get("/api/workspace/file", params={"path": "documents/brief.docx"}).json()
+    assert preview["content"] == "Project brief" and not preview["is_tabular"]
+    media = workbench.get("/api/workspace/document-content", params={"path": "documents/image.png"})
+    assert media.headers["content-type"] == "image/png"
+    assert media.headers["x-content-type-options"] == "nosniff"
+    backup = workbench.get("/api/workspace/backup")
+    with ZipFile(io.BytesIO(backup.content)) as archive:
+        assert archive.read("documents/brief.docx") == document.getvalue()
+    assert workbench.post("/api/workspace/load", json={"path": "documents/brief.docx"}).status_code == 422
+
+
 def test_import_review_sheet_and_type_are_used_by_later_validation(workbench):
     workbook = Workbook()
     workbook.active.append(["ignored", "price"])

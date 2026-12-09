@@ -84,6 +84,7 @@ def test_without_a_key_the_command_falls_back_to_the_stub_and_says_so(
     from dtp.agent import client as agent_client
 
     monkeypatch.setattr(agent_client, "api_key", lambda: None)
+    monkeypatch.setattr(agent_client, "is_ollama_available", lambda: False)
     code, out = run(capsys, "ask", "--versions", str(snapshot_dir),
                     "revenue by market")
     assert code == 0

@@ -45,6 +45,7 @@ def app(snapshot_dir: Path, monkeypatch):
     monkeypatch.setattr(warehouse, "VERSIONS_DIR", snapshot_dir)
     monkeypatch.setattr(versioning, "VERSIONS_DIR", snapshot_dir)
     monkeypatch.setattr(client, "api_key", lambda: None)
+    monkeypatch.setattr(client, "is_ollama_available", lambda: False)
     # `_open` and `_model` are `cache_resource`, which outlives one test.
     st.cache_resource.clear()
     st.cache_data.clear()

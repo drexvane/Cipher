@@ -1,6 +1,8 @@
 import re
 from datetime import datetime
 
+from langchain_core.messages import convert_to_messages
+
 
 def relocate_imports_inside_function(code_text):
     """
@@ -16,9 +18,11 @@ def relocate_imports_inside_function(code_text):
     str
         The modified Python code with imports relocated inside the function.
     """
-    # Match all import statements
-    import_pattern = r'^\s*(import\s+[^\n]+|from\s+\S+\s+import\s+[^\n]+)\s*$'
+    # Move only module-level imports. Imports in the function may be conditional.
+    import_pattern = r'^(import[ \t]+[^\r\n]+|from[ \t]+\S+[ \t]+import[ \t]+[^\r\n]+)[ \t]*$'
     imports = re.findall(import_pattern, code_text, re.MULTILINE)
+    if not imports:
+        return code_text
 
     # Remove imports from the top-level code
     code_without_imports = re.sub(import_pattern, '', code_text, flags=re.MULTILINE).strip()
@@ -150,13 +154,16 @@ def get_generic_summary(report_dict: dict, code_lang = "python") -> str:
 
     return "\n".join(lines)
 
+
 def remove_consecutive_duplicates(messages):
     unique_messages = []
-    prev_message = None
-
-    for msg in messages:
-        if msg.content != prev_message:
+    for msg in convert_to_messages(messages):
+        if (
+            not unique_messages
+            or msg.type == "tool"
+            or getattr(msg, "tool_calls", None)
+            or (msg.type, msg.content) != (unique_messages[-1].type, unique_messages[-1].content)
+        ):
             unique_messages.append(msg)
-        prev_message = msg.content  # Update previous message to current
 
     return unique_messages

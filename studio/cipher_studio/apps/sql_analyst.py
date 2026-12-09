@@ -5,7 +5,6 @@
 
 # Imports
 
-from openai import OpenAI
 
 import streamlit as st
 import sqlalchemy as sql
@@ -13,10 +12,11 @@ import pandas as pd
 import asyncio
 
 from langchain_community.chat_message_histories import StreamlitChatMessageHistory
-from langchain_openai import ChatOpenAI
 
-from cipher_studio.agents import SQLDatabaseAgent
+from cipher_studio.agents import DataVisualizationAgent, SQLDatabaseAgent
+from cipher_studio.multiagents import SQLDataAnalyst
 from cipher_studio.handoff import ACTIVE_DATABASE, retain_input
+from cipher_studio.provider import choose_model
 
 # * APP INPUTS ----
 
@@ -62,7 +62,7 @@ db_option = st.sidebar.selectbox(
 
 st.session_state["PATH_DB"] = DB_OPTIONS.get(db_option)
 
-sql_engine = sql.create_engine(st.session_state["PATH_DB"])
+sql_engine = sql.create_engine(st.session_state["PATH_DB"], poolclass=sql.pool.NullPool)
 
 with sql_engine.connect() as connection:
     if db_option == "Shared Cipher table":
@@ -72,43 +72,7 @@ with sql_engine.connect() as connection:
         st.caption("Tables in Northwind")
         st.write(", ".join(sql.inspect(connection).get_table_names()))
 
-# * OpenAI API Key
-
-st.sidebar.header("Enter your OpenAI API Key")
-
-st.session_state["OPENAI_API_KEY"] = st.sidebar.text_input("API Key", type="password", help="Your OpenAI API key is required for the app to function.")
-
-# Test OpenAI API Key
-if st.session_state["OPENAI_API_KEY"]:
-    # Set the API key for OpenAI
-    client = OpenAI(api_key=st.session_state["OPENAI_API_KEY"])
-
-    # Test the API key (optional)
-    try:
-        # Example: Fetch models to validate the key
-        models = client.models.list()
-        st.success("API Key is valid!")
-    except Exception as e:
-        st.error(f"Invalid API Key: {e}")
-else:
-    st.info("Please enter your OpenAI API Key to proceed.")
-    st.stop()
-
-
-# * OpenAI Model Selection
-
-model_option = st.sidebar.selectbox(
-    "Choose OpenAI model",
-    MODEL_LIST,
-    index=0
-)
-
-OPENAI_LLM = ChatOpenAI(
-    model = model_option,
-    api_key=st.session_state["OPENAI_API_KEY"]
-)
-
-llm = OPENAI_LLM
+llm = choose_model("sql_analyst", MODEL_LIST)
 
 # * STREAMLIT
 
@@ -120,6 +84,8 @@ if len(msgs.messages) == 0:
 # Initialize dataframe storage in session state
 if "dataframes" not in st.session_state:
     st.session_state.dataframes = []
+if "sql_charts" not in st.session_state:
+    st.session_state.sql_charts = {}
 
 # Function to display chat messages including Plotly charts and dataframes
 def display_chat_history():
@@ -128,11 +94,17 @@ def display_chat_history():
             if "DATAFRAME_INDEX:" in msg.content:
                 df_index = int(msg.content.split("DATAFRAME_INDEX:")[1])
                 st.dataframe(st.session_state.dataframes[df_index])
+                if df_index in st.session_state.sql_charts:
+                    st.plotly_chart(st.session_state.sql_charts[df_index])
             else:
                 st.write(msg.content)
 
 # Render current messages from StreamlitChatMessageHistory
 display_chat_history()
+
+if llm is None:
+    st.info("Choose an Ollama model or enter an OpenAI API key to use chat.")
+    st.stop()
 
 # Create the SQL Database Agent
 sql_db_agent = SQLDatabaseAgent(
@@ -142,20 +114,21 @@ sql_db_agent = SQLDatabaseAgent(
     log = False,
     bypass_recommended_steps=True,
 )
+use_charts = st.checkbox("Allow charts in answers", value=False)
+analyst = (
+    SQLDataAnalyst(llm, sql_database_agent=sql_db_agent, data_visualization_agent=DataVisualizationAgent(llm))
+    if use_charts else sql_db_agent
+)
 
 # Handle the question async
 async def handle_question(question):
-    await sql_db_agent.ainvoke_agent(
+    await analyst.ainvoke_agent(
         user_instructions=question,
     )
-    return sql_db_agent
+    return analyst
 
 
-if st.session_state["PATH_DB"] and (question := st.chat_input("Enter your question here:", key="query_input")):
-
-    if not st.session_state["OPENAI_API_KEY"]:
-        st.error("Please enter your OpenAI API Key to proceed.")
-        st.stop()
+if question := st.chat_input("Enter your question here:", key="query_input"):
 
     with st.spinner("Thinking..."):
 
@@ -165,7 +138,6 @@ if st.session_state["PATH_DB"] and (question := st.chat_input("Enter your questi
         # Run the app
         error_occured = False
         try:
-            print(st.session_state["PATH_DB"])
             result = asyncio.run(handle_question(question))
         except Exception as e:
             error_occured = True
@@ -186,7 +158,8 @@ if st.session_state["PATH_DB"] and (question := st.chat_input("Enter your questi
             sql_query = result.get_sql_query_code()
             response_df = result.get_data_sql()
 
-            if sql_query:
+            if sql_query and response_df is not None:
+                response_df = pd.DataFrame(response_df)
 
                 # Store the SQL
                 response_1 = f"### SQL Results:\n\nSQL Query:\n\n```sql\n{sql_query}\n```\n\nResult:"
@@ -194,6 +167,9 @@ if st.session_state["PATH_DB"] and (question := st.chat_input("Enter your questi
                 # Store the forecast df and keep its index
                 df_index = len(st.session_state.dataframes)
                 st.session_state.dataframes.append(response_df)
+                chart = result.get_plotly_graph() if use_charts else None
+                if chart is not None:
+                    st.session_state.sql_charts[df_index] = chart
 
                 # Store response
                 msgs.add_ai_message(response_1)
@@ -202,3 +178,9 @@ if st.session_state["PATH_DB"] and (question := st.chat_input("Enter your questi
                 # Write Results
                 st.chat_message("ai").write(response_1)
                 st.dataframe(response_df)
+                if chart is not None:
+                    st.plotly_chart(chart)
+            else:
+                message = "The SQL agent returned no result. Check the database and try a more specific question."
+                msgs.add_ai_message(message)
+                st.chat_message("ai").write(message)

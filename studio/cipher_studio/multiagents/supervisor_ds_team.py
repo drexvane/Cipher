@@ -3601,18 +3601,6 @@ Examples:
         print(
             f"  eda artifacts keys={response.get('eda_artifacts') and list(response.get('eda_artifacts').keys()) if isinstance(response.get('eda_artifacts'), dict) else None}"
         )
-        summary_text = _format_result_with_llm(
-            "eda_tools_agent",
-            response.get("eda_artifacts", {}).get("describe_dataset")
-            if isinstance(response.get("eda_artifacts"), dict)
-            else None,
-            _get_last_human(before_msgs),
-            extra_text="EDA summary.",
-        )
-        if summary_text:
-            merged["messages"].append(
-                AIMessage(content=summary_text, name="eda_tools_agent")
-            )
         eda_artifacts = response.get("eda_artifacts")
         return {
             **merged,

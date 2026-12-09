@@ -4,51 +4,24 @@
 from langchain_core.output_parsers import BaseOutputParser
 
 import re
+from textwrap import dedent
 
 # Python Parser for output standardization
 class PythonOutputParser(BaseOutputParser):
     def parse(self, text: str):
-        def extract_python_code(text):
-            python_code_match = re.search(r'```python(.*?)```', text, re.DOTALL)
-            if python_code_match:
-                python_code = python_code_match.group(1).strip()
-                return python_code
-            else:
-                python_code_match = re.search(r"python(.*?)'", text, re.DOTALL)
-                if python_code_match:
-                    python_code = python_code_match.group(1).strip()
-                    return python_code
-                else:
-                    return None
-        python_code = extract_python_code(text)
-        if python_code is not None:
-            return python_code
-        else:
-            # Assume ```sql wasn't used
-            return text
+        fences = re.findall(r"```(?:python|py)?[ \t]*\r?\n(.*?)```", text, re.IGNORECASE | re.DOTALL)
+        for block in fences:
+            code = dedent(block).strip()
+            if re.search(r"(?m)^(?:async\s+)?def\s+\w+\s*\(", code):
+                return code
+        return dedent(fences[-1] if fences else text).strip()
 
 # SQL Parser for output standardization
 class SQLOutputParser(BaseOutputParser):
     def parse(self, text: str):
-        def extract_sql_code(text):
-            sql_code_match = re.search(r'```sql(.*?)```', text, re.DOTALL)
-            sql_code_match_2 = re.search(r"SQLQuery:\s*(.*)", text)
-            if sql_code_match:
-                sql_code = sql_code_match.group(1).strip()
-                return sql_code
-            if sql_code_match_2:
-                sql_code = sql_code_match_2.group(1).strip()
-                return sql_code
-            else:
-                sql_code_match = re.search(r"sql(.*?)'", text, re.DOTALL)
-                if sql_code_match:
-                    sql_code = sql_code_match.group(1).strip()
-                    return sql_code
-                else:
-                    return None
-        sql_code = extract_sql_code(text)
-        if sql_code is not None:
-            return sql_code
-        else:
-            # Assume ```sql wasn't used
-            return text
+        answer = text.rsplit("</think>", 1)[-1].strip()
+        blocks = re.findall(r"```(?:sql)?[ \t]*\r?\n(.*?)```", answer, re.IGNORECASE | re.DOTALL)
+        for block in reversed(blocks):
+            if re.match(r"\s*(?:SELECT|WITH|--|/\*)", block, re.IGNORECASE):
+                return block.strip()
+        return re.sub(r"^SQLQuery:\s*", "", answer, flags=re.IGNORECASE)

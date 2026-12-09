@@ -147,3 +147,68 @@ def open_view(studio: Path, workspace: Path, view: str, *, dark: bool) -> str:
         finally:
             if workspace not in _workers:
                 _stop(process)
+
+
+def database_tables(database: Path) -> list[str]:
+    from contextlib import closing
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        return [row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )]
+
+
+def sample_input(studio: Path, view: str):
+    if view == "sql":
+        from contextlib import closing
+        database = (studio / "data/northwind.db").resolve()
+        tables = database_tables(database)
+        table = next((name for name in tables if name.lower() == "customers"), tables[0])
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+            frame = pd.read_sql_query('SELECT * FROM "' + table.replace('"', '""') + '"', connection)
+        return table, frame, database
+    sample = "dirty_dataset.csv" if view == "pipelines" else "bike_sales_data.csv"
+    return sample, pd.read_csv(studio / "data" / sample), None
+
+
+def run_native(studio, interpreter, workspace, frame, database, request, job):
+    import json
+    from tempfile import TemporaryDirectory
+
+    root = workspace / "studio"
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=root) as run:
+        directory = Path(run)
+        frame.to_parquet(directory / "input.parquet", index=False)
+        if database:
+            request["database"] = str(database)
+        env = {**os.environ, "PYTHONPATH": str(studio.resolve()), "PYTHONUTF8": "1",
+               "PYTHONDONTWRITEBYTECODE": "1", "CIPHER_STUDIO_IN_APP": "1"}
+        java = next((interpreter.parent.parent / "java").glob("jdk-17*/bin/java.exe"), None)
+        if java:
+            env["JAVA_HOME"] = str(java.parent.parent)
+        stage = "Running " + VIEWS[request["view"]][0]
+        job.checkpoint(stage)
+        with (directory / "agent.log").open("wb") as log:
+            process = subprocess.Popen(
+                [str(interpreter), "-m", "cipher_studio.native_worker"], cwd=run, env=env,
+                stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            try:
+                process.stdin.write(json.dumps(request).encode("utf-8"))
+                process.stdin.close()
+                deadline = monotonic() + 900
+                while process.poll() is None:
+                    job.checkpoint(stage)
+                    if monotonic() >= deadline:
+                        raise ValueError("The Studio run exceeded 15 minutes.")
+                    sleep(.25)
+            finally:
+                _stop(process)
+        output = directory / "result.json"
+        if not output.exists():
+            raise ValueError("The agent runtime stopped before returning a result. Check the Studio installation.")
+        result = json.loads(output.read_text(encoding="utf-8"))
+        if result.get("error"):
+            raise ValueError(result["error"])
+        return result

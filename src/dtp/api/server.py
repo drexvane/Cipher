@@ -29,14 +29,15 @@ from threading import Lock as ThreadLock
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from xml.etree import ElementTree
 
 import pandas as pd
 from anyio import Lock, to_thread
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 import plotly
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from .. import (
@@ -50,7 +51,7 @@ from .. import (
     warehouse,
 )
 from ..agent import Session, client, plan
-from . import studio_runtime
+from . import studio_runtime, workspace_folders
 from .storage import read_json, write_file, write_json
 from ..agent.prompts import get_follow_up_suggestions, get_starter_prompts
 
@@ -60,6 +61,12 @@ STUDIO_DIR = REPO_ROOT / "studio"
 SAMPLE_DIR = REPO_ROOT / "data" / "sample_datasets"
 SAMPLE_DATASET_PATH = SAMPLE_DIR / "cybersecurity_threat_logs.csv"
 SUPPORTED_FILES = {".csv", ".tsv", ".xlsx"}
+WORKSPACE_TEXT = {".txt", ".md", ".json", ".yml", ".yaml", ".toml", ".py", ".sql", ".log"}
+WORKSPACE_MEDIA = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg",
+                   ".jpeg": "image/jpeg", ".webp": "image/webp"}
+WORKSPACE_DOCUMENTS = WORKSPACE_TEXT | WORKSPACE_MEDIA.keys() | {".docx"}
+FOLDER_TEXT = {".ini", ".cfg", ".js", ".ts", ".jsx", ".tsx", ".css", ".html", ".ipynb"}
+DOCUMENT_LIMIT = 10 * 1024 * 1024
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 PIPELINE_HISTORY_LIMIT = 25
 PROFILE_ROW_LIMIT = 20_000
@@ -73,6 +80,8 @@ app = FastAPI(title="Cipher Analytics API", version="1.1.0")
 @dataclass
 class Workspace:
     root: Path
+    working_folder: Path | None = None
+    folder_dataset: str | None = None
     lock: Lock = field(default_factory=Lock)
     warehouse: warehouse.Warehouse | None = None
     session: Session | None = None
@@ -94,6 +103,7 @@ class Workspace:
     pipeline_runs: list[dict[str, Any]] = field(default_factory=list)
     conversation_id: str | None = None
     session_turns: list[dict[str, Any]] = field(default_factory=list)
+    chat_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     restored: bool = False
     recovery_message: str | None = None
     dataset_id: str | None = None
@@ -110,6 +120,7 @@ class Workspace:
         if stored.get("version") == 1:
             self.saved_dataset = stored.get("dataset") or {}
             self.session_turns = stored.get("turns") or []
+            self.chat_metadata = stored.get("chats") or {}
             self.preferences = stored.get("preferences") or {}
             self.analyses = stored.get("analyses") or {}
             self.import_settings = stored.get("import_settings") or {}
@@ -212,15 +223,31 @@ async def select_workspace(request: Request, call_next):
         _current.reset(token)
 
 
+def working_folder_target(path: str) -> Path:
+    if state.working_folder is None:
+        raise HTTPException(404, "Open a working folder first.")
+    try:
+        return workspace_folders.resolve_folder_path(state.working_folder, path)
+    except (OSError, ValueError):
+        raise HTTPException(404, "File or folder is unavailable in the working folder.") from None
+
+
 def workspace_file(path: str) -> Path:
-    prefixes = {"data/raw/": state.root / "uploads", "data/sample_datasets/": SAMPLE_DIR}
+    if path.startswith("folder/"):
+        target = working_folder_target(path)
+        if target.is_file():
+            return target
+        raise HTTPException(404, "Workspace file not found.")
+    prefixes = {"data/raw/": (state.root / "uploads", SUPPORTED_FILES),
+                "data/sample_datasets/": (SAMPLE_DIR, SUPPORTED_FILES),
+                "documents/": (state.root / "documents", WORKSPACE_DOCUMENTS)}
     normalized = path.replace("\\", "/")
-    for prefix, root in prefixes.items():
+    for prefix, (root, extensions) in prefixes.items():
         if normalized.startswith(prefix):
             filename = normalized.removeprefix(prefix)
             target = root / filename
             if filename and "/" not in filename and target.resolve().parent == root.resolve():
-                if target.is_file() and target.suffix.lower() in SUPPORTED_FILES:
+                if target.is_file() and target.suffix.lower() in extensions:
                     return target
     raise HTTPException(status_code=404, detail="Workspace file not found.")
 
@@ -241,7 +268,7 @@ def persist_workspace() -> None:
     if state.restored:
         state.saved_dataset = dataset_metadata()
     write_json(state.root / "workspace.json", {
-        "version": 1, "dataset": state.saved_dataset, "turns": state.session_turns,
+        "version": 1, "dataset": state.saved_dataset, "turns": state.session_turns, "chats": state.chat_metadata,
         "preferences": state.preferences, "conversation_id": state.conversation_id, "analyses": state.analyses,
         "import_settings": state.import_settings,
         "pipeline_runs": state.pipeline_runs,
@@ -286,6 +313,7 @@ def activate_dataset(prepared, paths: list[str], snapshot_id: str | None = None,
     state.active_dataset_name = paths[0].rsplit("/", 1)[-1] if len(paths) == 1 else f"{len(paths)} tables"
     state.active_snapshot_id = snapshot_id
     state.source_paths = paths
+    state.folder_dataset = None
     state.source_join = source_join
     state.source_options = options or {}
     state.row_count = sum(t.profile.n_rows for t in tables.values())
@@ -731,24 +759,115 @@ def get_status(compact: bool = False) -> dict[str, Any]:
 def get_sessions() -> dict[str, Any]:
     """Return the current process's agent activity as a compact session list."""
     initialize_default_dataset()
-    return {"sessions": state.session_turns}
+    return {"sessions": state.session_turns, "chats": state.chat_metadata}
+
+
+def chat_key(turn: dict[str, Any]) -> str:
+    return turn.get("conversation_id") or turn["id"]
+
+
+def chat_turns(chat_id: str) -> list[dict[str, Any]]:
+    return [turn for turn in state.session_turns if chat_key(turn) == chat_id]
+
+
+class ChatUpdate(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    project: str | None = Field(default=None, max_length=60)
+    section: str | None = Field(default=None, max_length=60)
+    pinned: bool | None = None
+    unread: bool | None = None
+    archived: bool | None = None
+
+
+@app.patch("/api/chats/{chat_id}")
+def update_chat(chat_id: str, payload: ChatUpdate) -> dict[str, Any]:
+    if not chat_turns(chat_id):
+        raise HTTPException(404, "Chat not found.")
+    previous = state.chat_metadata
+    updates = {key: value.strip() if isinstance(value, str) else value
+               for key, value in payload.model_dump(exclude_none=True).items()}
+    metadata = {**previous.get(chat_id, {}), **updates}
+    state.chat_metadata = {**previous, chat_id: metadata}
+    try:
+        persist_workspace()
+    except OSError:
+        state.chat_metadata = previous
+        raise
+    return metadata
+
+
+@app.post("/api/chats/{chat_id}/branch", status_code=201)
+def branch_chat(chat_id: str) -> dict[str, str]:
+    turns = chat_turns(chat_id)
+    if not turns:
+        raise HTTPException(404, "Chat not found.")
+    branch_id = uuid4().hex
+    original_turns = state.session_turns
+    original_metadata = state.chat_metadata
+    metadata = original_metadata.get(chat_id, {})
+    title = metadata.get("title") or turns[0].get("subject") or "Chat"
+    created = datetime.now(timezone.utc).isoformat()
+    branch = []
+    try:
+        for turn in turns:
+            answer_id = uuid4().hex
+            result = turn.get("result")
+            result = {**result, "id": answer_id, "conversation_id": branch_id} if result else None
+            branch.append({**turn, "id": answer_id, "conversation_id": branch_id, "time": created, "result": result})
+            if result:
+                for extension in ("csv", "md", "html", "json"):
+                    source = answer_file(turn["id"], extension)
+                    if source.is_file():
+                        write_file(answer_file(answer_id, extension), source.read_bytes())
+        state.session_turns = [*original_turns, *branch]
+        state.chat_metadata = {**original_metadata, branch_id: {
+            "title": f"{title[:111]} (branch)", "project": metadata.get("project", ""),
+            "section": metadata.get("section", ""),
+        }}
+        persist_workspace()
+    except (OSError, ValueError, HTTPException):
+        state.session_turns = original_turns
+        state.chat_metadata = original_metadata
+        for turn in branch:
+            remove_answer_files(turn["id"])
+        raise
+    return {"id": branch_id, "turn_id": branch[-1]["id"]}
+
+
+@app.delete("/api/chats/{chat_id}")
+def delete_chat(chat_id: str) -> dict[str, Any]:
+    turns = chat_turns(chat_id)
+    if turns:
+        remove_chat_turns(turns)
+    return {"ok": True, "remaining": len(state.session_turns)}
+
+
+def remove_chat_turns(turns: list[dict[str, Any]]) -> None:
+    chat_id = chat_key(turns[0])
+    ids = {turn["id"] for turn in turns}
+    previous = state.session_turns, state.chat_metadata, state.conversation_id, state.session
+    state.session_turns = [turn for turn in state.session_turns if turn["id"] not in ids]
+    if not chat_turns(chat_id):
+        state.chat_metadata = {key: value for key, value in state.chat_metadata.items() if key != chat_id}
+        if state.conversation_id == chat_id:
+            state.conversation_id = None
+            state.session = None
+    try:
+        persist_workspace()
+    except OSError:
+        state.session_turns, state.chat_metadata, state.conversation_id, state.session = previous
+        raise
+    state.conversations.pop(chat_id, None)
+    for answer_id in ids:
+        remove_answer_files(answer_id)
 
 
 @app.delete("/api/sessions/{session_id}")
 def delete_session_endpoint(session_id: str) -> dict[str, Any]:
     """Delete a single session turn by ID."""
-    previous = state.session_turns
-    remaining = [turn for turn in previous if turn["id"] != session_id]
-    if len(remaining) != len(state.session_turns):
-        state.session_turns = remaining
-        deleted = next(turn for turn in previous if turn["id"] == session_id)
-        conversation = deleted["conversation_id"]
-        state.conversations.pop(conversation, None)
-        if state.conversation_id == conversation and not any(turn["conversation_id"] == conversation for turn in remaining):
-            state.conversation_id = None
-            state.session = None
-        persist_workspace()
-        remove_answer_files(session_id)
+    turn = next((turn for turn in state.session_turns if turn["id"] == session_id), None)
+    if turn is not None:
+        remove_chat_turns([turn])
     return {"ok": True, "remaining": len(state.session_turns)}
 
 
@@ -826,12 +945,15 @@ def get_workspace_tree() -> dict[str, Any]:
     for label, prefix, directory in (
         ("Sample datasets", "data/sample_datasets", SAMPLE_DIR),
         ("Uploads", "data/raw", state.root / "uploads"),
+        ("Documents", "documents", state.root / "documents"),
     ):
         files = []
         if directory.is_dir():
             for target in sorted(directory.iterdir()):
                 path = f"{prefix}/{target.name}"
-                if not target.is_file() or target.suffix.lower() not in SUPPORTED_FILES:
+                extensions = WORKSPACE_DOCUMENTS if prefix == "documents" else SUPPORTED_FILES
+                if (not target.is_file() or target.resolve().parent != directory.resolve()
+                        or target.suffix.lower() not in extensions):
                     continue
                 active = path in state.source_paths
                 size = target.stat().st_size
@@ -843,13 +965,100 @@ def get_workspace_tree() -> dict[str, Any]:
                        "status": "neutral", "children": files})
     tree = [{"name": "Cipher", "path": ".", "type": "directory",
              "status": "neutral", "children": groups}]
+    folder = state.working_folder
+    folder_name = (folder.name or folder.anchor) if folder else None
+    if folder_name:
+        tree.insert(0, {"name": folder_name, "path": "folder", "type": "directory"})
 
     return {
         "workspace_root": ".",
+        "working_folder": folder_name,
+        "folder_source": state.folder_dataset,
         "active_file": state.active_file_path,
         "validation_status": state.validation_status,
         "tree": tree,
     }
+
+
+class FolderSelection(BaseModel):
+    ticket: str = Field(min_length=32, max_length=64)
+
+
+@app.post("/api/workspace/folder")
+def select_working_folder(selection: FolderSelection):
+    if os.environ.get("CIPHER_WORKSPACE_USERS"):
+        raise HTTPException(403, "Open local folders in Cipher for Windows.")
+    folder = workspace_folders.use_folder_grant(selection.ticket)
+    if folder is None:
+        raise HTTPException(403, "Choose the working folder using the Windows folder picker.")
+    state.working_folder = folder
+    state.folder_dataset = None
+    return {"name": folder.name or folder.anchor}
+
+
+@app.get("/api/workspace/folder/tree")
+def get_working_folder_tree(path: str = "folder"):
+    directory = working_folder_target(path)
+    if not directory.is_dir():
+        raise HTTPException(404, "Folder not found.")
+    try:
+        return {"children": workspace_folders.folder_nodes(state.working_folder, directory)}
+    except OSError as exc:
+        raise HTTPException(403, "Cipher could not read this folder.") from exc
+
+
+@app.get("/api/workspace/folder/datasets")
+def get_working_folder_datasets():
+    root = working_folder_target("folder")
+    paths = workspace_folders.datasets_in_folder(root, SUPPORTED_FILES)
+    return {"datasets": [{"name": Path(path).name, "path": "folder/" + path,
+                          "directory": Path(path).parent.as_posix()} for path in paths]}
+
+
+@app.post("/api/workspace/documents", status_code=201)
+def add_workspace_documents(files: list[UploadFile] = File(...)):
+    documents = state.root / "documents"
+    documents.mkdir(parents=True, exist_ok=True)
+    pending = {}
+    remaining = MAX_UPLOAD_BYTES
+    names = {path.name.casefold() for path in documents.iterdir()}
+    for file in files:
+        name = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        if not member_allowed(f"documents/{name}"):
+            raise HTTPException(422, "Choose a supported document, image, or source file.")
+        data = file.file.read(DOCUMENT_LIMIT + 1)
+        if len(data) > DOCUMENT_LIMIT:
+            raise HTTPException(413, "Each document must be 10 MB or smaller.")
+        remaining -= len(data)
+        if remaining < 0:
+            raise HTTPException(413, "Documents must total 50 MB or less per upload.")
+        if name.casefold() in names:
+            name = f"{Path(name).stem}-{uuid4().hex[:8]}{Path(name).suffix}"
+        names.add(name.casefold())
+        pending[name] = data
+    for name, data in pending.items():
+        (documents / name).write_bytes(data)
+    return {"paths": [f"documents/{name}" for name in pending]}
+
+
+@app.get("/api/workspace/document-content")
+def workspace_document_content(path: str):
+    target = workspace_file(path)
+    media = WORKSPACE_MEDIA.get(target.suffix.lower())
+    if not media or target.stat().st_size > DOCUMENT_LIMIT:
+        raise HTTPException(404, "An inline preview is unavailable for this file.")
+    return FileResponse(target, media_type=media, headers={"X-Content-Type-Options": "nosniff"})
+
+
+def docx_text(target: Path) -> str:
+    with ZipFile(target) as archive, archive.open("word/document.xml") as document:
+        markup = document.read(DOCUMENT_LIMIT + 1)
+    if len(markup) > DOCUMENT_LIMIT or b"<!DOCTYPE" in markup:
+        raise ValueError("The Word document is too large or uses unsupported XML.")
+    root = ElementTree.fromstring(markup)
+    namespace = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    return "\n".join("".join(t.text or "" for t in p.findall(".//w:t", namespace))
+                     for p in root.findall(".//w:p", namespace))
 
 
 @app.get("/api/workspace/file")
@@ -885,8 +1094,13 @@ def get_workspace_file(path: str = Query(..., description="Repo-relative file pa
                 "lines_count": len(lines),
                 "is_tabular": True,
             }
-        elif ext in [".json", ".yml", ".yaml", ".md", ".py", ".txt", ".sql", ".toml"]:
-            content = target_path.read_text(encoding="utf-8", errors="replace")
+        elif ext in WORKSPACE_TEXT or ext == ".docx" or (
+            path.startswith("folder/") and (ext in FOLDER_TEXT or target_path.name in {"Dockerfile", "Makefile"})
+        ):
+            try:
+                content = docx_text(target_path) if ext == ".docx" else target_path.read_text(encoding="utf-8", errors="replace")
+            except (BadZipFile, KeyError, ValueError, ElementTree.ParseError) as exc:
+                raise HTTPException(422, "This Word document could not be opened.") from exc
             lines = content.splitlines()
             return {
                 "path": path,
@@ -894,7 +1108,7 @@ def get_workspace_file(path: str = Query(..., description="Repo-relative file pa
                 "extension": ext,
                 "size": size,
                 "size_formatted": format_size(size),
-                "content": content,
+                "content": content[:200000],
                 "lines_count": len(lines),
                 "is_tabular": False,
             }
@@ -908,8 +1122,11 @@ def get_workspace_file(path: str = Query(..., description="Repo-relative file pa
                 "content": f"[Binary file: {target_path.name}]",
                 "lines_count": 1,
                 "is_tabular": ext in SUPPORTED_FILES,
+                "media_type": WORKSPACE_MEDIA.get(ext),
             }
-    except Exception as exc:
+    except HTTPException:
+        raise
+    except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Failed to read file: {exc}") from exc
 
 
@@ -917,13 +1134,49 @@ def get_workspace_file(path: str = Query(..., description="Repo-relative file pa
 def load_workspace_dataset(payload: LoadWorkspaceRequest) -> dict[str, Any]:
     """Load a dataset from the workspace into active DuckDB Warehouse."""
     target = workspace_file(payload.path)
+    if target.suffix.lower() not in SUPPORTED_FILES:
+        raise HTTPException(422, "Choose a CSV, TSV, or XLSX dataset.")
     try:
+        if payload.path.startswith("folder/"):
+            return load_folder_dataset(payload.path, target)
         options = {target.name: state.import_settings[target.name]} if target.name in state.import_settings else {}
         prepared = prepare_dataset([(target.read_bytes(), target.name)], options)
         activate_dataset(prepared, [payload.path], options=options)
         persist_workspace()
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return dataset_response()
+
+
+def load_folder_dataset(path: str, target: Path) -> dict[str, Any]:
+    with target.open("rb") as handle:
+        content = handle.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "Datasets must be 50 MB or smaller.")
+    if not member_allowed(f"uploads/{target.name}"):
+        raise HTTPException(422, "This dataset filename cannot be imported.")
+    uploads = state.root / "uploads"
+    fingerprint = hashlib.sha256(content).hexdigest()[:16]
+    name = target.name
+    cached = uploads / name
+
+    def matches_copy(file: Path) -> bool:
+        return (file.is_file() and not workspace_folders.linked(file)
+                and file.stat().st_size == len(content) and file.read_bytes() == content)
+
+    if cached.exists() and not matches_copy(cached):
+        name = f"{target.stem[:210]}-{fingerprint}{target.suffix}"
+        cached = uploads / name
+    if cached.exists():
+        if not matches_copy(cached):
+            raise HTTPException(409, "An imported copy already uses this filename.")
+        prepared = prepare_dataset([(content, target.name)])
+        activate_dataset(prepared, [f"data/raw/{name}"])
+        persist_workspace()
+    else:
+        prepared = prepare_dataset([(content, target.name)])
+        save_import([(content, name)], prepared=prepared)
+    state.folder_dataset = path
     return dataset_response()
 
 
@@ -992,6 +1245,54 @@ def studio_status() -> dict[str, Any]:
             for key, (name, _, description) in studio_runtime.VIEWS.items()
         ],
     }
+
+
+class StudioRunRequest(BaseModel):
+    view: Literal["pipelines", "explore", "data", "sql"]
+    use_active: bool = False
+    charts: bool = False
+    question: str = Field(min_length=1, max_length=4000)
+    model: str = Field(min_length=1, max_length=128)
+    provider: Literal["Ollama", "OpenAI", "NVIDIA"] = "Ollama"
+    key: str | None = Field(default=None, max_length=512)
+
+
+def studio_input(view: str, use_active: bool):
+    if use_active:
+        initialize_default_dataset()
+        if state.warehouse is None:
+            raise HTTPException(409, "Select a dataset in Datasets first.")
+        table = warehouse._ident(state.active_table_name)
+        return state.active_table_name, state.warehouse.sql(f"SELECT * FROM {table}"), None
+    return studio_runtime.sample_input(STUDIO_DIR, view)
+
+
+@app.get("/api/studio/input")
+def preview_studio_input(view: Literal["pipelines", "explore", "data", "sql"], use_active: bool = False):
+    name, frame, database = studio_input(view, use_active)
+    return {"name": name, "rows": len(frame), "columns": list(frame.columns),
+            "fields": [{"name": str(col), "type": str(frame[col].dtype), "missing": int(frame[col].isna().sum())} for col in frame],
+            "missing": int(frame.isna().sum().sum()), "tables": studio_runtime.database_tables(database) if database else ["active_table"],
+            "preview": json.loads(frame.head(8).to_json(orient="split", index=False, date_format="iso"))}
+
+
+@app.post("/api/jobs/studio", status_code=202)
+async def native_studio_run(payload: StudioRunRequest):
+    if not studio_runtime.enabled():
+        raise HTTPException(403, "Agent runs require a local Cipher desktop workspace.")
+    interpreter = studio_runtime.python_for(STUDIO_DIR)
+    if not interpreter:
+        raise HTTPException(409, "Run Install-Studio.ps1 from the Cipher folder to install the agents.")
+    if not payload.question.strip() or not payload.model.strip():
+        raise HTTPException(422, "Enter a model name and a question.")
+    key_variable = {"OpenAI": "OPENAI_API_KEY", "NVIDIA": "NVIDIA_API_KEY"}.get(payload.provider)
+    if key_variable and not (payload.key or os.environ.get(key_variable)):
+        raise HTTPException(422, f"Enter a {payload.provider} API key.")
+    _, frame, database = studio_input(payload.view, payload.use_active)
+    root = state.root
+    def prepare(job):
+        return studio_runtime.run_native(STUDIO_DIR, interpreter, root, frame, database, payload.model_dump(), job)
+    return start_job(prepare, lambda job, result: result)
 
 
 @app.post("/api/studio/open")
@@ -1378,7 +1679,7 @@ def start_job(prepare, commit):
         finally:
             if job.staging:
                 shutil.rmtree(job.staging, ignore_errors=True)
-            if prepared and prepared[0] is not ws.warehouse:
+            if isinstance(prepared, tuple) and prepared and prepared[0] is not ws.warehouse:
                 try:
                     prepared[0].close()
                 except Exception:
@@ -1589,6 +1890,8 @@ def member_allowed(name: str) -> bool:
         return True
     if len(parts) == 2 and parts[0] == "uploads":
         return Path(parts[1]).suffix.lower() in SUPPORTED_FILES
+    if len(parts) == 2 and parts[0] == "documents":
+        return Path(parts[1]).suffix.lower() in WORKSPACE_DOCUMENTS
     if len(parts) == 2 and parts[0] == "answers":
         return bool(re.fullmatch(r"[a-f0-9]{32}\.(csv|md|html|json)", parts[1]))
     return (len(parts) == 3 and parts[0] == "snapshots"
@@ -1598,7 +1901,7 @@ def member_allowed(name: str) -> bool:
 
 def workspace_inventory():
     root = state.root
-    for group in ("uploads", "snapshots", "answers"):
+    for group in ("uploads", "snapshots", "answers", "documents"):
         base = root / group
         if not base.is_dir():
             continue
@@ -1712,7 +2015,7 @@ def restore_workspace(backup: UploadFile = File(...)):
         journal = read_json(candidate / "workspace.json")
         if (journal.get("version") != 1 or not isinstance(journal.get("turns"), list)
             or not all(isinstance(journal.get(key, {}), dict)
-                       for key in ("dataset", "preferences", "analyses", "import_settings"))
+                       for key in ("dataset", "preferences", "analyses", "import_settings", "chats"))
             or not isinstance(journal.get("pipeline_runs", []), list)
             or not all(isinstance(run, dict) and isinstance(run.get("id"), str)
                        for run in journal.get("pipeline_runs", []))
@@ -2024,6 +2327,7 @@ def reset_session() -> dict[str, bool]:
     state.conversation_id = None
     state.conversations.clear()
     state.session_turns = []
+    state.chat_metadata = {}
     persist_workspace()
     for turn in previous:
         remove_answer_files(turn["id"])
@@ -2085,6 +2389,6 @@ def index() -> FileResponse:
 def frontend_asset(filename: str) -> FileResponse:
     if filename == "plotly.min.js":
         return FileResponse(Path(plotly.__file__).resolve().parent / "package_data" / filename)
-    if filename not in {"app.js", "style.css", "config.js", "index.html"}:
+    if filename not in {"app.js", "style.css", "ocean-reflection.svg", "config.js", "index.html"}:
         raise HTTPException(status_code=404, detail="File not found.")
     return FileResponse(WEB_DIR / filename)

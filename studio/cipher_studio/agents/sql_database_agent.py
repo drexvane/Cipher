@@ -732,9 +732,7 @@ def {function_name}(connection):
 
     # Create a connection if needed
     is_engine = isinstance(connection, sql.engine.base.Engine)
-    sql_query = '''
-    {sql_query_code}
-    '''.strip()
+    sql_query = {sql_query_code!r}
     if is_engine:
         with connection.connect() as conn:
             return pd.read_sql(sql_query, conn)

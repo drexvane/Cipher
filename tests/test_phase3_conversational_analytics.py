@@ -104,6 +104,7 @@ def test_apptest_multi_turn_experience(snapshot_dir: Path, monkeypatch):
     monkeypatch.setattr(warehouse, "VERSIONS_DIR", snapshot_dir)
     monkeypatch.setattr(versioning, "VERSIONS_DIR", snapshot_dir)
     monkeypatch.setattr(client, "api_key", lambda: None)
+    monkeypatch.setattr(client, "is_ollama_available", lambda: False)
 
     st.cache_resource.clear()
     st.cache_data.clear()

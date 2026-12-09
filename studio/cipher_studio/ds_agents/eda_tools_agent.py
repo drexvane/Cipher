@@ -66,6 +66,7 @@ class EDAToolsAgent(BaseAgent):
         invoke_react_agent_kwargs: Optional[Dict] = {},
         checkpointer: Optional[Checkpointer] = None,
         log_tool_calls: bool = True,
+        allow_dtale: bool = True,
     ):
         self._params = {
             "model": model,
@@ -73,6 +74,7 @@ class EDAToolsAgent(BaseAgent):
             "invoke_react_agent_kwargs": invoke_react_agent_kwargs,
             "checkpointer": checkpointer,
             "log_tool_calls": log_tool_calls,
+            "allow_dtale": allow_dtale,
         }
         self._compiled_graph = self._make_compiled_graph()
         self.response = None
@@ -290,6 +292,7 @@ def make_eda_tools_agent(
     invoke_react_agent_kwargs: Optional[Dict] = {},
     checkpointer: Optional[Checkpointer] = None,
     log_tool_calls: bool = True,
+    allow_dtale: bool = True,
 ):
     """
     Creates an Exploratory Data Analyst Agent that can interact with EDA tools.
@@ -319,11 +322,16 @@ def make_eda_tools_agent(
         tool_calls: list
 
     # Build the React subgraph once so it shows in .show(xray=1)
+    react_options = {
+        "prompt": "Use the provided tools to analyze the dataset. The tools already receive the dataset from Cipher. "
+        "Supply only the arguments in the tool schema. Summarize the results after the tool runs.",
+        **(create_react_agent_kwargs or {}),
+    }
     react_agent = create_react_agent(
         model,
-        tools=EDA_TOOLS,
+        tools=EDA_TOOLS if allow_dtale else [tool for tool in EDA_TOOLS if tool is not generate_dtale_report],
         state_schema=GraphState,
-        **create_react_agent_kwargs,
+        **react_options,
         checkpointer=checkpointer,
     )
 

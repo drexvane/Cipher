@@ -90,6 +90,48 @@ def test_api_sessions_endpoint_tracks_and_reset_turns():
     assert client.get("/api/sessions").json()["sessions"] == []
 
 
+def test_chat_metadata_and_independent_branch_survive_workspace_reload():
+    from dtp.api import server
+
+    first = client.post("/api/ask", json={"question": "total failed logins by department"}).json()
+    chat = first["conversation_id"]
+    second = client.post("/api/ask", json={"question": "total failed logins by user id", "conversation_id": chat}).json()
+    assert first["ok"] and second["ok"]
+    metadata = {"title": " Access review ", "pinned": True, "unread": True,
+                "archived": True, "project": "Security", "section": "Reports"}
+    assert client.patch(f"/api/chats/{chat}", json=metadata).json() == {**metadata, "title": "Access review"}
+    assert client.patch(f"/api/chats/{chat}", json={"title": "x" * 121}).status_code == 422
+
+    fork = client.post(f"/api/chats/{chat}/branch")
+    assert fork.status_code == 201
+    branch_id = fork.json()["id"]
+    assert branch_id != chat
+    workspace = server._workspaces.pop(client.cookies.get(server.COOKIE))
+    workspace.warehouse.close()
+    saved = client.get("/api/sessions").json()
+    assert saved["chats"][chat]["archived"] is True
+    assert saved["chats"][branch_id] == {"title": "Access review (branch)", "project": "Security", "section": "Reports"}
+    branched = [turn for turn in saved["sessions"] if turn["conversation_id"] == branch_id]
+    assert [turn["question"] for turn in branched] == [first["question"], second["question"]]
+    assert all(turn["result"]["id"] == turn["id"] and turn["result"]["conversation_id"] == branch_id for turn in branched)
+    assert all(turn["id"] not in {first["id"], second["id"]} for turn in branched)
+    export = "/api/export/markdown?answer_id="
+    branch_export = client.get(export + branched[0]["id"])
+    assert branch_export.status_code == 200
+    assert branch_export.content == client.get(export + first["id"]).content
+
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50001)) as another_workspace:
+        assert another_workspace.patch(f"/api/chats/{chat}", json={"archived": False}).status_code == 404
+    assert client.delete(f"/api/chats/{chat}").json() == {"ok": True, "remaining": 2}
+    assert client.get(export + first["id"]).status_code == 404
+    assert not (workspace.root / "answers" / f"{first['id']}.md").exists()
+    assert client.get(export + branched[0]["id"]).status_code == 200
+    assert client.delete(f"/api/chats/{chat}").json()["remaining"] == 2
+    assert chat not in client.get("/api/sessions").json()["chats"]
+    assert client.post("/api/reset").status_code == 200
+    assert client.get("/api/sessions").json() == {"sessions": [], "chats": {}}
+
+
 def test_api_upload_csv_dataset_persists_to_workspace():
     assert EDUCATION_CSV.exists()
     with open(EDUCATION_CSV, "rb") as f:
@@ -140,7 +182,7 @@ def test_api_workspace_tree_and_text_file_preview():
     assert tree[0]["path"] == "."
     assert tree[0]["children"]
     root_children = tree[0]["children"]
-    assert {entry["name"] for entry in root_children} == {"Sample datasets", "Uploads"}
+    assert {entry["name"] for entry in root_children} == {"Sample datasets", "Uploads", "Documents"}
     path = "data/sample_datasets/ecommerce_orders.csv"
     file_response = client.get("/api/workspace/file", params={"path": path})
     assert file_response.status_code == 200

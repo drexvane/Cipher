@@ -8,7 +8,7 @@ import plotly
 ROOT = Path(__file__).resolve().parents[1]
 DESTINATION = ROOT / "dist" / "web"
 DESTINATION.mkdir(parents=True, exist_ok=True)
-for name in ("index.html", "app.js", "style.css", "config.js"):
+for name in ("index.html", "app.js", "style.css", "ocean-reflection.svg", "config.js"):
     copyfile(ROOT / "cipher-ui" / name, DESTINATION / name)
 copyfile(Path(plotly.__file__).parent / "package_data" / "plotly.min.js",
          DESTINATION / "plotly.min.js")
