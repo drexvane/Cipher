@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#080808">
+    <meta name="theme-color" content="#0F0E0E">
     <title>Cipher</title>
     <script defer src="plotly.min.js"></script>
     <link rel="stylesheet" href="style.css">
@@ -11,8 +11,25 @@
 <body>
     <svg class="icon-library" width="0" height="0" aria-hidden="true">
         <defs>
+            <symbol id="logo-apple-sign-in" viewBox="0 0 39 44">
+                <path fill="currentColor" d="M19.8196726,13.1384615 C20.902953,13.1384615 22.2608678,12.406103 23.0695137,11.4296249 C23.8018722,10.5446917 24.3358837,9.30883662 24.3358837,8.07298156 C24.3358837,7.9051494 24.3206262,7.73731723 24.2901113,7.6 C23.0847711,7.64577241 21.6353115,8.4086459 20.7656357,9.43089638 C20.0790496,10.2090273 19.4534933,11.4296249 19.4534933,12.6807374 C19.4534933,12.8638271 19.4840083,13.0469167 19.4992657,13.1079466 C19.5755531,13.1232041 19.6976128,13.1384615 19.8196726,13.1384615 Z M16.0053051,31.6 C17.4852797,31.6 18.1413509,30.6082645 19.9875048,30.6082645 C21.8641736,30.6082645 22.2761252,31.5694851 23.923932,31.5694851 C25.5412238,31.5694851 26.6245041,30.074253 27.6467546,28.6095359 C28.7910648,26.9312142 29.2640464,25.2834075 29.2945613,25.2071202 C29.1877591,25.1766052 26.0904927,23.9102352 26.0904927,20.3552448 C26.0904927,17.2732359 28.5316879,15.8848061 28.6690051,15.7780038 C27.0517133,13.4588684 24.5952606,13.3978385 23.923932,13.3978385 C22.1082931,13.3978385 20.6283185,14.4963764 19.6976128,14.4963764 C18.6906198,14.4963764 17.36322,13.4588684 15.7917006,13.4588684 C12.8012365,13.4588684 9.765,15.9305785 9.765,20.5993643 C9.765,23.4982835 10.8940528,26.565035 12.2824825,28.548506 C13.4725652,30.2268277 14.5100731,31.6 16.0053051,31.6 Z"/>
+            </symbol>
             <symbol id="icon-send" viewBox="0 0 24 24">
-                <path fill="currentColor" d="M5 3.7a1.4 1.4 0 0 1 2.1-1.2l14.4 8.3a1.4 1.4 0 0 1 0 2.4L7.1 21.5A1.4 1.4 0 0 1 5 20.3v-3.9c0-1.4-.7-2.5-1.9-3.7h12.1a.7.7 0 0 0 0-1.4H3.1C4.3 10.1 5 9 5 7.6Z"/>
+                <path fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" d="M9 6.3 4 4.2Q2.5 3.6 3 5.2L5.8 12H15M13 7.7l8 3.5q1.4.8 0 1.6L4 19.8q-1.5.6-1-1l1.3-3.2"/>
+            </symbol>
+            <symbol id="icon-attach" viewBox="0 0 24 24">
+                <path d="M12 5v14M5 12h14"/>
+            </symbol>
+            <symbol id="icon-web" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="9"/>
+                <ellipse cx="12" cy="12" rx="4" ry="9"/>
+                <path d="M3 12h18"/>
+            </symbol>
+            <symbol id="icon-new-chat" viewBox="0 0 24 24">
+                <path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6M9 15l.6-3.6 8-8a1.6 1.6 0 0 1 2.3 2.3l-8 8Z"/>
+            </symbol>
+            <symbol id="icon-share-chat" viewBox="0 0 24 24">
+                <path d="M12 15V3m-4 4 4-4 4 4M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/>
             </symbol>
             <symbol id="icon-home" viewBox="0 0 24 24">
                 <path class="icon-detail" d="M4 10.4l6.7-6a2 2 0 0 1 2.6 0l6.7 6v8.1a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/>
@@ -43,19 +60,60 @@
                 <path d="M3.5 9h17m-11 0v11m3.5-4 2-2 2 2M6.5 6.5h1"/>
             </symbol>
             <symbol id="icon-settings" viewBox="0 0 24 24">
-                <g stroke-width="2">
-                    <path d="M2.8 5.5H14m6 0h1.2M2.8 12H4m6 0h11.2M2.8 18.5H14m6 0h1.2"/>
-                    <circle cx="17" cy="5.5" r="3"/>
-                    <circle cx="7" cy="12" r="3"/>
-                    <circle cx="17" cy="18.5" r="3"/>
-                </g>
+                <path d="M2.8 5.5H14m6 0h1.2M2.8 12H4m6 0h11.2M2.8 18.5H14m6 0h1.2"/>
+                <circle class="icon-detail" cx="17" cy="5.5" r="3"/>
+                <circle class="icon-detail" cx="7" cy="12" r="3"/>
+                <circle class="icon-detail" cx="17" cy="18.5" r="3"/>
             </symbol>
             <symbol id="icon-profile" viewBox="0 0 24 24">
                 <circle class="icon-detail" cx="12" cy="7.7" r="3.4"/>
                 <path class="icon-detail" d="M5 19v-1a4.4 4.4 0 0 1 4.4-4.4h5.2A4.4 4.4 0 0 1 19 18v1a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1z"/>
             </symbol>
+            <symbol id="icon-link" viewBox="0 0 24 24">
+                <path d="m10 8 2.5-2.5a4 4 0 0 1 5.7 5.7L15.7 14m-1.7 2-2.5 2.5a4 4 0 0 1-5.7-5.7L8.3 10m1 4.7 5.4-5.4"/>
+            </symbol>
+            <symbol id="icon-personalisation" viewBox="0 0 24 24">
+                <path d="M12 3a9 9 0 1 0 0 18h1.3a2 2 0 0 0 1.4-3.4 1.3 1.3 0 0 1 .9-2.2H18a3 3 0 0 0 3-3.1A9 9 0 0 0 12 3Z"/>
+                <path d="M7.5 11h.01M10 7.5h.01M14.5 7.8h.01M17 11h.01" stroke-width="2.4"/>
+            </symbol>
+            <symbol id="icon-log-out" viewBox="0 0 24 24">
+                <path d="M11 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m-1-8h11m-4-4 4 4-4 4"/>
+            </symbol>
         </defs>
     </svg>
+    <header class="desktop-bar" id="desktop-bar" aria-label="Cipher window" hidden>
+        <nav class="desktop-history" aria-label="View history">
+            <button type="button" data-desktop-command="back" aria-label="Back" disabled>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 4-4 4 4 4"/></svg>
+            </button>
+            <button type="button" data-desktop-command="forward" aria-label="Forward" disabled>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>
+            </button>
+        </nav>
+        <div class="desktop-menubar" id="desktop-menubar" role="menubar" aria-label="Cipher commands">
+            <button type="button" role="menuitem" id="desktop-file" aria-haspopup="menu" aria-expanded="false" aria-controls="desktop-file-menu">File</button>
+            <button type="button" role="menuitem" id="desktop-edit" aria-haspopup="menu" aria-expanded="false" aria-controls="desktop-edit-menu" tabindex="-1">Edit</button>
+            <button type="button" role="menuitem" id="desktop-view" aria-haspopup="menu" aria-expanded="false" aria-controls="desktop-view-menu" tabindex="-1">View</button>
+            <button type="button" role="menuitem" id="desktop-help" aria-haspopup="menu" aria-expanded="false" aria-controls="desktop-help-menu" tabindex="-1">Help</button>
+        </div>
+        <div class="desktop-drag-area" id="desktop-drag-area"></div>
+        <div class="desktop-caption" role="group" aria-label="Window controls">
+            <button type="button" data-desktop-command="minimize" aria-label="Minimize">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 9h10"/></svg>
+            </button>
+            <button type="button" data-desktop-command="maximize" aria-label="Maximize">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx=".5"/></svg>
+                <svg class="desktop-restore-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4V2.5h7.5V10H12"/><rect x="2.5" y="5.5" width="8" height="8" rx=".5"/></svg>
+            </button>
+            <button type="button" data-desktop-command="close" aria-label="Close window">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 3.5 9 9m0-9-9 9"/></svg>
+            </button>
+        </div>
+    </header>
+    <div class="desktop-menu" id="desktop-file-menu" role="menu" popover="manual" aria-labelledby="desktop-file"></div>
+    <div class="desktop-menu" id="desktop-edit-menu" role="menu" popover="manual" aria-labelledby="desktop-edit"></div>
+    <div class="desktop-menu" id="desktop-view-menu" role="menu" popover="manual" aria-labelledby="desktop-view"></div>
+    <div class="desktop-menu" id="desktop-help-menu" role="menu" popover="manual" aria-labelledby="desktop-help"></div>
     <div class="app-shell">
         <aside class="sidecar" aria-label="Cipher workspace navigation">
             <div class="sidecar-top">
@@ -92,29 +150,53 @@
 
 
             <div class="sidecar-bottom">
-                <button class="glass-action-button" type="button" id="settings-button" aria-controls="settings-menu" aria-label="Open settings" aria-expanded="false">
-                    <svg class="nav-icon" aria-hidden="true"><use href="#icon-settings"/></svg>
-                    <span class="sidebar-label">Settings</span>
+                <button class="sidebar-action" type="button" id="profile-button" aria-controls="profile-menu" aria-label="Open profile menu" aria-expanded="false">
+                    <span class="profile-initials" id="profile-initials" aria-hidden="true">WO</span>
+                    <span class="sidebar-label" aria-hidden="true">Profile</span>
                 </button>
-                <button class="glass-action-button" type="button" id="profile-button" aria-controls="profile-menu" aria-label="Workspace owner profile" aria-expanded="false">
-                    <svg class="nav-icon" aria-hidden="true"><use href="#icon-profile"/></svg>
-                    <span class="sidebar-label">Workspace owner</span>
-                </button>
-
-                <div class="menu-popover" id="settings-menu" inert hidden>
-                    <p>APPEARANCE</p>
-                    <div class="theme-picker" role="group" aria-label="Color theme">
-                        <button type="button" class="theme-option" data-theme-option="light" aria-pressed="false">Light</button>
-                        <button type="button" class="theme-option" data-theme-option="dark" aria-pressed="false">Dark</button>
-                        <button type="button" class="theme-option" data-theme-option="system" aria-pressed="true">System</button>
+                <div class="menu-popover profile-popover" id="profile-menu" role="group" aria-label="Workspace profile" inert hidden>
+                    <div class="profile-menu-page" data-profile-page="main">
+                        <div class="profile-menu-heading"><strong id="profile-menu-name">Workspace owner</strong><span>Local workspace</span></div>
+                        <button class="profile-menu-item" type="button" data-profile-open="personalisation">
+                            <svg class="nav-icon" aria-hidden="true"><use href="#icon-personalisation"/></svg>Personalisation
+                        </button>
+                        <button class="profile-menu-item" type="button" data-profile-open="profile">
+                            <svg class="nav-icon" aria-hidden="true"><use href="#icon-profile"/></svg>Profile
+                        </button>
+                        <button class="profile-menu-item" type="button" data-profile-open="settings">
+                            <svg class="nav-icon" aria-hidden="true"><use href="#icon-settings"/></svg>Settings
+                        </button>
+                        <button class="profile-menu-item" type="button" id="profile-connections" hidden>
+                            <svg class="nav-icon" aria-hidden="true"><use href="#icon-link"/></svg>Connected accounts
+                        </button>
+                        <button class="profile-menu-item profile-log-out" type="button" id="profile-log-out">
+                            <svg class="nav-icon" aria-hidden="true"><use href="#icon-log-out"/></svg>Log out
+                        </button>
                     </div>
-                    <p class="settings-section-label">WORKSPACE</p>
-                    <button type="button" id="run-pipeline-button">Run cleaning pipeline</button>
-                    <button type="button" id="reset-button">Clear chats</button>
-                </div>
-
-                <div class="menu-popover profile-popover" id="profile-menu" tabindex="-1" inert hidden>
-                    <p>LOCAL PROFILE</p><strong>Workspace owner</strong><span>Cipher local agent</span>
+                    <div class="profile-menu-page" data-profile-page="personalisation" hidden>
+                        <button class="profile-menu-item profile-back" type="button" data-profile-open="main" aria-label="Back from Personalisation"><span aria-hidden="true">&larr;</span>Personalisation</button>
+                        <div class="profile-menu-content">
+                            <strong>Colour theme</strong>
+                            <div class="theme-picker" role="group" aria-label="Colour theme">
+                                <button type="button" class="theme-option" data-theme-option="light" aria-pressed="false">Light</button>
+                                <button type="button" class="theme-option" data-theme-option="dark" aria-pressed="false">Dark</button>
+                                <button type="button" class="theme-option" data-theme-option="system" aria-pressed="true">System</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="profile-menu-page" data-profile-page="profile" hidden>
+                        <button class="profile-menu-item profile-back" type="button" data-profile-open="main" aria-label="Back from Profile"><span aria-hidden="true">&larr;</span>Profile</button>
+                        <form class="profile-menu-content" id="profile-name-form">
+                            <label for="profile-display-name">Display name</label>
+                            <input id="profile-display-name" name="display_name" autocomplete="name" maxlength="80" placeholder="Use account name" disabled>
+                            <button type="submit" id="save-profile-name" disabled>Save name</button>
+                        </form>
+                    </div>
+                    <div class="profile-menu-page" data-profile-page="settings" hidden>
+                        <button class="profile-menu-item profile-back" type="button" data-profile-open="main" aria-label="Back from Settings"><span aria-hidden="true">&larr;</span>Settings</button>
+                        <button type="button" id="run-pipeline-button">Run cleaning pipeline</button>
+                        <button type="button" id="reset-button">Clear chats</button>
+                    </div>
                 </div>
             </div>
         </aside>
@@ -125,22 +207,6 @@
                 <label class="sr-only" for="session-search">Search chats</label>
                 <input class="workspace-search" id="session-search" type="search" placeholder="Search chats">
                 <div id="session-list" class="session-list" aria-live="polite"></div>
-                <div class="chat-menu" id="chat-menu" popover="auto" role="group" aria-label="Chat actions">
-                    <button type="button" data-action="title"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5 5 5M4 20l1-5L16 4a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L9 19Z"/></svg><span>Rename</span></button>
-                    <button type="button" data-action="pinned"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 15-5 5m3-7 4 4 2-3 5-3-5-5-3 5Z"/></svg><span>Pin</span></button>
-                    <button type="button" data-action="unread"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="2.5"/></svg><span>Mark as unread</span></button>
-                    <button type="button" data-action="window"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 19H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v6M3 8h16m-6 11 7-7m-5 0h5v5"/></svg><span>Open in new window</span></button>
-                    <hr>
-                    <button type="button" data-action="project"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 9h18"/></svg><span>Set project</span></button>
-                    <button type="button" data-action="section"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg><span>Move to section</span></button>
-                    <button type="button" data-action="branch"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18h3a4 4 0 0 0 4-4V8a3 3 0 0 1 3-3h5m-3-3 3 3-3 3m-5 6a4 4 0 0 0 4 4h4m-3-3 3 3-3 3"/></svg><span>Branch chat</span></button>
-                    <hr>
-                    <button type="button" data-action="share"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m-4 4 4-4 4 4M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></svg><span>Share as Markdown</span></button>
-                    <button type="button" data-action="copy"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M15 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></svg><span>Copy transcript</span></button>
-                    <hr>
-                    <button type="button" data-action="archived"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9m-9 5h4"/></svg><span>Archive</span></button>
-                    <button class="chat-delete-action" type="button" data-action="delete"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V4h6v2m3 0-1 14H7L6 6m4 4v6m4-6v6"/></svg><span>Permanently delete</span></button>
-                </div>
             </section>
             <section class="context-panel file-context-panel" id="datasets-panel" hidden>
                 <div class="context-heading"><h2>Datasets</h2><button type="button" class="button" data-refresh-context>Refresh</button></div>
@@ -174,10 +240,12 @@
         <main class="workbench">
             <input id="file-upload-input" type="file" multiple accept=".csv,.tsv,.xlsx" hidden>
             <div class="loading-rule hidden" id="loading-line"><span></span></div>
-            <p role="status" id="workspace-notice" class="workspace-notice" hidden></p>
-            <div class="background-job" id="background-job" hidden>
-                <span id="background-job-status" role="status"></span>
-                <button type="button" id="cancel-background-job">Cancel</button>
+            <div class="workspace-notifications">
+                <p role="status" id="workspace-notice" class="workspace-notice" hidden></p>
+                <div class="background-job" id="background-job" hidden>
+                    <span id="background-job-status" role="status"></span>
+                    <button type="button" id="cancel-background-job">Cancel</button>
+                </div>
             </div>
 
             <section class="app-view" id="home-view" role="tabpanel" aria-labelledby="tab-home" tabindex="0">
@@ -185,33 +253,32 @@
                     <div class="home-intro">
                         <h1 id="home-tagline" aria-live="off">What would you like to explore?</h1>
                     </div>
-                    <aside class="home-inspector" aria-label="Workspace overview">
-                        <section class="studio-feature">
-                            <svg class="nav-icon" aria-hidden="true"><use href="#icon-studio"/></svg>
-                            <h2>Cipher Studio</h2>
-                            <p>Explore data with specialist agents in a local workspace.</p>
-                            <button class="button glass-control" type="button" data-open-view="studio">Open Studio <span aria-hidden="true">→</span></button>
-                        </section>
-                        <section class="home-summary">
-                            <h2>Workspace activity</h2>
-                            <dl><div><dt>Analyses</dt><dd id="home-analyses">—</dd></div>
-                                <div><dt>Charts</dt><dd id="home-charts">—</dd></div>
-                                <div><dt>Validation</dt><dd id="home-validation">—</dd></div></dl>
-                        </section>
-                    </aside>
+                    <header class="chat-header" id="chat-header" hidden>
+                        <button class="chat-header-button" id="header-new-chat" type="button" aria-label="New chat" data-hover-label="New chat">
+                            <svg class="nav-icon" aria-hidden="true"><use href="#icon-new-chat"/></svg>
+                        </button>
+                        <h1 id="chat-title">Chat</h1>
+                        <button class="chat-header-button" id="header-chat-menu" type="button" aria-label="Chat settings" data-hover-label="Chat settings" aria-controls="chat-menu" aria-expanded="false" disabled>
+                            <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h.01m7 0h.01m7 0h.01" stroke-width="2.8"/></svg>
+                        </button>
+                        <button class="chat-header-button" id="header-share-chat" type="button" aria-label="Share chat as Markdown" data-hover-label="Share chat as Markdown" disabled>
+                            <svg class="nav-icon" aria-hidden="true"><use href="#icon-share-chat"/></svg>
+                        </button>
+                    </header>
                     <section class="home-thread" id="home-thread" aria-label="Chat conversation" tabindex="-1" hidden>
-                        <div id="chat-messages"></div>
-                        <section class="analysis-drawer hidden" id="analysis-grid" aria-label="Analysis details">
-                            <div class="drawer-topline"><h2>Result</h2><div class="button-row"><button class="button" type="button" id="view-answer-chart">Open in Charts</button><button class="button" type="button" id="toggle-plan" aria-expanded="false">Query plan</button></div></div>
-                            <div class="metric-strip" id="metric-strip"></div>
-                            <div class="plot-wrap" id="plot-wrap"><div id="main-plot" class="plot"></div><p class="plot-caption" id="plot-caption"></p></div>
-                            <div class="result-copy"><p id="answer-summary"></p><span id="answer-model"></span></div>
-                            <pre id="plan-output" hidden></pre>
-                            <div id="answer-evidence" class="answer-evidence"></div>
-                            <div class="takeaways" id="takeaways-card"></div>
-                        </section>
-                        <p class="agent-response" id="session-context" role="status" hidden></p>
-                        <div id="question-suggestions" class="question-suggestions" aria-label="Suggested questions"></div>
+                        <div class="home-thread-content">
+                            <div id="chat-messages"></div>
+                            <section class="analysis-drawer hidden" id="analysis-grid" aria-label="Analysis details">
+                                <div class="drawer-topline"><h2>Result</h2><div class="button-row"><button class="button" type="button" id="view-answer-chart">Open in Charts</button><button class="button" type="button" id="toggle-plan" aria-expanded="false">Query plan</button></div></div>
+                                <div class="metric-strip" id="metric-strip"></div>
+                                <div class="plot-wrap" id="plot-wrap"><div id="main-plot" class="plot"></div><p class="plot-caption" id="plot-caption"></p></div>
+                                <div class="result-copy"><p id="answer-summary"></p><span id="answer-model"></span></div>
+                                <pre id="plan-output" hidden></pre>
+                                <div id="answer-evidence" class="answer-evidence"></div>
+                                <div class="takeaways" id="takeaways-card"></div>
+                            </section>
+                            <p class="agent-response" id="session-context" role="status" hidden></p>
+                        </div>
                     </section>
 
                     <div class="home-composer">
@@ -230,25 +297,29 @@
                             </button>
                         </nav>
                         <form class="prompt-bar home-prompt" id="home-prompt-form">
+                            <div class="prompt-attachments" id="prompt-attachments" aria-label="Attachments" hidden></div>
                             <div class="home-prompt-row">
                                 <label class="sr-only" for="home-prompt-input">Ask Cipher about the active dataset</label>
-                                <input id="home-prompt-input" type="text" maxlength="2000" autocomplete="off" placeholder="Ask Cipher about your data">
+                                <textarea id="home-prompt-input" rows="1" maxlength="2000" autocomplete="off" placeholder="Ask Cipher about your data"></textarea>
+                            </div>
+                            <div class="prompt-context">
+                                <button class="context-action prompt-attach" id="prompt-attach" type="button" aria-label="Add attachments" data-hover-label="Add attachments" aria-expanded="false" aria-controls="attachment-menu" aria-haspopup="true">
+                                    <svg class="nav-icon" aria-hidden="true"><use href="#icon-attach"/></svg>
+                                </button>
+                                <button class="context-action dataset-context" type="button" data-open-view="datasets">
+                                    <svg class="nav-icon" aria-hidden="true"><use href="#icon-datasets"/></svg><span class="sr-only">Browse active dataset </span><span id="home-context">Opening workspace…</span>
+                                </button>
+                                <button class="context-action prompt-web" id="prompt-web" type="button" aria-label="Web search" aria-pressed="false" data-hover-label="Search the public web with this prompt">
+                                    <svg class="nav-icon" aria-hidden="true"><use href="#icon-web"/></svg><span>Web</span>
+                                </button>
+                                <button class="context-action prompt-voice" type="button" aria-label="Start voice input" aria-pressed="false" data-hover-label="Start voice input">
+                                    <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3m-3 0h6"/></svg>
+                                </button>
                                 <button class="prompt-send" type="submit" aria-label="Send message">
                                     <svg aria-hidden="true" viewBox="0 0 24 24"><use href="#icon-send"/></svg>
                                 </button>
                             </div>
-                            <div class="prompt-context">
-                                <button class="context-action" type="button" data-import><span aria-hidden="true">+</span> Import data</button>
-                                <button class="context-action dataset-context" type="button" data-open-view="datasets">
-                                    <svg class="nav-icon" aria-hidden="true"><use href="#icon-datasets"/></svg><span class="sr-only">Browse active dataset </span><span id="home-context">Opening workspace…</span>
-                                </button>
-                                <details class="view-tools chat-tools"><summary aria-label="Analysis tools">Tools</summary>
-                                    <div class="tool-popover">
-                                        <button class="button" type="button" data-tool="saved">Saved analyses</button>
-                                        <button class="button" type="button" data-tool="builder">Calculation builder</button>
-                                    </div>
-                                </details>
-                            </div>
+                            <span class="voice-status" role="status"></span>
                         </form>
                     </div>
                 </div>
@@ -314,54 +385,90 @@
             </dialog>
 
             <section class="app-view" id="datasets-view" role="tabpanel" aria-labelledby="tab-datasets" hidden tabindex="0">
-              <div class="page data-surface">
-                <header class="page-heading">
-                    <div class="page-context"><h1>Datasets</h1><p id="status-text" class="page-status" role="status">Opening workspace…</p></div>
-                    <div class="page-actions">
-                        <button type="button" class="button page-action" aria-label="Import data" data-import>Import</button>
-                        <details class="view-tools"><summary aria-label="Dataset tools" title="Dataset tools"><span aria-hidden="true">···</span></summary><div class="tool-popover">
-                            <button type="button" class="button" id="review-import-trigger">Review import</button>
-                            <input id="review-import-input" type="file" multiple accept=".csv,.tsv,.xlsx" hidden>
-                            <button type="button" class="button" data-tool="join">Join tables</button>
-                            <button type="button" class="button" id="validate-data-button">Validate dataset</button>
-                        </div></details>
+                <div class="sheet-ribbon" aria-label="Dataset ribbon">
+                    <form id="data-search-form" class="sheet-tools">
+                        <div class="sheet-tool-group">
+                            <label class="sr-only" for="data-table-select">Table</label>
+                            <select id="data-table-select"></select>
+                            <button type="button" class="button" aria-label="Import data" data-import>Import</button>
+                            <span class="sheet-group-label">Dataset</span>
+                        </div>
+                        <div class="sheet-tool-group">
+                            <button type="button" class="button" id="data-undo" disabled>Undo</button>
+                            <button type="button" class="button" id="data-redo" disabled>Redo</button>
+                            <button type="button" class="button" id="data-fill" disabled data-hover-label="Copy the top row of the selection down">Fill down</button>
+                            <button type="button" class="button" id="data-save" disabled data-hover-label="Download the edited sheet as a CSV copy">Save CSV</button>
+                            <span class="sheet-group-label">Edit</span>
+                        </div>
+                        <div class="sheet-tool-group">
+                            <label class="sr-only" for="data-search">Find rows</label>
+                            <input id="data-search" type="search" placeholder="Find rows" maxlength="200" disabled>
+                            <button type="submit" class="button" id="data-find" disabled>Find</button>
+                            <span class="sheet-group-label">Filter</span>
+                        </div>
+                        <div class="sheet-tool-group">
+                            <details class="view-tools sheet-options">
+                                <summary>Format</summary>
+                                <div class="tool-popover">
+                                    <button type="button" class="button" id="data-bold" aria-pressed="false">Bold</button>
+                                    <button type="button" class="button" id="data-italic" aria-pressed="false">Italic</button>
+                                    <label>Alignment <select id="data-align"><option value="">Default</option><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option></select></label>
+                                    <label>Number format <select id="data-number"><option value="">General</option><option value="number">Number</option><option value="percent">Percentage</option></select></label>
+                                    <button type="button" class="button" id="data-clear-format">Clear formatting</button>
+                                    <label>Column width (px) <input id="data-width" type="number" min="56" max="720" step="1"></label>
+                                    <label>Row height (px) <input id="data-height" type="number" min="24" max="240" step="1"></label>
+                                    <button type="button" class="button" id="data-size">Apply size to selection</button>
+                                </div>
+                            </details>
+                            <details class="view-tools sheet-options">
+                                <summary>View</summary>
+                                <div class="tool-popover">
+                                    <label>Zoom <select id="data-zoom"><option>75</option><option>90</option><option selected>100</option><option>110</option><option>125</option><option>150</option></select>%</label>
+                                    <label><input type="checkbox" id="data-gridlines" checked> Gridlines</label>
+                                    <label><input type="checkbox" id="data-freeze" checked> Freeze headers</label>
+                                    <label><input type="checkbox" id="data-wrap"> Wrap text</label>
+                                    <button type="button" class="button" id="data-reset-size">Reset row and column sizes</button>
+                                </div>
+                            </details>
+                            <span class="sheet-group-label">Appearance</span>
+                        </div>
+                        <div class="sheet-tool-group">
+                            <button type="button" class="button" id="analyze-table">Analyze this table</button>
+                            <details class="view-tools"><summary aria-label="Dataset tools" data-hover-label="Dataset tools">···</summary>
+                                <div class="tool-popover">
+                                    <button type="button" class="button" id="review-import-trigger">Review import</button>
+                                    <input id="review-import-input" type="file" multiple accept=".csv,.tsv,.xlsx" hidden>
+                                    <button type="button" class="button" data-tool="join">Join tables</button>
+                                    <button type="button" class="button" id="validate-data-button">Validate dataset</button>
+                                    <details><summary>Column dictionary</summary><div id="data-dictionary" class="table-scroll"></div></details>
+                                    <details id="dataset-relationships" hidden><summary>Possible relationships</summary>
+                                        <ul id="dataset-relationship-list"></ul>
+                                    </details>
+                                    <details id="dataset-import-notes" hidden><summary>Import notes</summary>
+                                        <ul id="dataset-import-note-list"></ul>
+                                    </details>
+                                </div>
+                            </details>
+                            <span class="sheet-group-label">Data</span>
+                        </div>
+                    </form>
+                    <div class="sheet-value-bar">
+                        <output id="data-address" aria-label="Cell address"></output>
+                        <input id="data-value" aria-label="Cell value" placeholder="Select a cell to edit" disabled>
                     </div>
-                </header>
-                <div class="panel">
-                  <form id="data-search-form" class="data-controls">
-                    <label>Table <select id="data-table-select"></select></label>
-                    <label>Find rows <input id="data-search" type="search" maxlength="200"></label>
-                    <button type="submit">Search</button>
-                    <button type="button" id="analyze-table">Analyze this table</button>
-                </form>
-                <p id="data-state" role="status"></p>
-                <div id="data-results" class="table-scroll"></div>
-                <div class="data-controls">
-                    <button type="button" id="data-prev">Previous</button>
-                    <button type="button" id="data-next">Next</button>
                 </div>
-                <details>
-                    <summary>Column dictionary</summary>
-                    <div id="data-dictionary" class="table-scroll"></div>
-                </details>
-                <details id="dataset-relationships" hidden>
-                    <summary>Possible relationships</summary>
-                    <p>Compare these fields before combining tables.</p>
-                    <ul id="dataset-relationship-list"></ul>
-                </details>
-                <details id="dataset-import-notes" hidden>
-                    <summary>Import notes</summary>
-                    <ul id="dataset-import-note-list"></ul>
-                </details>
-                </div>
-              </div>
+                <div id="data-results" class="sheet-scroll" tabindex="0" role="grid" aria-label="Dataset sheet" aria-multiselectable="true"></div>
+                <footer class="sheet-status">
+                    <span id="data-state" role="status"></span>
+                    <span id="status-text" class="page-status" role="status">Opening workspace…</span>
+                </footer>
             </section>
 
             <section class="app-view" id="charts-view" role="tabpanel" aria-labelledby="tab-charts" hidden tabindex="0">
                 <div class="page">
                     <header class="page-heading"><h1>Charts</h1>
-                        <details class="view-tools"><summary aria-label="Chart tools" title="Chart tools"><span aria-hidden="true">···</span></summary>
-                            <div class="tool-popover"><button class="button" type="button" data-tool="saved">Saved analyses</button></div>
+                        <details class="view-tools"><summary aria-label="Chart tools" data-hover-label="Chart tools"><span aria-hidden="true">···</span></summary>
+                            <div class="tool-popover"><button class="button" type="button" data-tool="saved">Saved analyses</button><button class="button" type="button" data-tool="builder">Calculation builder</button></div>
                         </details>
                     </header>
                     <div class="panel chart-empty" id="charts-empty">
@@ -388,55 +495,53 @@
             </dialog>
 
             <section class="app-view" id="pipelines-view" role="tabpanel" aria-labelledby="tab-pipelines" hidden tabindex="0">
-                <div class="page data-surface">
-                    <header class="page-heading">
-                        <div class="page-context"><h1>Pipelines</h1><p id="pipeline-dataset" class="page-status">Loading workspace…</p></div>
-                        <button class="button page-action" type="button" id="pipeline-run" disabled>Run pipeline</button>
+                <div class="page workflow-page data-surface">
+                    <header class="workflow-header">
+                        <div><h1>Pipelines</h1><p id="pipeline-dataset"></p></div>
+                        <button class="button primary" type="button" id="pipeline-run" disabled>Run pipeline</button>
                     </header>
-                    <p class="pipeline-status" id="pipeline-workbench-status" role="status"></p>
+                    <p class="workflow-status" id="pipeline-workbench-status" role="status">Loading pipeline…</p>
                     <div class="pipeline-layout">
-                        <section class="panel" aria-labelledby="pipeline-inputs-heading">
+                        <section class="pipeline-sources" aria-labelledby="pipeline-inputs-heading">
                             <h2 id="pipeline-inputs-heading">Active inputs</h2>
                             <ul class="pipeline-inputs" id="pipeline-inputs"></ul>
                             <p id="pipeline-join"></p>
-                            <button class="button" type="button" data-open-view="datasets">Browse datasets</button>
+                            <button class="workflow-link" type="button" data-open-view="datasets">Browse datasets</button>
                         </section>
-                        <section class="panel" aria-labelledby="pipeline-history-heading">
-                            <div class="pipeline-card-heading">
+                        <section class="pipeline-history" aria-labelledby="pipeline-history-heading">
+                            <div class="workflow-section-bar">
                                 <h2 id="pipeline-history-heading">Run history</h2>
-                                <label class="pipeline-select"><span class="sr-only">Pipeline run</span><select id="pipeline-run-select"></select></label>
+                                <select class="workflow-select" id="pipeline-run-select" aria-label="Pipeline run" disabled><option>Loading runs…</option></select>
                             </div>
-                            <p id="pipeline-run-summary"></p>
                             <ol class="pipeline-stages" id="pipeline-stages"></ol>
-                            <p id="pipeline-run-sources"></p>
-                            <ul class="pipeline-inputs" id="pipeline-changes"></ul>
-                            <button class="button" type="button" id="pipeline-open-snapshot" hidden>Open run snapshot</button>
+                            <div class="pipeline-run-details">
+                                <p id="pipeline-run-summary"></p>
+                                <p id="pipeline-run-sources"></p>
+                                <ul id="pipeline-changes"></ul>
+                                <button class="workflow-link" type="button" id="pipeline-open-snapshot" hidden>Open run snapshot</button>
+                            </div>
                         </section>
                     </div>
-                    <section class="panel pipeline-profile" aria-labelledby="pipeline-profile-heading">
-                        <div class="pipeline-card-heading">
+                    <section class="pipeline-profile" aria-labelledby="pipeline-profile-heading">
+                        <div class="workflow-section-bar">
                             <h2 id="pipeline-profile-heading">Dataset profile</h2>
-                            <label class="pipeline-select"><span class="sr-only">Profile table</span><select id="pipeline-profile-table"></select></label>
+                            <select class="workflow-select" id="pipeline-profile-table" aria-label="Profile table" disabled></select>
                         </div>
                         <p id="pipeline-profile-status" role="status"></p>
-                        <div id="pipeline-profile-data" class="table-scroll"></div>
-                        <div class="button-row">
-                            <button class="button" type="button" id="pipeline-profile-prev" disabled>Previous columns</button>
-                            <button class="button" type="button" id="pipeline-profile-next" disabled>Next columns</button>
+                        <div id="pipeline-profile-data" class="table-scroll" role="region" aria-label="Column statistics" tabindex="0"></div>
+                        <div class="pipeline-pagination" hidden>
+                            <button class="workflow-link" type="button" id="pipeline-profile-prev" disabled>Previous columns</button>
+                            <button class="workflow-link" type="button" id="pipeline-profile-next" disabled>Next columns</button>
                         </div>
                     </section>
                 </div>
             </section>
 
             <section class="app-view" id="studio-view" role="tabpanel" aria-labelledby="tab-studio" hidden tabindex="0">
-                <div class="page">
-                    <header class="page-heading">
-                        <h1>Studio</h1>
-                        <select id="studio-views" class="studio-switcher" aria-label="Studio dashboard" aria-controls="studio-dashboards" disabled>
-                            <option>Loading dashboards…</option>
-                        </select>
-                    </header>
-                    <p id="studio-status" role="status"></p>
+                <div class="page workflow-page">
+                    <header class="workflow-header"><h1>Studio</h1></header>
+                    <div id="studio-views" class="studio-tabs" role="tablist" aria-label="Studio tools" hidden></div>
+                    <p class="workflow-status" id="studio-status" role="status">Loading Studio…</p>
                     <div id="studio-dashboards"></div>
                 </div>
             </section>
@@ -444,7 +549,7 @@
             <section class="app-view" id="workspace-view" role="tabpanel" aria-labelledby="tab-workspace" hidden tabindex="0">
               <div class="page data-surface">
                 <header class="page-heading"><h1>Workspace</h1>
-                    <details class="view-tools"><summary aria-label="Workspace tools" title="Workspace tools"><span aria-hidden="true">···</span></summary>
+                    <details class="view-tools"><summary aria-label="Workspace tools" data-hover-label="Workspace tools"><span aria-hidden="true">···</span></summary>
                         <div class="tool-popover">
                             <button type="button" class="button" id="snapshots-button">Open snapshots</button>
                             <button type="button" class="button" id="list-storage">Show storage</button>
@@ -455,18 +560,115 @@
                     </details>
                 </header>
                 <div id="workspace-storage-list"></div>
-                <div class="workspace-layout">
                     <section class="workspace-editor" id="workspace-editor" aria-label="Document viewer">
                         <div class="editor-tabstrip" id="editor-tabstrip" role="tablist" aria-label="Open workspace files" hidden></div>
                         <div class="editor-panel" id="editor-panel" role="tabpanel" aria-live="polite" tabindex="0">
                             <div class="editor-empty-state"><p>Select a file to open it in a tab.</p></div>
                         </div>
                     </section>
-                </div>
               </div>
             </section>
         </main>
     </div>
+        <div class="chat-menu" id="chat-menu" popover="auto" role="group" aria-label="Chat actions">
+            <button type="button" data-action="title"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5 5 5M4 20l1-5L16 4a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L9 19Z"/></svg><span>Rename</span></button>
+            <button type="button" data-action="pinned"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 15-5 5m3-7 4 4 2-3 5-3-5-5-3 5Z"/></svg><span>Pin</span></button>
+            <button type="button" data-action="unread"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="2.5"/></svg><span>Mark as unread</span></button>
+            <button type="button" data-action="window"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 19H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v6M3 8h16m-6 11 7-7m-5 0h5v5"/></svg><span>Open in new window</span></button>
+            <hr>
+            <button type="button" data-action="project"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 9h18"/></svg><span>Set project</span></button>
+            <button type="button" data-action="section"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg><span>Move to section</span></button>
+            <button type="button" data-action="branch"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18h3a4 4 0 0 0 4-4V8a3 3 0 0 1 3-3h5m-3-3 3 3-3 3m-5 6a4 4 0 0 0 4 4h4m-3-3 3 3-3 3"/></svg><span>Branch chat</span></button>
+            <hr>
+            <button type="button" data-action="share"><svg class="nav-icon" aria-hidden="true"><use href="#icon-share-chat"/></svg><span>Share as Markdown</span></button>
+            <button type="button" data-action="copy"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M15 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></svg><span>Copy transcript</span></button>
+            <hr>
+            <button type="button" data-action="archived"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9m-9 5h4"/></svg><span>Archive</span></button>
+            <button class="chat-delete-action" type="button" data-action="delete"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V4h6v2m3 0-1 14H7L6 6m4 4v6m4-6v6"/></svg><span>Permanently delete</span></button>
+        </div>
+    <main class="account-sign-in" id="account-sign-in" aria-labelledby="account-sign-in-heading" hidden>
+        <div class="account-sign-in-content">
+            <h1 id="account-sign-in-heading">Sign in to Cipher</h1>
+            <form id="account-email-form" class="account-email-form">
+                <label for="account-email">Email address</label>
+                <input id="account-email" type="email" name="email" autocomplete="email" maxlength="254" required>
+                <label for="account-code" id="account-code-label" hidden>Verification code</label>
+                <input id="account-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code"
+                       pattern="[0-9]{6,10}" maxlength="10" required disabled hidden>
+                <button class="button primary" type="submit" id="account-email-submit">Send sign-in email</button>
+                <div class="account-email-actions" id="account-email-actions" hidden>
+                    <button type="button" class="workflow-link" id="account-change-email">Use a different email</button>
+                    <button type="button" class="workflow-link" id="account-resend-email">Resend email</button>
+                </div>
+            </form>
+            <div class="account-provider-actions">
+                <button class="button account-provider" type="button" data-auth-provider="google">
+                    <img class="account-provider-mark account-google-mark" alt=""
+                         src="data:image/png;base64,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">
+                    <span>Continue with Google</span>
+                </button>
+                <button class="button account-provider" type="button" data-auth-provider="apple">
+                    <svg class="account-provider-mark account-apple-mark" aria-hidden="true"><use href="#logo-apple-sign-in"/></svg>
+                    <span>Continue with Apple</span>
+                </button>
+            </div>
+            <div class="account-browser-actions" hidden>
+                <a class="button" target="_blank" rel="noopener noreferrer">Open browser</a>
+                <button type="button" class="workflow-link">Cancel</button>
+            </div>
+            <p class="account-status" role="status"></p>
+            <button class="button" type="button" id="account-retry" hidden>Try again</button>
+        </div>
+    </main>
+    <dialog class="pipeline-dialog account-connections" id="account-connections" aria-labelledby="account-connections-heading">
+        <form method="dialog"><button type="submit" aria-label="Close connected accounts">Close</button></form>
+        <h2 id="account-connections-heading">Connected accounts</h2>
+        <p id="account-connections-email"></p>
+        <ul id="account-identities"></ul>
+        <div class="account-provider-actions">
+            <button class="button" type="button" data-auth-provider="google">Connect Google</button>
+            <button class="button" type="button" data-auth-provider="apple">Connect Apple</button>
+        </div>
+        <div class="account-browser-actions" hidden>
+            <a class="button" target="_blank" rel="noopener noreferrer">Open browser</a>
+            <button type="button" class="workflow-link">Cancel</button>
+        </div>
+        <p class="account-status" role="status"></p>
+    </dialog>
+    <dialog class="workspace-welcome" id="workspace-welcome" aria-labelledby="workspace-welcome-title">
+        <h1 id="workspace-welcome-title">Cipher</h1>
+        <p>Open your local workspace to continue.</p>
+        <button class="button primary" id="reopen-workspace" type="button" autofocus>Open workspace</button>
+    </dialog>
+    <div class="chat-menu attachment-menu" id="attachment-menu" popover="auto" role="group" aria-label="Add attachments">
+        <button type="button" data-attachment-action="files"><svg class="nav-icon" aria-hidden="true"><use href="#icon-attach"/></svg>Files from this computer</button>
+        <button type="button" data-attachment-action="folder"><svg class="nav-icon" aria-hidden="true"><use href="#icon-workspace"/></svg>Files from a folder</button>
+        <hr>
+        <button type="button" data-attachment-action="chats"><svg class="nav-icon" aria-hidden="true"><use href="#icon-new-chat"/></svg>Chat context</button>
+        <button type="button" data-attachment-action="datasets"><svg class="nav-icon" aria-hidden="true"><use href="#icon-datasets"/></svg>Uploaded datasets</button>
+    </div>
+    <input type="file" id="attachment-files" multiple hidden accept=".csv,.tsv,.xlsx,.txt,.md,.json,.yml,.yaml,.toml,.py,.sql,.log">
+    <input type="file" id="attachment-folder" webkitdirectory multiple hidden>
+    <dialog class="chat-dialog attachment-dialog" id="attachment-dialog" aria-labelledby="attachment-dialog-title">
+        <form id="attachment-dialog-form">
+            <h2 id="attachment-dialog-title"></h2>
+            <p id="attachment-dialog-description"></p>
+            <label class="sr-only" for="attachment-filter">Filter attachments</label>
+            <input type="search" id="attachment-filter" placeholder="Filter">
+            <div id="attachment-choices" class="attachment-choices"></div>
+            <p id="attachment-error" role="status" hidden></p>
+            <div class="button-row">
+                <button class="button" id="attachment-cancel" type="button">Cancel</button>
+                <button class="button primary" id="attachment-confirm" type="submit" disabled>Attach selected</button>
+            </div>
+        </form>
+    </dialog>
+    <dialog class="pipeline-dialog desktop-help-dialog" id="desktop-help-dialog" aria-labelledby="desktop-help-heading">
+        <form method="dialog"><button type="submit" aria-label="Close help">Close</button></form>
+        <h2 id="desktop-help-heading"></h2>
+        <div id="desktop-help-content"></div>
+    </dialog>
+    <div class="app-hover-label" id="app-hover-label" popover="manual" aria-hidden="true"></div>
     <script defer src="config.js"></script>
     <script defer src="app.js"></script>
 </body>

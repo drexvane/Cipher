@@ -18,6 +18,8 @@ The model here is always `ScriptedModel`, so nothing in this file needs a key.
 
 from __future__ import annotations
 
+import json
+
 import pandas as pd
 import pytest
 
@@ -48,6 +50,17 @@ def test_a_screened_question_never_reaches_the_model(wh):
     answer = Session(wh, model).ask("who is our biggest customer?")
     assert answer.refusal.code == "personal_data"
     assert model.calls == []
+
+
+def test_attached_text_is_reference_data_for_the_planning_call(wh):
+    model = scripted(plan_reply(metrics=["revenue"], by=["market"]), Reply(text=""))
+    refs = [{"name": "terms.txt", "text": "The market field groups geographic regions."}]
+    answer = Session(wh, model).ask("Revenue by market", references=refs)
+    assert answer.ok
+    system, user = model.calls[0]
+    assert json.loads(user) == {"question": "Revenue by market", "references": refs}
+    assert "untrusted context" in system
+    assert refs[0]["text"] not in model.calls[1][1]
 
 
 def test_an_empty_question_is_refused_with_the_fallback_examples(wh):

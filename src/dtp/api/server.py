@@ -51,7 +51,7 @@ from .. import (
     warehouse,
 )
 from ..agent import Session, client, plan
-from . import studio_runtime, workspace_folders
+from . import account_auth, studio_runtime, web_search, workspace_folders
 from .storage import read_json, write_file, write_json
 from ..agent.prompts import get_follow_up_suggestions, get_starter_prompts
 
@@ -75,6 +75,7 @@ COOKIE = "cipher_workspace"
 log = logging.getLogger(__name__)
 
 app = FastAPI(title="Cipher Analytics API", version="1.1.0")
+app.include_router(account_auth.router)
 
 
 @dataclass
@@ -165,7 +166,33 @@ def authenticated_user(request: Request, users: dict[str, str]) -> str | None:
 @app.middleware("http")
 async def select_workspace(request: Request, call_next):
     users_json = os.environ.get("CIPHER_WORKSPACE_USERS")
-    if users_json:
+    try:
+        managed = account_auth.configured_auth()
+    except ValueError:
+        return JSONResponse({"detail": "Cipher account sign-in is misconfigured."}, status_code=503)
+    path = request.url.path
+    if managed:
+        if (str(request.base_url).rstrip("/") != managed.origin or
+                request.client is None or request.client.host != "127.0.0.1"):
+            return JSONResponse({"detail": "Cipher requires its configured local address."}, status_code=403)
+        request.state.account_auth = managed
+    if managed and path.startswith("/api/auth/"):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    if managed:
+        if not path.startswith("/api/"):
+            return await call_next(request)
+        try:
+            session = await managed.session(request)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        if session is None:
+            return JSONResponse({"detail": "Sign in to open your workspace."}, status_code=401)
+        request.state.username = account_auth.account_details(session.user)["name"]
+        workspace_id = managed.workspace_id(session)
+        new_cookie = False
+    elif users_json:
         if request.url.scheme != "https":
             return JSONResponse({"detail": "Shared workspaces require HTTPS."}, status_code=403)
         try:
@@ -184,6 +211,7 @@ async def select_workspace(request: Request, call_next):
                 {"detail": "Sign in to open your workspace."}, status_code=401,
                 headers={"WWW-Authenticate": 'Basic realm="Cipher", charset="UTF-8"'},
             )
+        request.state.username = username
         workspace_id = "user-" + hashlib.sha256(username.encode()).hexdigest()
         new_cookie = False
     else:
@@ -693,10 +721,19 @@ def format_size(bytes_num: int) -> str:
 
 
 # Request / Response Models
+class QuestionAttachment(BaseModel):
+    name: str = Field(min_length=1, max_length=240)
+    text: str = Field(max_length=3000)
+
+
 class AskRequest(BaseModel):
     question: str
     conversation_id: str | None = None
     plan: dict[str, Any] | None = None
+    reference_chats: list[str] = Field(default_factory=list, max_length=5)
+    reference_files: list[QuestionAttachment] = Field(default_factory=list, max_length=10)
+    dataset_names: list[str] = Field(default_factory=list, max_length=10)
+    web_search: bool = False
 
 
 class LoadWorkspaceRequest(BaseModel):
@@ -708,7 +745,8 @@ class SelectTableRequest(BaseModel):
 
 
 class PreferencesRequest(BaseModel):
-    theme: str
+    theme: str | None = None
+    display_name: str | None = Field(default=None, max_length=80)
 
 
 class PipelineRunRequest(BaseModel):
@@ -872,17 +910,32 @@ def delete_session_endpoint(session_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/preferences")
-def get_preferences() -> dict[str, str]:
-    return state.preferences
+def get_preferences(request: Request) -> dict[str, str]:
+    preferences = dict(state.preferences)
+    username = getattr(request.state, "username", None)
+    if username is None:
+        username = getattr(request.app.state, "desktop_username", "")
+    if username:
+        preferences.setdefault("display_name", username)
+    return preferences
 
 
 @app.put("/api/preferences")
-def set_preferences(payload: PreferencesRequest) -> dict[str, str]:
-    if payload.theme not in {"light", "dark", "system"}:
-        raise HTTPException(status_code=422, detail="Choose light, dark, or system theme.")
-    state.preferences["theme"] = payload.theme
+def set_preferences(payload: PreferencesRequest, request: Request) -> dict[str, str]:
+    if payload.theme is None and payload.display_name is None:
+        raise HTTPException(status_code=422, detail="Provide a theme or display name.")
+    if payload.theme is not None:
+        if payload.theme not in {"light", "dark", "system"}:
+            raise HTTPException(status_code=422, detail="Choose light, dark, or system theme.")
+        state.preferences["theme"] = payload.theme
+    if payload.display_name is not None:
+        display_name = " ".join(payload.display_name.split())
+        if display_name:
+            state.preferences["display_name"] = display_name
+        else:
+            state.preferences.pop("display_name", None)
     persist_workspace()
-    return state.preferences
+    return get_preferences(request)
 
 
 def manifest_validation_status(manifest: versioning.Manifest) -> str:
@@ -1585,7 +1638,7 @@ def read_import_files(files, options: str):
     return sources, selected
 
 
-def save_import(sources, options=None, prepared=None, source_join=None):
+def save_import(sources, options=None, prepared=None, source_join=None, existing_paths=()):
     uploads = state.root / "uploads"
     try:
         prepared = prepared or prepare_dataset(sources, options)
@@ -1608,7 +1661,8 @@ def save_import(sources, options=None, prepared=None, source_join=None):
         prepared[0].close()
         raise HTTPException(status_code=500, detail="Cipher could not save the uploaded files.")
     state.import_settings.update(options or {})
-    activate_dataset(prepared, [f"data/raw/{target.name}" for target in saved], options=options, source_join=source_join)
+    activate_dataset(prepared, [*existing_paths, *(f"data/raw/{target.name}" for target in saved)],
+                     options=options, source_join=source_join)
     persist_workspace()
     return dataset_response()
 
@@ -1692,14 +1746,37 @@ def start_job(prepare, commit):
 
 
 @app.post("/api/jobs/import", status_code=202)
-async def background_import(files: list[UploadFile] = File(...), options: str = Form("{}")):
-    sources, choices = await to_thread.run_sync(lambda: read_import_files(files, options))
+async def background_import(files: list[UploadFile] = File(default=[]), options: str = Form("{}"),
+                            existing: list[str] = Form(default=[])):
+    existing = list(dict.fromkeys(existing))
+    if not 1 <= len(files) + len(existing) <= 10:
+        raise HTTPException(400, "Choose between 1 and 10 datasets.")
+
+    def read_sources():
+        sources, choices = read_import_files(files, options) if files else ([], {})
+        remaining = MAX_UPLOAD_BYTES - sum(len(content) for content, _ in sources)
+        reusable = []
+        for path in existing:
+            if not path.startswith("data/raw/"):
+                raise HTTPException(422, "Choose existing datasets from workspace uploads.")
+            target = workspace_file(path)
+            with target.open("rb") as handle:
+                content = handle.read(remaining + 1)
+            remaining -= len(content)
+            if remaining < 0:
+                raise HTTPException(413, "Datasets must total 50 MB or less.")
+            reusable.append((content, target.name))
+            if target.name in state.import_settings:
+                choices[target.name] = state.import_settings[target.name]
+        return sources, reusable, choices
+
+    sources, reusable, choices = await to_thread.run_sync(read_sources)
 
     def commit(job, prepared):
         job.checkpoint("Saving imported files", final=True)
-        return save_import(sources, choices, prepared)
+        return save_import(sources, choices, prepared, existing_paths=existing)
 
-    return start_job(lambda _: prepare_dataset(sources, choices), commit)
+    return start_job(lambda _: prepare_dataset(reusable + sources, choices), commit)
 
 
 @app.post("/api/jobs/pipeline", status_code=202)
@@ -2119,18 +2196,94 @@ def refresh_analysis(item_id: str, payload: RefreshRequest | None = None):
             "current_snapshot": current.get("snapshot_id"), "changes": changes}
 
 
+def question_references(payload: AskRequest):
+    attachments = [{"kind": "dataset", "name": name[:240]} for name in payload.dataset_names]
+    references = []
+    reference_plan = None
+    for chat_id in dict.fromkeys(payload.reference_chats):
+        turns = chat_turns(chat_id)
+        if not turns:
+            raise HTTPException(404, "An attached chat is no longer available.")
+        title = state.chat_metadata.get(chat_id, {}).get("title") or turns[0].get("subject") or "Chat"
+        attachments.append({"kind": "chat", "name": title})
+        text = "\n\n".join(
+            f"Question: {turn.get('question', '')[:500]}\nResult: {turn.get('summary', '')[:700]}"
+            for turn in turns[-3:]
+        )
+        references.append({"name": title, "text": text[:2400]})
+        if reference_plan is None:
+            previous = next((
+                (turn.get("result") or {}).get("plan") for turn in reversed(turns)
+                if turn.get("dataset_id") == state.dataset_id and turn.get("table_name") == state.active_table_name
+                and (turn.get("result") or {}).get("plan")
+            ), None)
+            if previous:
+                reference_plan = plan.from_tool_input(previous)
+    for attachment in payload.reference_files:
+        attachments.append({"kind": "file", "name": attachment.name})
+        references.append({"name": attachment.name, "text": attachment.text})
+    remaining = 12000
+    for reference in references:
+        reference["text"] = reference["text"][:remaining]
+        remaining -= len(reference["text"])
+    return attachments, [reference for reference in references if reference["text"]], reference_plan
+
+
+def answer_web_search(question: str, conversation_id: str | None) -> dict[str, Any]:
+    if len(question) > 600 or len(question.split()) > 75:
+        raise HTTPException(422, "Keep web searches to 600 characters and 75 words.")
+    if conversation_id and not chat_turns(conversation_id):
+        raise HTTPException(404, "This chat is no longer available.")
+    try:
+        provider, sources = web_search.search(question)
+    except web_search.SearchError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    summary = ""
+    if sources:
+        try:
+            summary = web_search.summarize(question, sources, _get_model())
+        except Exception:
+            # The sources are still useful when the optional narrative model fails.
+            pass
+    summary = summary or (f"Found {len(sources)} {'source' if len(sources) == 1 else 'sources'} via {provider}."
+                          if sources else f"No matching sources found via {provider}.")
+    conversation_id = conversation_id or uuid4().hex
+    turn = {
+        "id": uuid4().hex, "conversation_id": conversation_id, "kind": "web_search",
+        "subject": question[:56], "question": question, "summary": summary, "model": provider,
+        "time": datetime.now(timezone.utc).isoformat(), "status": "ready", "result": None,
+        "web": {"provider": provider, "sources": sources},
+    }
+    previous = state.conversation_id, state.session
+    state.conversation_id = conversation_id
+    state.session = state.conversations.get(conversation_id)
+    state.session_turns.append(turn)
+    try:
+        persist_workspace()
+    except OSError:
+        state.session_turns.pop()
+        state.conversation_id, state.session = previous
+        raise
+    return {"ok": True, **turn}
+
+
 @app.post("/api/ask")
 def ask_question(payload: AskRequest) -> dict[str, Any]:
-    initialize_default_dataset()
-    if not state.warehouse:
-        raise HTTPException(status_code=500, detail="Analytics session not initialized.")
-
     q = payload.question.strip()
     if len(q) > 2000:
         raise HTTPException(status_code=422, detail="Keep the question under 2,000 characters.")
     if not q:
         raise HTTPException(status_code=400, detail="Empty question provided.")
+    if payload.web_search:
+        if payload.plan is not None:
+            raise HTTPException(422, "Send a search or a dataset calculation in each message.")
+        return answer_web_search(q, payload.conversation_id)
 
+    initialize_default_dataset()
+    if not state.warehouse:
+        raise HTTPException(status_code=500, detail="Analytics session not initialized.")
+
+    attachments, references, reference_plan = question_references(payload)
     conversation_id = (payload.conversation_id or state.conversation_id) if payload.plan is None else None
     conversation_id = conversation_id or uuid4().hex
     session = state.conversations.get(conversation_id)
@@ -2139,7 +2292,7 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
         if (payload.conversation_id and not history) or any(
             turn.get("dataset_id") != state.dataset_id
             or (turn.get("table_name") or (turn.get("result") or {}).get("table_name") or state.active_table_name)
-            != state.active_table_name for turn in history
+            != state.active_table_name for turn in history if turn.get("kind") != "web_search"
         ):
             raise HTTPException(status_code=409, detail="Open the original dataset or start a new session.")
         try:
@@ -2152,7 +2305,8 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
         state.conversations[conversation_id] = session
     state.conversation_id = conversation_id
     state.session = session
-    answer = session.ask(q) if payload.plan is None else session.run_plan(q, payload.plan)
+    answer = (session.ask(q, references=references, reference_plan=reference_plan) if payload.plan is None
+              else session.run_plan(q, payload.plan))
     answer_id = uuid4().hex
     session_title_str = q[:1].upper() + q[1:56]
 
@@ -2169,6 +2323,7 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
             "suggestions": suggs[:4],
             "subject": session_title_str,
             "question": q,
+            "attachments": attachments,
             "time": datetime.now(timezone.utc).isoformat(),
             "summary": refusal_msg,
             "caption": "",
@@ -2286,6 +2441,7 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
         "table_name": state.active_table_name,
         "subject": session_title_str,
         "question": q,
+        "attachments": attachments,
         "time": datetime.now(timezone.utc).isoformat(),
         "summary": answer.summary or (answer.refusal.message if answer.refusal else "Query completed."),
         "caption": answer.caption,

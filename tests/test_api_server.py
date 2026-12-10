@@ -273,7 +273,7 @@ def test_grouped_average_and_overall_average_use_the_same_plan():
     assert answer["primary_chart"] == answer["figure"]
 
 
-def test_restart_restores_snapshot_history_reports_and_theme():
+def test_restart_restores_snapshot_history_reports_and_preferences():
     from dtp.api import server
 
     content = b"region,amount\nEast,10\nEast,20\nWest,90\n"
@@ -284,9 +284,16 @@ def test_restart_restores_snapshot_history_reports_and_theme():
     assert answer["ok"]
     exported = client.get("/api/export/csv", params={"answer_id": answer["id"]}).content
     assert client.put("/api/preferences", json={"theme": "dark"}).status_code == 200
+    assert client.put("/api/preferences", json={"display_name": "  Ada   Lovelace  "}).json() == {
+        "theme": "dark", "display_name": "Ada Lovelace",
+    }
 
     server._workspaces.clear()
-    assert client.get("/api/preferences").json() == {"theme": "dark"}
+    assert client.get("/api/preferences").json() == {"theme": "dark", "display_name": "Ada Lovelace"}
+    assert client.put("/api/preferences", json={"theme": "light"}).json() == {
+        "theme": "light", "display_name": "Ada Lovelace",
+    }
+    assert client.put("/api/preferences", json={"display_name": ""}).json() == {"theme": "light"}
     status = client.get("/api/status?compact=true").json()
     assert status["snapshot_id"] == snapshot
     assert status["conversation_id"] == answer["conversation_id"]
@@ -370,6 +377,11 @@ def test_shared_workspaces_require_authentication_and_isolate_data(monkeypatch):
         one = ("one", "one-password")
         two = ("two", "two-password")
         assert shared.get("/", auth=one).status_code == 200
+        assert shared.get("/api/preferences", auth=one).json() == {"display_name": "one"}
+        assert shared.put("/api/preferences", auth=one, json={"display_name": "First User"}).json() == {
+            "display_name": "First User",
+        }
+        assert shared.get("/api/preferences", auth=two).json() == {"display_name": "two"}
         query = {"question": "total failed logins by department"}
         answer = shared.post("/api/ask", json=query, auth=one).json()
         assert answer["ok"] is True

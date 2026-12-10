@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
+from dtp.api import web_search
 from dtp.api.server import app
 
 
@@ -31,6 +32,94 @@ def wait_for_job(client, response):
         job = client.get("/api/jobs/" + job["id"]).json()
     assert job["status"] == "completed", job
     return job["result"]
+
+
+def test_prompt_attachment_reuses_uploaded_datasets_and_chat_calculation(workbench):
+    source = b"region,category,amount\nEast,Books,10\nWest,Books,30\nEast,Games,50\n"
+    assert workbench.post("/api/upload", files={"files": ("orders.csv", source)}).status_code == 200
+    wait_for_job(workbench, workbench.post(
+        "/api/jobs/import",
+        data={"existing": "data/raw/orders.csv"},
+        files={"files": ("targets.csv", b"region,target\nEast,80\nWest,90\n")},
+    ))
+    status = workbench.get("/api/status?compact=true").json()
+    assert status["source_paths"] == ["data/raw/orders.csv", "data/raw/targets.csv"]
+    tree = workbench.get("/api/workspace/tree").json()["tree"]
+    uploads = next(group for group in tree[0]["children"] if group["path"] == "data/raw")
+    assert len(uploads["children"]) == 2
+    assert workbench.put("/api/table/active", json={"table_name": "orders"}).status_code == 200
+    prior = workbench.post("/api/ask", json={
+        "question": "Total amount by region",
+        "plan": {"metrics": ["sum_amount"], "by": ["region"]},
+    }).json()
+    assert prior["ok"], prior
+    workbench.post("/api/sessions/new")
+    continued = workbench.post("/api/ask", json={
+        "question": "break down by category",
+        "reference_chats": [prior["conversation_id"]],
+        "reference_files": [{"name": "definitions.txt", "text": "Categories group similar products."}],
+        "dataset_names": ["orders.csv", "targets.csv"],
+    }).json()
+    assert continued["ok"], continued
+    assert continued["conversation_id"] != prior["conversation_id"]
+    assert continued["plan"]["metrics"] == ["sum_amount"]
+    assert continued["plan"]["by"] == ["category"]
+    turns = workbench.get("/api/sessions").json()["sessions"]
+    assert turns[-1]["attachments"] == [
+        {"kind": "dataset", "name": "orders.csv"}, {"kind": "dataset", "name": "targets.csv"},
+        {"kind": "chat", "name": "Total amount by region"}, {"kind": "file", "name": "definitions.txt"},
+    ]
+    assert "Categories group similar products." not in str(turns)
+
+
+def test_web_lookup_persists_sources_and_keeps_the_dataset_plan(workbench, monkeypatch):
+    requests = []
+
+    def search(url, params, key=""):
+        requests.append((url, params, key))
+        return {"pages": [
+            {"key": "DuckDB", "title": "DuckDB", "excerpt": "An <b>analytical</b> database &amp; query engine."},
+            {"key": "DuckDB", "title": "Duplicate"},
+        ]}
+
+    monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+    monkeypatch.setattr(web_search, "read_search_response", search)
+    first = workbench.post("/api/ask", json={"question": "total failed logins by department"}).json()
+    assert first["ok"], first
+    lookup = workbench.post("/api/ask", json={
+        "question": "DuckDB", "web_search": True, "conversation_id": first["conversation_id"],
+        "reference_files": [{"name": "local.txt", "text": "local reference"}],
+    }).json()
+    assert requests == [(web_search.WIKIPEDIA_URL, {"q": "DuckDB", "limit": 5}, "")]
+    assert lookup["ok"] and lookup["kind"] == "web_search"
+    assert lookup["web"] == {"provider": "Wikipedia", "sources": [{
+        "title": "DuckDB", "url": "https://en.wikipedia.org/wiki/DuckDB",
+        "snippet": "An analytical database & query engine.",
+    }]}
+    assert lookup["conversation_id"] == first["conversation_id"]
+    assert lookup["result"] is None
+    next_turn = workbench.post("/api/ask", json={
+        "question": "break down by event type", "conversation_id": lookup["conversation_id"],
+    }).json()
+    assert next_turn["ok"], next_turn
+    assert next_turn["plan"]["metrics"] == first["plan"]["metrics"]
+    assert workbench.get("/api/sessions").json()["sessions"][-2]["web"] == lookup["web"]
+
+
+def test_web_lookup_uses_configured_provider_and_filters_invalid_links(monkeypatch):
+    def search(url, params, key):
+        assert url == web_search.BRAVE_URL and params["q"] == "analytics" and key == "test-token"
+        return {"web": {"results": [
+            {"title": "<em>Valid source</em>", "url": "https://example.org/topic", "description": "Background"},
+            {"title": "Invalid", "url": "javascript:alert(1)"},
+            {"title": "Invalid", "url": "https://example.org@other.example/topic"},
+        ]}}
+
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test-token")
+    monkeypatch.setattr(web_search, "read_search_response", search)
+    assert web_search.search("analytics") == ("Brave Search", [
+        {"title": "Valid source", "url": "https://example.org/topic", "snippet": "Background"},
+    ])
 
 
 def test_saved_calculation_repeats_known_filters_and_keeps_snapshot_provenance(workbench):

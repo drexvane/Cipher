@@ -8,6 +8,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const sidebarTabButtons = $$('.sidebar-tab');
     const sidebarHighlight = $('.sidebar-highlight');
     const appViews = $$('.app-view');
+    const desktopHistory = ['home'];
+    let desktopHistoryIndex = 0;
     const loadingLine = $('#loading-line');
     const sessionList = $('#session-list');
     const sessionCount = $('#session-count');
@@ -23,8 +25,14 @@ document.addEventListener('DOMContentLoaded', () => {
         datasets: {panel: datasetsPanel, label: 'datasets', key: 'cipher-datasets-minimized', collapsed: false},
         workspace: {panel: filesPanel, label: 'Explorer', key: 'cipher-explorer-minimized', collapsed: false},
     };
+    const homeCanvas = $('.home-canvas');
     const homeIntro = $('.home-intro');
     const homeThread = $('#home-thread');
+    const chatHeader = $('#chat-header');
+    const chatTitle = $('#chat-title');
+    const headerNewChat = $('#header-new-chat');
+    const headerChatMenu = $('#header-chat-menu');
+    const headerShareChat = $('#header-share-chat');
     const chatMessages = $('#chat-messages');
     const sessionContext = $('#session-context');
     const analysisGrid = $('#analysis-grid');
@@ -40,10 +48,18 @@ document.addEventListener('DOMContentLoaded', () => {
     const promptInput = $('#home-prompt-input');
     const sendPrompt = promptForm.querySelector('.prompt-send');
     const newChatButton = $('#new-session-button');
-    const settingsButton = $('#settings-button');
+    const attachButton = $('#prompt-attach');
+    const webButton = $('#prompt-web');
+    const attachmentMenu = $('#attachment-menu');
+    const attachmentDialog = $('#attachment-dialog');
+    const draftAttachments = [];
     const profileButton = $('#profile-button');
-    const settingsMenu = $('#settings-menu');
     const profileMenu = $('#profile-menu');
+    const profilePages = [...profileMenu.querySelectorAll('[data-profile-page]')];
+    const profileNameForm = $('#profile-name-form');
+    const profileNameInput = $('#profile-display-name');
+    const profileNameSave = $('#save-profile-name');
+    const workspaceWelcome = $('#workspace-welcome');
     const fileUploadInput = $('#file-upload-input');
     const editorTabstrip = $('#editor-tabstrip');
     const editorPanel = $('#editor-panel');
@@ -138,9 +154,10 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         const filters = svg('svg', { width: 0, height: 0, 'aria-hidden': true, style: 'position: absolute' });
         document.body.append(filters);
-        const controls = $$('.prompt-bar, .glass-action-button, .glass-control');
+        const controls = $$('.prompt-bar, .glass-control, .sidecar');
         for (const [index, control] of controls.entries()) {
-            const id = (control.id || 'cipher-glass-' + index) + '-lens';
+            const rail = control.classList.contains('sidecar');
+            const id = (rail ? 'cipher-sidebar' : control.id || 'cipher-glass-' + index) + '-lens';
             const filter = svg('filter', { id, x: 0, y: 0, filterUnits: 'userSpaceOnUse', 'color-interpolation-filters': 'sRGB' });
             const map = svg('feImage', { x: 0, y: 0, width: '100%', height: '100%', preserveAspectRatio: 'none', result: 'bevel' });
             const displacement = svg('feDisplacementMap', {
@@ -158,19 +175,123 @@ document.addEventListener('DOMContentLoaded', () => {
                 const size = width + 'x' + height;
                 if (!width || !height || size === lastSize) return;
                 lensUpdate = setTimeout(() => {
-                    const radius = parseFloat(getComputedStyle(control).borderTopLeftRadius);
-                    const bevel = Math.max(1, Math.min(radius, height / 4, 18));
+                    const cssRadius = parseFloat(getComputedStyle(control).borderTopLeftRadius);
+                    const radius = rail ? Math.min(cssRadius, width / 2, height / 2) : cssRadius;
+                    const bevel = Math.max(1, Math.min(radius, height / 4, rail ? 23 : 18));
                     for (const layer of [filter, map]) {
                         layer.setAttribute('width', width);
                         layer.setAttribute('height', height);
                     }
-                    displacement.setAttribute('scale', String(bevel * 3));
+                    displacement.setAttribute('scale', String(rail ? bevel * .76 : bevel * 3));
                     map.setAttribute('href', refractionMap(width, height, radius, bevel));
-                    control.style.setProperty('--glass-optics', `url("#${id}") blur(.65px)`);
+                    control.style.setProperty(rail ? '--rail-optics' : '--glass-optics',
+                        rail ? `blur(16px) url("#${id}")` : `url("#${id}") blur(.65px)`);
                     lastSize = size;
                 }, 80);
             }).observe(control, { box: 'border-box' });
         }
+    }
+
+    function initHoverLabels() {
+        const pill = $('#app-hover-label');
+        const selector = 'button, a[href], input:not([type="hidden"]), select, textarea, summary, label, [role="button"], [role="tab"], [role="separator"], [data-hover-label], .modebar-btn[data-title]';
+        const hoverCapable = matchMedia('(any-hover: hover)');
+        const gap = 6;
+        const edge = 8;
+        let anchor = null;
+        let timer;
+
+        function target(element) {
+            if (!(element instanceof Element)) return null;
+            const candidate = element.closest(selector);
+            const control = candidate instanceof HTMLLabelElement ? candidate.control : candidate;
+            if (!control || control.matches('.sidecar button:has(> .sidebar-label)') ||
+                control.closest('[inert], [aria-hidden="true"], .desktop-menu, .desktop-menubar')) return null;
+            return control;
+        }
+
+        function labelText(control) {
+            const label = control.labels?.[0];
+            let labelled = '';
+            if (label) {
+                const text = label.cloneNode(true);
+                text.querySelectorAll('input, select, textarea, button').forEach(field => field.remove());
+                labelled = text.textContent;
+            }
+            const ids = (control.getAttribute('aria-labelledby') || '').split(/\s+/);
+            const explicitName = ids.map(id => document.getElementById(id)?.textContent || '').join(' ').trim();
+            const text = control.dataset.hoverLabel || control.dataset.title || control.getAttribute('aria-label') ||
+                explicitName || labelled || control.getAttribute('placeholder') || control.innerText || '';
+            const compact = text.replace(/\s+/g, ' ').trim();
+            return compact.length > 180 ? compact.slice(0, 177).trimEnd() + '…' : compact;
+        }
+
+        const removal = new MutationObserver(() => {
+            if (anchor && !anchor.isConnected) hide();
+        });
+
+        function hide() {
+            clearTimeout(timer);
+            anchor = null;
+            removal.disconnect();
+            if (pill.matches(':popover-open')) pill.hidePopover();
+        }
+
+        function show() {
+            if (!anchor?.isConnected || !anchor.getClientRects().length) { hide(); return; }
+            const text = labelText(anchor);
+            if (!text) { hide(); return; }
+            const layer = anchor.closest('dialog[open], [popover]:popover-open') || document.body;
+            if (pill.parentElement !== layer) layer.append(pill);
+            pill.textContent = text;
+            pill.showPopover();
+            const rect = anchor.getBoundingClientRect();
+            const bounds = pill.getBoundingClientRect();
+            const frameWidth = document.documentElement.clientWidth;
+            let left;
+            let top = rect.top + (rect.height - bounds.height) / 2;
+            if (rect.right + gap + bounds.width <= frameWidth - edge) left = rect.right + gap;
+            else if (rect.left - gap - bounds.width >= edge) left = rect.left - gap - bounds.width;
+            else {
+                left = rect.left + (rect.width - bounds.width) / 2;
+                top = rect.top - gap - bounds.height >= edge ? rect.top - gap - bounds.height : rect.bottom + gap;
+            }
+            pill.style.left = Math.max(edge, Math.min(left, frameWidth - bounds.width - edge)) + 'px';
+            pill.style.top = Math.max(edge, Math.min(top, innerHeight - bounds.height - edge)) + 'px';
+            removal.observe(document.body, { childList: true, subtree: true });
+        }
+
+        function schedule(control, delay) {
+            if (control === anchor) return;
+            hide();
+            if (!control) return;
+            anchor = control;
+            timer = setTimeout(show, delay);
+        }
+
+        document.addEventListener('pointerover', event => {
+            if (hoverCapable.matches && event.pointerType !== 'touch' && !event.buttons) schedule(target(event.target), 230);
+        });
+        document.addEventListener('pointerout', event => {
+            if (anchor && target(event.target) === anchor && target(event.relatedTarget) !== anchor) hide();
+        });
+        document.addEventListener('focusin', event => {
+            if (event.target.matches(':focus-visible')) schedule(target(event.target), 0);
+            else if (anchor && event.target.closest('dialog[open]') !== anchor.closest('dialog[open]')) hide();
+        });
+        document.addEventListener('focusout', event => { if (event.target === anchor) hide(); });
+        document.addEventListener('toggle', event => {
+            if (event.newState === 'closed' && anchor && event.target.contains(anchor)) hide();
+        }, true);
+        document.addEventListener('pointerdown', hide, true);
+        document.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); }, true);
+        window.addEventListener('scroll', hide, {capture: true, passive: true});
+        window.addEventListener('resize', hide);
+    }
+
+    let homeChartWork = Promise.resolve();
+    function queueHomeChart(update) {
+        homeChartWork = homeChartWork.then(update).catch(() => { /* The chat can close while a chart updates. */ });
     }
 
     function observeChartSize() {
@@ -179,7 +300,11 @@ document.addEventListener('DOMContentLoaded', () => {
             clearTimeout(resizeTimer);
             resizeTimer = setTimeout(() => {
                 const plot = $('.app-view:not([hidden]) .js-plotly-plot');
-                if (plot?.offsetWidth) {
+                if (plot === mainPlot) {
+                    queueHomeChart(() => {
+                        if (plot.offsetWidth && plot.classList.contains('js-plotly-plot')) return Plotly.Plots.resize(plot);
+                    });
+                } else if (plot?.offsetWidth) {
                     Plotly.Plots.resize(plot).catch(() => { /* The chart may be hidden before resizing. */ });
                 }
             }, 80);
@@ -297,46 +422,57 @@ document.addEventListener('DOMContentLoaded', () => {
         return String(value ?? '').replace(/[&<>"']/g, character => entities[character]);
     }
     function fmt(value) { return value == null ? '-' : typeof value === 'number' ? value.toLocaleString() : String(value); }
-    function timeAgo(iso) {
-        const timestamp = Date.parse(iso);
-        if (Number.isNaN(timestamp)) return 'now';
-        const minutes = Math.max(0, Math.round((Date.now() - timestamp) / 60000));
-        if (minutes < 1) return 'now';
-        if (minutes < 60) return `${minutes}m ago`;
-        if (minutes < 1440) return `${Math.round(minutes / 60)}h ago`;
-        return new Date(timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' });
-    }
     const apiBase = (window.CIPHER_CONFIG?.API_BASE_URL || '').replace(/\/$/, '');
     let conversationId = null;
     let pendingQuestion = '';
     let workInProgress = false;
     let workspaceReady = false;
+    let accountMode = false;
+    let currentAccount = null;
+    const accountSync = 'BroadcastChannel' in window ? new BroadcastChannel('cipher-account') : null;
     let chatMenuContext = null;
+
+    function reloadAccountWindows() {
+        accountSync?.postMessage('session-changed');
+        window.location.reload();
+    }
+
+    accountSync?.addEventListener('message', event => {
+        if (accountMode && event.data === 'session-changed') {
+            appShell.hidden = true;
+            window.location.reload();
+        }
+    });
 
     async function api(method, path, body) {
         const options = { method, headers: {}, credentials: 'include' };
         if (body instanceof FormData) options.body = body;
         else if (body !== undefined) { options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(body); }
         const response = await fetch(apiBase + path, options);
-        if (!response.ok) { const error = await response.json().catch(() => ({ detail: response.statusText })); throw new Error(error.detail || response.statusText); }
+        if (!response.ok) {
+            if (response.status === 401 && accountMode && currentAccount) window.location.reload();
+            const error = await response.json().catch(() => ({ detail: response.statusText }));
+            const detail = Array.isArray(error.detail) ? 'Check the fields and try again.' : error.detail;
+            throw new Error(detail || response.statusText);
+        }
         return response.json();
     }
     function setStatus(text) {
         const status = $('#status-text');
         status.textContent = text;
-        status.title = text;
+        status.dataset.hoverLabel = text;
     }
 
     // Keep the meaning of each source color when recoloring older and saved charts.
     const chartColors = {
-        '#0072b2': ['#456479', '#93AFBF'],
-        '#e69f00': ['#354B60', '#B8D0DE'],
-        '#009e73': ['#58798D', '#A5C1D1'],
-        '#d55e00': ['#243543', '#F0F5F7'],
-        '#cc79a7': ['#647F90', '#819EB0'],
-        '#56b4e9': ['#29495F', '#7394AC'],
-        '#c9d1d9': ['#B8D0DE', '#506B80'],
-        '#f2f6fa': ['#E6EFF3', '#243543'],
+        '#0072b2': ['#FE2E4B', '#FE2E4B'],
+        '#e69f00': ['#4B4A4B', '#CCCCCC'],
+        '#009e73': ['#777777', '#999999'],
+        '#d55e00': ['#161316', '#FFFFFF'],
+        '#cc79a7': ['#585858', '#ABABAB'],
+        '#56b4e9': ['#0F0E0E', '#737373'],
+        '#c9d1d9': ['#CCCCCC', '#4B4A4B'],
+        '#f2f6fa': ['#EEEEEE', '#161316'],
     };
     function chartColor(color, themeIndex) {
         if (Array.isArray(color)) return color.map(value => chartColor(value, themeIndex));
@@ -344,11 +480,15 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function plotTheme(dark, token) {
         return {
-            paper_bgcolor: token('--panel'),
-            plot_bgcolor: token('--panel'),
+            paper_bgcolor: 'rgba(0,0,0,0)',
+            plot_bgcolor: 'rgba(0,0,0,0)',
             font: { family: 'Segoe UI, sans-serif', color: token('--ink'), size: 13 },
             margin: { l: 54, r: 26, t: 32, b: 53 },
-            hoverlabel: { bgcolor: '#101820', bordercolor: '#7394AC', font: { family: 'Segoe UI, sans-serif', color: '#F0F5F7', size: 12 } },
+            hoverlabel: {
+                bgcolor: dark ? token('--charcoal') : token('--canvas'),
+                bordercolor: token('--grey'),
+                font: { family: 'Segoe UI, sans-serif', color: token('--ink'), size: 12 },
+            },
             colorway: Object.values(chartColors).slice(0, 6).map(pair => pair[Number(dark)]),
         };
     }
@@ -366,15 +506,15 @@ document.addEventListener('DOMContentLoaded', () => {
         const style = getComputedStyle(document.documentElement);
         const token = name => style.getPropertyValue(name).trim();
         const theme = plotTheme(dark, token);
-        const muted = token('--muted');
+        const muted = dark ? chartColors['#e69f00'][1] : token('--grey');
         const layout = { ...storedLayout, ...theme, margin: { ...theme.margin, ...storedLayout?.margin }, autosize: true };
         delete layout.width;
         delete layout.height;
         if (layout.title?.font) layout.title.font.color = theme.font.color;
         for (const [key, axis] of Object.entries(layout)) {
             if (!/^[xy]axis\d*$/.test(key)) continue;
-            axis.gridcolor = dark ? token('--line') : '#D7E5EC';
-            axis.linecolor = dark ? '#555555' : '#7394AC';
+            axis.gridcolor = dark ? token('--grey') : chartColors['#c9d1d9'][0];
+            axis.linecolor = muted;
             axis.tickfont = { ...axis.tickfont, family: 'Consolas, monospace', color: muted, size: 11 };
             if (axis.title?.font) axis.title.font.color = muted;
             axis.automargin = true;
@@ -387,7 +527,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 trace.colorscale = trace.colorscale.map(([stop, color]) => [stop, chartColor(color, Number(dark))]);
             }
         }
-        Plotly.react(target, data, layout, { responsive: true, displayModeBar: expanded, displaylogo: false });
+        const isHomeChart = target === mainPlot;
+        const draw = () => Plotly.react(target, data, layout, { responsive: !isHomeChart, displayModeBar: expanded, displaylogo: false });
+        if (isHomeChart) {
+            const answer = state.answer;
+            queueHomeChart(() => {
+                if (state.answer === answer && target.offsetWidth) return draw();
+            });
+        } else draw();
     }
 
     function positionSidebarHighlight(animate = false) {
@@ -413,12 +560,19 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function switchView(view, focus = false) {
+    function switchView(view, focus = false, recordHistory = true) {
         const activeTab = sidebarTabButtons.find(button => button.dataset.view === view);
         const changed = view !== state.view;
+        if (changed && recordHistory) {
+            desktopHistory.splice(desktopHistoryIndex + 1);
+            desktopHistory.push(view);
+            desktopHistoryIndex++;
+        }
         state.view = view;
+        updateDesktopNavigation();
         closeMenus();
         closeChatMenu();
+        if (attachmentMenu.matches(':popover-open')) attachmentMenu.hidePopover();
         sidebarTabButtons.forEach(button => {
             const selected = button === activeTab;
             button.setAttribute('aria-selected', String(selected));
@@ -463,24 +617,55 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const chatId = turn => turn.conversation_id || turn.id;
 
+    function titleFromQuestion(question) {
+        const request = question.replace(/\s+/g, ' ').trim()
+            .replace(/^(?:(?:hi|hey|hello)[,!. ]+)?(?:please\s+)?(?:(?:can|could|would|will) you\s+)?(?:please\s+)?/i, '');
+        const topic = request
+            .replace(/^(?:show|tell|give|find|calculate|list|explain|summarize|plot|chart|analyze)\s+(?:me\s+)?(?:about\s+)?(?:the\s+)?/i, '')
+            .replace(/^(?:what (?:is|are|was|were)|how much (?:is|was))\s+(?:the\s+)?/i, '')
+            .replace(/[?.!]+$/, '').trim();
+        const title = topic || request || 'Chat';
+        const chars = Array.from(title);
+        const short = chars.length > 64 ? chars.slice(0, 61).join('').replace(/\s+\S*$/, '').trimEnd() + '…' : title;
+        return short[0].toLocaleUpperCase() + short.slice(1);
+    }
+
+    function describeChat(id, turns) {
+        const metadata = state.chats[id] || {};
+        const title = metadata.title || titleFromQuestion(turns[0].question || turns[0].subject || '');
+        return {id, turns, metadata, title};
+    }
+
+    function updateChatHeader(turns) {
+        const chat = turns.length ? describeChat(chatId(turns[0]), turns) : null;
+        chatTitle.textContent = chat?.title || titleFromQuestion(pendingQuestion);
+        chatTitle.dataset.hoverLabel = chatTitle.textContent;
+        headerChatMenu.disabled = headerShareChat.disabled = !chat;
+    }
+
+    function getActiveChat() {
+        const id = conversationId || state.selectedSession;
+        const turns = state.sessions.filter(turn => chatId(turn) === id);
+        return turns.length ? describeChat(id, turns) : null;
+    }
+
     function chatRow(chat) {
         const row = document.createElement('div');
         row.className = 'session-row';
         row.innerHTML = `<button type="button" class="session-item">
-            <span class="session-item-subject"></span><span class="session-item-time"></span></button>
+            <span class="session-item-subject"></span></button>
             <button type="button" class="session-options" aria-expanded="false" aria-controls="chat-menu"><span aria-hidden="true">···</span></button>`;
         const button = row.querySelector('.session-item');
         const options = row.querySelector('.session-options');
         const last = chat.turns.at(-1);
         if (chat.id === (conversationId || state.selectedSession)) button.setAttribute('aria-current', 'true');
         button.toggleAttribute('data-unread', Boolean(chat.metadata.unread));
-        button.title = chat.title;
+        button.dataset.hoverLabel = chat.title;
         button.querySelector('.session-item-subject').textContent = chat.title;
-        button.querySelector('.session-item-time').textContent = timeAgo(last.time);
         button.setAttribute('aria-label', `${chat.title}${chat.metadata.unread ? ', unread' : ''}`);
         options.dataset.chatId = chat.id;
         options.setAttribute('aria-label', 'Options for ' + chat.title);
-        options.title = 'Chat options';
+        options.dataset.hoverLabel = 'Chat options';
         button.addEventListener('click', () => selectSession(last.id));
         options.addEventListener('click', () => {
             if (chatMenuContext?.trigger === options) closeChatMenu(true);
@@ -505,8 +690,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function renderSessions() {
         closeChatMenu();
-        $('#home-analyses').textContent = state.sessions.length;
-        $('#home-charts').textContent = state.sessions.filter(entry => chartFor(entry.result)).length;
         if (state.view === 'charts') renderCharts();
         const filter = $('#session-search').value.trim().toLowerCase();
         const chats = new Map();
@@ -515,11 +698,9 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!chats.has(id)) chats.set(id, []);
             chats.get(id).push(turn);
         }
-        const visible = [...chats].map(([id, turns]) => {
-            const metadata = state.chats[id] || {};
-            const title = metadata.title || turns[0].subject || turns[0].question || 'Chat';
-            return {id, turns, metadata, title};
-        }).filter(({title, metadata, turns}) => [title, metadata.project, metadata.section,
+        updateChatHeader(chats.get(conversationId || state.selectedSession) || []);
+        const visible = [...chats].map(([id, turns]) => describeChat(id, turns))
+            .filter(({title, metadata, turns}) => [title, metadata.project, metadata.section,
             ...turns.flatMap(turn => [turn.subject, turn.question, turn.result?.dataset_name])]
             .some(value => (value || '').toLowerCase().includes(filter)));
         visible.sort((a, b) => (b.turns.at(-1).time || '').localeCompare(a.turns.at(-1).time || ''));
@@ -576,7 +757,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function positionChatMenu() {
         if (!chatMenuContext || !chatMenu.matches(':popover-open')) return;
-        const rect = chatMenuContext.trigger.getBoundingClientRect();
+        const {trigger} = chatMenuContext;
+        const rect = trigger.getBoundingClientRect();
+        if (trigger === headerChatMenu) {
+            if (!rect.width || rect.bottom <= 0 || rect.top >= window.innerHeight) {
+                closeChatMenu();
+                return;
+            }
+            const spaceBelow = window.innerHeight - rect.bottom - 14;
+            const above = spaceBelow < 140 && rect.top > spaceBelow;
+            chatMenu.style.maxHeight = `${Math.max(0, above ? rect.top - 14 : spaceBelow)}px`;
+            chatMenu.style.left = `${Math.max(8, rect.right - chatMenu.offsetWidth)}px`;
+            chatMenu.style.top = `${above ? rect.top - 6 - chatMenu.offsetHeight : rect.bottom + 6}px`;
+            return;
+        }
+        chatMenu.style.maxHeight = '';
         const list = sessionList.getBoundingClientRect();
         if (!rect.width || rect.bottom <= Math.max(0, list.top) || rect.top >= Math.min(window.innerHeight, list.bottom)) {
             closeChatMenu();
@@ -621,8 +816,59 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function chatTranscript(chat) {
-        const parts = chat.turns.map(turn => `## You\n\n${turn.question || turn.subject}\n\n## Cipher\n\n${turn.summary || turn.result?.summary || ''}`);
+        const parts = chat.turns.map(turn => {
+            const text = `## You\n\n${turn.question || turn.subject}\n\n## Cipher\n\n${turn.summary || turn.result?.summary || ''}`;
+            const sources = chatWebSources(turn);
+            return sources.length ? text + '\n\n### Sources\n\n' + sources.map((source, index) =>
+                `${index + 1}. ${source.title} · <${source.url.href}>`).join('\n') : text;
+        });
         return `# ${chat.title}\n\n${parts.join('\n\n---\n\n')}\n`;
+    }
+
+    function chatWebSources(turn) {
+        const sources = [];
+        for (const source of turn.web?.sources || []) {
+            try {
+                const url = new URL(source.url);
+                if (url.protocol === 'https:' && !url.username && !url.password) sources.push({ ...source, url });
+            } catch (_) { /* Ignore an invalid source URL. */ }
+        }
+        return sources;
+    }
+
+    function webReply(turn) {
+        const reply = document.createElement('section');
+        reply.className = 'web-reply';
+        const provider = document.createElement('p');
+        provider.className = 'web-reply-label';
+        provider.textContent = turn.web.provider;
+        const summary = document.createElement('p');
+        summary.className = 'chat-reply';
+        summary.textContent = turn.summary;
+        reply.append(provider, summary);
+        const sources = chatWebSources(turn);
+        if (!sources.length) return reply;
+        const list = document.createElement('ol');
+        list.className = 'web-source-list';
+        list.setAttribute('aria-label', 'Search sources');
+        for (const source of sources) {
+            const item = list.appendChild(document.createElement('li'));
+            const link = document.createElement('a');
+            link.href = source.url.href;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = source.title;
+            const domain = document.createElement('small');
+            domain.textContent = source.url.hostname;
+            item.append(link, domain);
+            if (source.snippet) {
+                const snippet = document.createElement('p');
+                snippet.textContent = source.snippet;
+                item.append(snippet);
+            }
+        }
+        reply.append(list);
+        return reply;
     }
 
     async function openChatWindow(id) {
@@ -636,7 +882,7 @@ document.addEventListener('DOMContentLoaded', () => {
         window.open(url, '_blank', 'noopener');
     }
 
-    async function runChatAction(chat, action) {
+    async function runChatAction(chat, action, trigger) {
         if (workInProgress) return;
         workInProgress = true;
         try {
@@ -675,7 +921,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             } else {
                 const fields = {
-                    title: ['Rename chat', 'Clear the name to use the first question again.', chat.title],
+                    title: ['Rename chat', 'Clear the name to restore the automatic title.', chat.title],
                     project: ['Set project', 'Group this chat under a project name in the sidebar.', chat.metadata.project || ''],
                     section: ['Move to section', 'Enter a section name or leave it blank to remove the section.', chat.metadata.section || ''],
                 };
@@ -685,7 +931,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 await saveChat(chat.id, {[action]: updated});
             }
             const options = sessionList.querySelector(`[data-chat-id="${CSS.escape(chat.id)}"]`);
-            if (options?.offsetWidth) options.focus({preventScroll: true});
+            if (trigger?.offsetWidth) trigger.focus({preventScroll: true});
+            else if (options?.offsetWidth) options.focus({preventScroll: true});
             else (sessionList.querySelector('summary') || $('#session-search')).focus({preventScroll: true});
         } catch (error) {
             showNotice(error.message || 'Could not update this chat.');
@@ -700,9 +947,9 @@ document.addEventListener('DOMContentLoaded', () => {
     chatMenu.addEventListener('click', event => {
         const action = event.target.closest('[data-action]')?.dataset.action;
         if (!action || !chatMenuContext) return;
-        const {chat} = chatMenuContext;
+        const {chat, trigger} = chatMenuContext;
         closeChatMenu(true);
-        runChatAction(chat, action);
+        runChatAction(chat, action, trigger);
     });
     chatMenu.addEventListener('keydown', event => {
         if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
@@ -743,8 +990,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function clearResultDetails() {
         analysisGrid.classList.add('hidden');
-        if (mainPlot.classList.contains('js-plotly-plot')) Plotly.purge(mainPlot);
-        mainPlot.replaceChildren();
+        queueHomeChart(() => {
+            if (mainPlot.classList.contains('js-plotly-plot')) Plotly.purge(mainPlot);
+            mainPlot.replaceChildren();
+        });
         state.answer = null;
     }
 
@@ -752,11 +1001,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const current = conversationId || state.selectedSession;
         const turns = current ? state.sessions.filter(turn => chatId(turn) === current) : [];
         const visible = Boolean(turns.length || pendingQuestion || !sessionContext.hidden);
+        chatHeader.hidden = !visible;
+        updateChatHeader(turns);
         if (visible !== homeIntro.hidden) {
             homeIntro.hidden = visible;
             homeThread.hidden = !visible;
-            $('.home-canvas').classList.toggle('has-chat', visible);
-            promptInput.placeholder = visible ? 'Ask a follow-up' : 'Ask Cipher about your data';
+            homeCanvas.classList.toggle('has-chat', visible);
+            refreshPromptPlaceholder();
         }
         clearResultDetails();
         chatMessages.replaceChildren();
@@ -771,10 +1022,13 @@ document.addEventListener('DOMContentLoaded', () => {
             const row = document.createElement('article');
             row.className = 'chat-turn';
             row.append(questionNode(turn.question || turn.subject || 'Question'));
+            if (turn.attachments?.length) row.append(chatAttachmentList(turn.attachments));
             chatMessages.append(row);
             const selected = turn.id === state.selectedSession;
             if (selected) anchor = row;
-            if (selected && turn.result) {
+            if (turn.web) {
+                row.append(webReply(turn));
+            } else if (selected && turn.result) {
                 row.append(analysisGrid);
                 renderAnswer(turn.result);
             } else {
@@ -805,8 +1059,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (pendingQuestion) {
             anchor = questionNode(pendingQuestion);
             chatMessages.append(anchor);
+            if (draftAttachments.length && !webSearchEnabled()) chatMessages.append(chatAttachmentList(draftAttachments));
         }
-        if (scroll && anchor) homeThread.scrollTop = anchor.offsetTop;
+        if (scroll && anchor) {
+            const topInset = parseFloat(getComputedStyle(homeThread).scrollPaddingBlockStart);
+            homeThread.scrollTop = anchor.offsetTop - topInset;
+        }
     }
 
     function resetStage() {
@@ -815,30 +1073,27 @@ document.addEventListener('DOMContentLoaded', () => {
         pendingQuestion = '';
         sessionContext.textContent = '';
         sessionContext.hidden = true;
-        renderSuggestions();
         renderChat();
         renderSessions();
     }
 
-    function renderSuggestions(suggestions = []) {
-        const target = $('#question-suggestions');
-        target.replaceChildren();
-        suggestions.slice(0, 5).forEach(question => {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.textContent = question;
-            button.addEventListener('click', () => {
-                promptInput.value = question;
-                promptInput.focus();
-            });
-            target.append(button);
-        });
-    }
-
+    let noticeTimer;
+    let noticeFade;
     function showNotice(message) {
+        if (!message) return;
         const notice = $('#workspace-notice');
-        notice.textContent = message || '';
-        notice.hidden = !message;
+        clearTimeout(noticeTimer);
+        noticeFade?.cancel();
+        notice.textContent = message;
+        notice.hidden = false;
+        noticeTimer = setTimeout(() => {
+            if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+                notice.hidden = true;
+                return;
+            }
+            noticeFade = notice.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 240, easing: 'ease-out' });
+            noticeFade.onfinish = () => { notice.hidden = true; };
+        }, 4500);
     }
 
     function selectSession(id, navigate = true) {
@@ -850,11 +1105,10 @@ document.addEventListener('DOMContentLoaded', () => {
         pendingQuestion = '';
         sessionContext.hidden = true;
         if (navigate) switchView('home');
-        renderSuggestions(selected.result?.follow_ups || selected.suggestions || []);
         renderChat(true);
         renderSessions();
         if (navigate) {
-            homeThread.focus();
+            homeThread.focus({ preventScroll: true });
             const chat = chatId(selected);
             if (state.chats[chat]?.unread) saveChat(chat, {unread: false}).catch(error => showNotice(error.message));
         }
@@ -982,7 +1236,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const icon = isDirectory ? '<use href="#icon-workspace"/>' :
                 '<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>';
             return `<div class="workspace-tree-node" style="${depthStyle}">
-                <button type="button" class="workspace-tree-item ${isDirectory ? 'workspace-tree-folder' : 'workspace-tree-file'} ${node.path === state.activeFile ? 'active' : ''}" role="treeitem" ${isDirectory ? `aria-expanded="${isOpen}"` : ''} data-path="${esc(node.path)}" data-kind="${esc(node.type)}" title="${esc(node.path)}">
+                <button type="button" class="workspace-tree-item ${isDirectory ? 'workspace-tree-folder' : 'workspace-tree-file'} ${node.path === state.activeFile ? 'active' : ''}" role="treeitem" ${isDirectory ? `aria-expanded="${isOpen}"` : ''} data-path="${esc(node.path)}" data-kind="${esc(node.type)}" data-hover-label="${esc(node.path)}">
                     ${disclosure}<svg class="tree-icon nav-icon" viewBox="0 0 24 24" aria-hidden="true">${icon}</svg><span class="workspace-tree-label">${esc(node.name)}</span>
                 </button>${isOpen ? `<div class="workspace-tree-children" role="group">${children ? renderWorkspaceTree(children, depth + 1) : '<p class="session-list-empty">Loading folder…</p>'}</div>` : ''}
             </div>`;
@@ -1045,7 +1299,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.className = 'session-item dataset-file';
-                button.title = file.path;
+                button.dataset.hoverLabel = file.path;
                 if (file.path === (workspace.folder_source || workspace.active_file)) button.setAttribute('aria-current', 'true');
                 const name = document.createElement('span');
                 name.className = 'session-item-subject';
@@ -1102,7 +1356,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const active = file.path === state.activeFile;
             const tabId = `editor-tab-${index}`;
             return `<div class="editor-tab ${active ? 'active' : ''}">
-                <button type="button" class="editor-tab-button" id="${tabId}" role="tab" aria-selected="${active}" aria-controls="editor-panel" tabindex="${active ? '0' : '-1'}" data-path="${esc(file.path)}" title="${esc(file.path)}">${esc(file.name || file.path)}</button>
+                <button type="button" class="editor-tab-button" id="${tabId}" role="tab" aria-selected="${active}" aria-controls="editor-panel" tabindex="${active ? '0' : '-1'}" data-path="${esc(file.path)}" data-hover-label="${esc(file.path)}">${esc(file.name || file.path)}</button>
                 <button type="button" class="editor-tab-close" aria-label="Close ${esc(file.name || file.path)}" data-path="${esc(file.path)}">×</button>
             </div>`;
         }).join('');
@@ -1126,7 +1380,7 @@ document.addEventListener('DOMContentLoaded', () => {
         editorPanel.innerHTML = `
             <div class="editor-file-view">
                 <div class="editor-file-header">
-                    <p title="${esc(activeFile.path)}">${esc(activeFile.path)}</p>
+                    <p data-hover-label="${esc(activeFile.path)}">${esc(activeFile.path)}</p>
                     <div class="editor-file-meta"><span>${esc(activeFile.extension || 'FILE')}</span><span>${esc(activeFile.size_formatted)}</span>${activeFile.lines_count ? `<span>${esc(activeFile.lines_count)} lines</span>` : ''}</div>
                 </div>
                 ${preview}
@@ -1191,11 +1445,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadWorkspaceDataset(path, destination = 'home') {
-        if (!workspaceReady || workInProgress) return;
+        if (!workspaceReady || workInProgress || !canLeaveSheet()) return;
         workInProgress = true;
         showLoading();
         try {
             await api('POST', '/api/workspace/load', { path });
+            dataView.signature = '';
             await refreshStatus();
             await loadWorkspace();
             resetStage();
@@ -1209,17 +1464,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function refreshStatus() {
+        const previousRecovery = state.status?.recovery_message;
         state.status = await api('GET', '/api/status?compact=true');
         const score = state.status.quality_score;
         const status = state.status.validation_status || 'unvalidated';
-        $('#home-validation').textContent = status;
         const scope = state.status.table_name ? state.status.table_name + ' · ' : '';
         setStatus(scope + (score == null ? status : status + ' · ' + score + '% complete'));
-        showNotice(state.status.recovery_message);
-        if (!state.selectedSession) renderSuggestions(state.status.starter_prompts);
+        if (state.status.recovery_message !== previousRecovery) showNotice(state.status.recovery_message);
         const context = $('#home-context');
         context.textContent = state.status.table_name || state.status.dataset_name || 'Browse datasets';
-        context.parentElement.title = context.textContent;
+        context.parentElement.dataset.hoverLabel = context.textContent;
         if (state.view === 'datasets') openData();
         if (state.view === 'pipelines') loadPipeline();
     }
@@ -1232,13 +1486,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const sourceLabel = paths => (paths || []).map(path => path.split('/').at(-1)).join(', ');
 
     const studioDesign = {
-        pipelines: {input: 'Workflow input', action: 'Run workflow', output: 'Workflow runs',
+        pipelines: {preview: 'Preview source', action: 'Run workflow', output: 'Workflow runs',
             prompt: 'Describe the steps you want to run', presets: ['Describe the active dataset using descriptive statistics.', 'Clean the dataset and summarize missing values.']},
-        explore: {input: 'Dataset profile', action: 'Explore data', output: 'Exploration reports',
+        explore: {preview: 'Preview columns', action: 'Explore data', output: 'Exploration reports',
             prompt: 'What would you like to investigate?', presets: ['Call describe_dataset and summarize the descriptive statistics.', 'Show the pattern of missing values.']},
-        data: {input: 'Source rows', action: 'Run analysis', output: 'Analysis results',
+        data: {preview: 'Preview source', action: 'Run analysis', output: 'Analysis results',
             prompt: 'Describe a calculation, transformation, or chart', presets: ['Count the rows and return the count in a table.', 'Summarize the numeric columns in a table.']},
-        sql: {input: 'Database schema', action: 'Query database', output: 'Query results',
+        sql: {preview: 'View database schema', action: 'Query database', output: 'Query results',
             prompt: 'Ask a question about these tables', presets: ['Count the rows in the first table and return the count.', 'Return five rows from the first table.']},
     };
     let studioLoaded = false;
@@ -1248,6 +1502,9 @@ document.addEventListener('DOMContentLoaded', () => {
     function studioTable(table) {
         const wrap = document.createElement('div');
         wrap.className = 'studio-table-scroll';
+        wrap.tabIndex = 0;
+        wrap.setAttribute('role', 'region');
+        wrap.setAttribute('aria-label', 'Data table');
         wrap.innerHTML = '<table><thead><tr>' + table.columns.map(c => '<th>' + esc(String(c)) + '</th>').join('') +
             '</tr></thead><tbody>' + table.data.map(row => '<tr>' + row.map(v => '<td>' +
                 esc(String(v ?? '—')) + '</td>').join('') + '</tr>').join('') + '</tbody></table>';
@@ -1263,7 +1520,7 @@ document.addEventListener('DOMContentLoaded', () => {
             article.append(el);
             return el;
         };
-        add('h4', question);
+        add('h3', question);
         if (result.steps?.length) {
             const list = add('ol', '');
             list.className = 'studio-trace';
@@ -1275,11 +1532,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (result.text) add('p', result.text);
         if (result.code) {
-            add('h5', output.closest('#native-studio-sql') ? 'Generated SQL' : 'Transformation code');
+            add('h4', output.closest('#native-studio-sql') ? 'Generated SQL' : 'Transformation code');
             add('pre', result.code);
         }
         if (result.table) {
-            add('p', fmt(result.total) + ' result rows' + (result.total > 200 ? ' · first 200 shown' : ''));
+            add('p', fmt(result.total) + (result.total === 1 ? ' result row' : ' result rows') +
+                (result.total > 200 ? ' · first 200 shown' : ''));
             article.append(studioTable(result.table));
         }
         for (const encoded of result.images || []) {
@@ -1303,7 +1561,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         const reuse = document.createElement('button');
         reuse.type = 'button';
-        reuse.className = 'button';
+        reuse.className = 'workflow-link';
         reuse.textContent = 'Edit request';
         reuse.onclick = () => {
             const editor = output.closest('.studio-dashboard').querySelector('textarea');
@@ -1319,41 +1577,68 @@ document.addEventListener('DOMContentLoaded', () => {
         panel.id = 'native-studio-' + view.id;
         panel.className = 'studio-dashboard';
         panel.hidden = true;
-        panel.setAttribute('aria-labelledby', panel.id + '-heading');
-        panel.innerHTML = `<h2 id="${panel.id}-heading" class="sr-only">${esc(view.name)}</h2>
-            <div class="studio-body"><section class="panel studio-source">
-            <h3>${design.input}</h3><label>Data source<select class="source"><option value="sample">Studio sample</option>
-            <option value="active">Active Cipher table</option></select></label><div class="input-info" aria-live="polite"></div></section>
-            <section class="panel"><form><label>${design.prompt}<textarea required maxlength="4000" rows="3"></textarea></label>
-            <div class="studio-presets"></div><details><summary>Model settings</summary>
-            <label>Provider<select class="provider"><option>Ollama</option><option>OpenAI</option><option>NVIDIA</option></select></label>
-            <label>Model<input class="model" required maxlength="128" value="qwen3:4b"></label>
-            <label class="key-label" hidden><span class="key-provider">API key</span><input type="password" class="key" autocomplete="off"></label>
-            </details><button class="button primary submit" type="submit">${design.action}</button>
-            <p class="run-state" role="status"></p></form></section></div>
-            <section class="panel studio-output"><h3>${design.output}</h3><div class="results"></div></section>`;
+        panel.setAttribute('role', 'tabpanel');
+        panel.setAttribute('aria-labelledby', panel.id + '-tab');
+        panel.innerHTML = `<form class="studio-request" aria-labelledby="${panel.id}-request">
+            <h2 id="${panel.id}-request">New request</h2>
+            <div class="studio-source">
+                <label>Data source<select class="source"><option value="sample">Studio sample</option>
+                    <option value="active">Active Cipher table</option></select></label>
+                <p class="input-info" role="status"></p>
+                <details class="source-preview" hidden><summary>${design.preview}</summary><div class="preview-content"></div></details>
+            </div>
+            <div class="studio-prompt">
+                <label>Request<textarea required maxlength="4000" rows="5" placeholder="${design.prompt}"></textarea></label>
+            </div>
+            <div class="studio-actions">
+                <button class="button primary submit" type="submit">${design.action}</button>
+                <p class="run-state" role="status"></p>
+            </div>
+            <div class="studio-options">
+                <details><summary>Example requests</summary><div class="studio-presets"></div></details>
+                <details><summary>Model settings</summary>
+                    <div class="studio-model">
+                        <label>Provider<select class="provider"><option>Ollama</option><option>OpenAI</option><option>NVIDIA</option></select></label>
+                        <label>Model<input class="model" required maxlength="128" value="qwen3:4b"></label>
+                        <label class="key-label" hidden><span class="key-provider">API key</span><input type="password" class="key" autocomplete="off"></label>
+                    </div>
+                </details>
+            </div>
+            </form>
+            <section class="studio-output" aria-labelledby="${panel.id}-output">
+                <h2 id="${panel.id}-output">${design.output}</h2>
+                <p class="studio-empty">Run a request to see results here.</p>
+                <div class="results"></div>
+            </section>`;
         $('#studio-dashboards').append(panel);
         const find = selector => panel.querySelector(selector);
         const inputInfo = find('.input-info');
+        const disclosure = find('.source-preview');
+        const previewContent = find('.preview-content');
+        const submit = find('.submit');
         let revision = 0, hasInput = false, busy = false;
-        const updateButton = () => { find('.submit').disabled = !runtime.ready || busy || !hasInput; };
+        const updateButton = () => { submit.disabled = !runtime.ready || busy || !hasInput; };
         async function preview() {
             const current = ++revision;
             hasInput = false;
             updateButton();
             inputInfo.textContent = 'Loading input…';
+            disclosure.hidden = true;
+            previewContent.replaceChildren();
             try {
                 const input = await api('GET', '/api/studio/input?view=' + view.id + '&use_active=' + (find('.source').value === 'active'));
                 if (revision !== current) return;
-                inputInfo.innerHTML = '<strong>' + esc(input.name) + '</strong><p>' + fmt(input.rows) + ' rows · ' +
-                    fmt(input.columns.length) + ' columns' + (view.id === 'explore' ? ' · ' + fmt(input.missing) + ' missing values' : '') + '</p>';
+                const name = document.createElement('strong');
+                name.textContent = input.name;
+                inputInfo.replaceChildren(name, ' · ' + fmt(input.rows) + ' rows · ' + fmt(input.columns.length) + ' columns' +
+                    (view.id === 'explore' ? ' · ' + fmt(input.missing) + ' missing values' : ''));
                 if (view.id === 'sql') {
                     const schema = document.createElement('div');
-                    schema.className = 'studio-presets';
+                    schema.className = 'studio-shortcuts';
                     for (const table of input.tables) {
                         const button = document.createElement('button');
                         button.type = 'button';
-                        button.className = 'button';
+                        button.className = 'workflow-link';
                         button.textContent = table;
                         button.onclick = () => {
                             find('textarea').value = 'Return five rows from the table "' + table + '".';
@@ -1361,12 +1646,13 @@ document.addEventListener('DOMContentLoaded', () => {
                         };
                         schema.append(button);
                     }
-                    inputInfo.append('Tables', schema);
+                    previewContent.append(schema);
                 } else if (view.id === 'explore') {
-                    inputInfo.append(studioTable({columns: ['Field', 'Type', 'Missing'],
+                    previewContent.append(studioTable({columns: ['Field', 'Type', 'Missing'],
                         data: input.fields.map(field => [field.name, field.type, field.missing])}));
                 }
-                if (view.id !== 'explore') inputInfo.append(studioTable(input.preview));
+                if (view.id !== 'explore') previewContent.append(studioTable(input.preview));
+                disclosure.hidden = false;
                 hasInput = true;
             } catch (error) { if (revision === current) inputInfo.textContent = error.message; }
             updateButton();
@@ -1376,11 +1662,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const label = document.createElement('label');
             label.className = 'sql-chart-option';
             label.innerHTML = '<input type="checkbox" class="with-chart"> Include a chart in the answer';
-            find('.submit').before(label);
+            find('.studio-prompt').append(label);
         }
         if (view.id === 'pipelines') {
             const builder = document.createElement('div');
-            builder.className = 'studio-presets';
+            builder.className = 'studio-shortcuts';
             builder.setAttribute('role', 'group');
             builder.setAttribute('aria-label', 'Append workflow steps');
             for (const [name, instruction] of Object.entries({
@@ -1389,7 +1675,7 @@ document.addEventListener('DOMContentLoaded', () => {
             })) {
                 const step = document.createElement('button');
                 step.type = 'button';
-                step.className = 'button';
+                step.className = 'workflow-link';
                 step.textContent = '+ ' + name;
                 step.onclick = () => {
                     const editor = find('textarea');
@@ -1398,7 +1684,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 };
                 builder.append(step);
             }
-            find('form').prepend(builder);
+            find('.studio-prompt').append(builder);
         }
         find('.provider').onchange = () => {
             const provider = find('.provider').value;
@@ -1408,9 +1694,10 @@ document.addEventListener('DOMContentLoaded', () => {
             find('.model').value = {Ollama: 'qwen3:4b', OpenAI: 'gpt-4o-mini',
                 NVIDIA: 'nvidia/nemotron-3-ultra-550b-a55b'}[provider];
         };
+        find('.model').addEventListener('invalid', event => { event.target.closest('details').open = true; });
         for (const prompt of design.presets) {
             const chip = document.createElement('button');
-            chip.className = 'button';
+            chip.className = 'workflow-link';
             chip.type = 'button';
             chip.textContent = prompt;
             chip.onclick = () => { find('textarea').value = prompt; find('textarea').focus(); };
@@ -1418,7 +1705,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         find('form').onsubmit = async event => {
             event.preventDefault();
-            if (!hasInput || busy) return;
+            if (!runtime.ready || !hasInput || busy) return;
             busy = true;
             updateButton();
             const question = find('textarea').value.trim();
@@ -1430,6 +1717,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     key: find('.provider').value !== 'Ollama' ? find('.key').value || null : null,
                     charts: Boolean(find('.with-chart')?.checked), use_active: find('.source').value === 'active'});
                 renderStudioResult(find('.results'), question, result);
+                find('.studio-empty').hidden = true;
                 status.textContent = 'Complete';
             } catch (error) { status.textContent = error.message; }
             finally { busy = false; updateButton(); }
@@ -1438,16 +1726,41 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function showStudioDashboard() {
-        for (const [id, {panel, preview}] of studioDashboards) {
-            panel.hidden = id !== studioChooser.value;
-            if (panel.hidden) continue;
-            preview();
-            panel.querySelectorAll('.js-plotly-plot').forEach(el => {
-                Plotly.Plots.resize(el).catch(() => { /* A dashboard may be hidden while resizing. */ });
-            });
+        const tab = studioChooser.querySelector('[aria-selected="true"]');
+        if (!tab) return;
+        const {panel, preview} = studioDashboards.get(tab.dataset.studio);
+        preview();
+        for (const chart of panel.querySelectorAll('.js-plotly-plot')) {
+            Plotly.Plots.resize(chart).catch(() => { /* A dashboard may be hidden while resizing. */ });
         }
     }
-    studioChooser.addEventListener('change', showStudioDashboard);
+
+    function selectStudioTab(tab) {
+        if (tab.getAttribute('aria-selected') === 'true') return;
+        for (const button of studioChooser.children) {
+            const selected = button === tab;
+            button.setAttribute('aria-selected', String(selected));
+            button.tabIndex = selected ? 0 : -1;
+            studioDashboards.get(button.dataset.studio).panel.hidden = !selected;
+        }
+        showStudioDashboard();
+    }
+
+    studioChooser.addEventListener('click', event => {
+        const tab = event.target.closest('[role="tab"]');
+        if (tab) selectStudioTab(tab);
+    });
+    studioChooser.addEventListener('keydown', event => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        const tabs = [...studioChooser.children];
+        const current = tabs.indexOf(event.target);
+        if (current === -1) return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+            (current + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+        selectStudioTab(tabs[next]);
+        tabs[next].focus();
+    });
 
     async function loadStudio() {
         if (!workspaceReady || studioLoading) return;
@@ -1456,16 +1769,30 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
         studioLoading = true;
+        const status = $('#studio-status');
+        status.textContent = 'Loading Studio…';
         try {
             const runtime = await api('GET', '/api/studio');
-            for (const view of runtime.views) createStudioDashboard(view, runtime);
-            studioChooser.replaceChildren(...runtime.views.map(view => new Option(view.name, view.id)));
-            studioChooser.disabled = !runtime.views.length;
-            $('#studio-status').textContent = runtime.ready ? '' : runtime.available ?
+            for (const view of runtime.views) {
+                if (!studioDesign[view.id]) continue;
+                createStudioDashboard(view, runtime);
+                const {panel} = studioDashboards.get(view.id);
+                const tab = document.createElement('button');
+                tab.type = 'button';
+                tab.id = panel.id + '-tab';
+                tab.dataset.studio = view.id;
+                tab.textContent = view.name;
+                tab.setAttribute('role', 'tab');
+                tab.setAttribute('aria-controls', panel.id);
+                studioChooser.append(tab);
+            }
+            const firstTab = studioChooser.firstElementChild;
+            studioChooser.hidden = !firstTab;
+            status.textContent = !firstTab ? 'No Studio tools are available.' : runtime.ready ? '' : runtime.available ?
                 'Install the local agents with Install-Studio.ps1 to run a workflow.' : 'Agent runs require the local Cipher desktop workspace.';
             studioLoaded = true;
-            showStudioDashboard();
-        } catch (error) { $('#studio-status').textContent = error.message; }
+            if (firstTab) selectStudioTab(firstTab);
+        } catch (error) { status.textContent = error.message; }
         finally { studioLoading = false; }
     }
 
@@ -1488,19 +1815,23 @@ document.addEventListener('DOMContentLoaded', () => {
                 counts.warned ? fmt(counts.warned) + (counts.warned === 1 ? ' warning' : ' warnings') : '',
                 counts.failed ? fmt(counts.failed) + ' failed' : '',
             ].filter(Boolean).join(' · ')
-            : run?.verdict || 'Run a pipeline to inspect its steps.';
+            : run?.verdict || '';
         const join = run?.join;
-        $('#pipeline-run-sources').textContent = run
-            ? [sourceLabel(join?.sources || run.sources), run.snapshot_id].filter(Boolean).join(' · ') : '';
+        const sources = $('#pipeline-run-sources');
+        const filenames = sourceLabel(join?.sources || run?.sources);
+        sources.textContent = filenames ? 'Run inputs · ' + filenames : '';
+        sources.dataset.hoverLabel = run?.snapshot_id ? 'Snapshot ' + run.snapshot_id : '';
         const stages = Object.entries(pipelineStages).map(([name, label]) => {
             const item = document.createElement('li');
             const ok = stageStatus.get(name);
             item.dataset.state = ok === undefined ? 'pending' : ok ? 'complete' : 'failed';
             const marker = document.createElement('span');
-            marker.textContent = ok === undefined ? '–' : ok ? '✓' : '×';
+            marker.className = 'pipeline-stage-marker';
             marker.setAttribute('aria-hidden', 'true');
-            item.setAttribute('aria-label', label + ', ' + (ok === undefined ? 'not run' : item.dataset.state));
-            item.append(marker, label);
+            const status = document.createElement('span');
+            status.className = 'pipeline-stage-status';
+            status.textContent = ok === undefined ? (run ? 'Not run' : 'Awaiting run') : ok ? 'Complete' : 'Failed';
+            item.append(marker, label, status);
             return item;
         });
         $('#pipeline-stages').replaceChildren(...stages);
@@ -1524,30 +1855,28 @@ document.addEventListener('DOMContentLoaded', () => {
             const overview = await api('GET', '/api/pipeline/workbench');
             if (request !== pipelineView.revision) return;
             const dataset = $('#pipeline-dataset');
-            dataset.textContent = overview.table
-                ? [overview.dataset, overview.table, overview.snapshot_id].filter(Boolean).join(' · ')
-                : 'Import a dataset to start a pipeline.';
-            dataset.title = dataset.textContent;
+            dataset.textContent = overview.table ? 'Active table · ' + overview.table : '';
+            dataset.dataset.hoverLabel = [overview.dataset, overview.table, overview.snapshot_id].filter(Boolean).join(' · ');
             $('#pipeline-run').disabled = !overview.sources.length;
             pipelineList($('#pipeline-inputs'), overview.sources.map(path => sourceLabel([path])));
             const join = overview.join;
             $('#pipeline-join').textContent = join
                 ? `${join.kind === 'left' ? 'Left' : 'Inner'} join on ${join.left}.${join.left_key} and ${join.right}.${join.right_key} · ${fmt(join.rows)} rows`
                     + (join.sources.length ? ' · ' + sourceLabel(join.sources) : '')
-                : '';
+                : overview.sources.length ? '' : 'Import a dataset to start a pipeline.';
             const runs = $('#pipeline-run-select');
             const chosenRun = runs.value;
             pipelineView.runs = overview.runs;
             optionsFor(runs, overview.runs.map(run => [
                 run.id, (run.created_at ? new Date(run.created_at).toLocaleString() : 'Previous run')
                     + (run.id === overview.runs[0].id ? ' · Latest' : ''),
-            ]));
+            ]), overview.runs.length ? undefined : 'No runs yet');
             if (overview.runs.some(run => run.id === chosenRun)) runs.value = chosenRun;
             runs.disabled = !overview.runs.length;
             showPipelineRun();
             const profile = $('#pipeline-profile-table');
             const selected = overview.tables.includes(profile.value) ? profile.value : overview.table;
-            optionsFor(profile, overview.tables.map(table => [table, table]));
+            optionsFor(profile, overview.tables.map(table => [table, table]), overview.tables.length ? undefined : 'No tables');
             profile.value = selected || '';
             profile.disabled = !overview.tables.length;
             pipelineView.page = 1;
@@ -1566,6 +1895,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const previous = $('#pipeline-profile-prev');
         const next = $('#pipeline-profile-next');
         previous.disabled = next.disabled = true;
+        if (!table) previous.parentElement.hidden = true;
         target.replaceChildren();
         status.textContent = table ? 'Inspecting column values…' : 'Choose a dataset to inspect its columns.';
         if (!table) return;
@@ -1574,6 +1904,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const profile = await api('GET', '/api/pipeline/profile?' + query);
             if (request !== pipelineView.profileRevision) return;
             pipelineView.page = profile.page;
+            previous.parentElement.hidden = profile.pages <= 1;
             previous.disabled = profile.page <= 1;
             next.disabled = profile.page >= profile.pages;
             status.textContent = (profile.inspected_rows === profile.row_count
@@ -1611,69 +1942,560 @@ document.addEventListener('DOMContentLoaded', () => {
         finally { workInProgress = false; }
     });
 
-    const dataView = { page: 1, sort: '', direction: 'asc', search: '', revision: 0, source: null };
+    const dataView = {
+        revision: 0, source: null, table: '', columns: [], rows: [], visible: [], selected: null,
+        anchor: null, layout: null, layoutKey: '', rowOffsets: null,
+        edits: new Map(), undo: [], redo: [], dirty: false, loading: false, complete: false, sort: null, search: '',
+    };
+    const sheet = $('#data-results');
+    const sheetValue = $('#data-value');
+    const sheetRowHeight = 32;
+    const sheetWidthLimits = [56, 720];
+    const sheetHeightLimits = [24, 240];
+    const sheetZoomLevels = [75, 90, 100, 110, 125, 150];
+    const sheetNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+    const sheetPercent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 2 });
 
-    function drawTable(target, columns, rows, sort) {
+    function clampSheetSize(value, [min, max]) {
+        return Math.round(Math.min(max, Math.max(min, value)));
+    }
+
+    function readSheetLayout(key) {
+        const defaults = { widths: {}, heights: {}, formats: {}, zoom: 100, gridlines: true, freeze: true, wrap: false };
+        try {
+            const saved = JSON.parse(localStorage.getItem(key));
+            if (saved) {
+                const zoom = sheetZoomLevels.includes(saved.zoom) ? saved.zoom : 100;
+                return { ...defaults, ...saved, zoom };
+            }
+        } catch (_) { /* Storage may be disabled. */ }
+        return defaults;
+    }
+
+    function saveSheetLayout() {
+        try { localStorage.setItem(dataView.layoutKey, JSON.stringify(dataView.layout)); }
+        catch (_) { /* Keep the layout for the open sheet. */ }
+    }
+
+    function sheetColumnWidth(col) {
+        return dataView.layout.widths[col] ?? Math.max(120, Math.min(260, dataView.columns[col].length * 8 + 44));
+    }
+
+    function sheetRowSize(row) {
+        return dataView.layout.heights[row] ?? sheetRowHeight;
+    }
+
+    function scaleSheetSize(size) {
+        return Math.round(size * dataView.layout.zoom / 100);
+    }
+
+    function rebuildSheetOffsets() {
+        if (!Object.keys(dataView.layout.heights).length) {
+            dataView.rowOffsets = null;
+            return;
+        }
+        const offsets = [0];
+        let top = 0;
+        for (const row of dataView.visible) {
+            top += scaleSheetSize(sheetRowSize(row));
+            offsets.push(top);
+        }
+        dataView.rowOffsets = offsets;
+    }
+
+    function sheetRowOffset(index) {
+        return dataView.rowOffsets?.[index] ?? index * scaleSheetSize(sheetRowHeight);
+    }
+
+    function sheetIndexAt(offset) {
+        if (!dataView.rowOffsets) return Math.floor(offset / scaleSheetSize(sheetRowHeight));
+        let low = 0, high = dataView.visible.length;
+        while (low < high) {
+            const mid = Math.floor((low + high + 1) / 2);
+            if (sheetRowOffset(mid) <= offset) low = mid;
+            else high = mid - 1;
+        }
+        return low;
+    }
+
+    function sheetRange() {
+        const { selected, anchor, visible } = dataView;
+        if (!selected) return null;
+        const first = visible.indexOf((anchor || selected).row);
+        const last = visible.indexOf(selected.row);
+        return {
+            top: Math.min(first, last), bottom: Math.max(first, last),
+            left: Math.min(anchor?.col ?? selected.col, selected.col), right: Math.max(anchor?.col ?? selected.col, selected.col),
+        };
+    }
+
+    function sheetRangeCells(range = sheetRange()) {
+        const cells = [];
+        if (range) for (let index = range.top; index <= range.bottom; index++) {
+            for (let col = range.left; col <= range.right; col++) cells.push({ row: dataView.visible[index], col });
+        }
+        return cells;
+    }
+
+    function sheetCellKey(row, col) { return row * dataView.columns.length + col; }
+
+    function sheetCellFormat(row, col) { return dataView.layout.formats[sheetCellKey(row, col)] || {}; }
+
+    function formattedSheetValue(value, format) {
+        if (!format || value == null || typeof value === 'boolean' || !String(value).trim()) return value ?? '';
+        const number = Number(value);
+        if (!Number.isFinite(number)) return value;
+        return (format === 'percent' ? sheetPercent : sheetNumber).format(number);
+    }
+
+    function sheetResizeHandle(axis, index, name) {
+        const handle = document.createElement('span');
+        handle.className = 'sheet-resize';
+        handle.dataset.resize = axis;
+        handle.dataset.index = index;
+        handle.tabIndex = 0;
+        handle.setAttribute('role', 'separator');
+        handle.setAttribute('aria-label', 'Resize ' + name);
+        handle.setAttribute('aria-orientation', axis === 'column' ? 'vertical' : 'horizontal');
+        const column = axis === 'column';
+        const [min, max] = column ? sheetWidthLimits : sheetHeightLimits;
+        handle.setAttribute('aria-valuemin', min);
+        handle.setAttribute('aria-valuemax', max);
+        handle.setAttribute('aria-valuenow', column ? sheetColumnWidth(index) : sheetRowSize(index));
+        handle.dataset.hoverLabel = column ? 'Drag to resize column. Double-click to fit.' : 'Drag to resize row. Double-click to reset.';
+        return handle;
+    }
+
+    function drawTable(target, columns, rows) {
         const table = document.createElement('table');
         const heading = table.createTHead().insertRow();
-        columns.forEach(column => {
+        for (const column of columns) {
             const cell = document.createElement('th');
             cell.scope = 'col';
-            if (sort) {
-                const button = document.createElement('button');
-                button.type = 'button';
-                button.textContent = column;
-                if (dataView.sort === column) cell.setAttribute('aria-sort', dataView.direction === 'asc' ? 'ascending' : 'descending');
-                button.addEventListener('click', () => sort(column));
-                cell.append(button);
-            } else {
-                cell.textContent = column;
-            }
+            cell.textContent = column;
             heading.append(cell);
-        });
+        }
         const body = table.createTBody();
-        rows.forEach(record => {
+        for (const record of rows) {
             const row = body.insertRow();
-            columns.forEach(column => { row.insertCell().textContent = fmt(record[column]); });
-        });
+            for (const column of columns) row.insertCell().textContent = fmt(record[column]);
+        }
         target.replaceChildren(table);
+    }
+
+    function columnLetter(index) {
+        let label = '';
+        for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26))
+            label = String.fromCharCode(65 + (n - 1) % 26) + label;
+        return label;
+    }
+
+    function sheetCell(row, col) {
+        return dataView.edits.get(row * dataView.columns.length + col) ?? dataView.rows[row][dataView.columns[col]];
+    }
+
+    function renderSheetRows() {
+        const body = sheet.querySelector('tbody');
+        if (!body) return;
+        const { columns, visible, selected } = dataView;
+        const range = sheetRange();
+        const start = Math.max(0, sheetIndexAt(sheet.scrollTop) - 6);
+        const end = Math.min(visible.length, sheetIndexAt(sheet.scrollTop + sheet.clientHeight) + 8);
+        const rows = document.createDocumentFragment();
+        function spacer(height) {
+            if (height <= 0) return;
+            const row = rows.appendChild(document.createElement('tr'));
+            row.className = 'sheet-spacer';
+            row.setAttribute('aria-hidden', 'true');
+            const cell = row.insertCell();
+            cell.colSpan = columns.length + 1;
+            cell.style.height = height + 'px';
+        }
+        spacer(sheetRowOffset(Math.min(start, visible.length)));
+        let activeId = '';
+        for (let i = start; i < end; i++) {
+            const index = visible[i];
+            const row = rows.appendChild(document.createElement('tr'));
+            const height = scaleSheetSize(sheetRowSize(index)) + 'px';
+            row.style.setProperty('--sheet-cell-height', height);
+            row.setAttribute('role', 'row');
+            row.setAttribute('aria-rowindex', i + 2);
+            const heading = row.appendChild(document.createElement('th'));
+            heading.scope = 'row';
+            heading.setAttribute('role', 'rowheader');
+            heading.textContent = index + 1;
+            heading.append(sheetResizeHandle('row', index, 'row ' + (index + 1)));
+            columns.forEach((_, col) => {
+                const cell = row.insertCell();
+                cell.setAttribute('role', 'gridcell');
+                const value = sheetCell(index, col);
+                cell.dataset.row = index;
+                cell.dataset.col = col;
+                const format = sheetCellFormat(index, col);
+                const text = cell.appendChild(document.createElement('div'));
+                text.className = 'sheet-cell-text';
+                text.textContent = formattedSheetValue(value, format.number);
+                cell.dataset.hoverLabel = String(value ?? '');
+                if (format.bold) cell.style.fontWeight = '700';
+                if (format.italic) cell.style.fontStyle = 'italic';
+                if (format.align) cell.style.textAlign = format.align;
+                cell.id = 'sheet-cell-' + index + '-' + col;
+                if (dataView.edits.has(sheetCellKey(index, col))) cell.dataset.edited = '';
+                if (range && i >= range.top && i <= range.bottom && col >= range.left && col <= range.right)
+                    cell.setAttribute('aria-selected', 'true');
+                if (selected?.row === index && selected.col === col) {
+                    activeId = cell.id;
+                    cell.dataset.active = '';
+                }
+            });
+        }
+        spacer(sheetRowOffset(visible.length) - sheetRowOffset(end));
+        body.replaceChildren(rows);
+        if (activeId) sheet.setAttribute('aria-activedescendant', activeId);
+        else sheet.removeAttribute('aria-activedescendant');
+        sheet.setAttribute('aria-rowcount', visible.length + 1);
+    }
+
+    function buildSheet() {
+        const table = document.createElement('table');
+        table.className = 'sheet-table';
+        table.setAttribute('role', 'presentation');
+        const group = table.appendChild(document.createElement('colgroup'));
+        group.appendChild(document.createElement('col'));
+        const head = table.createTHead();
+        head.setAttribute('role', 'rowgroup');
+        const heading = head.insertRow();
+        heading.setAttribute('role', 'row');
+        heading.setAttribute('aria-rowindex', '1');
+        const label = heading.appendChild(document.createElement('th'));
+        label.className = 'sheet-corner';
+        label.scope = 'col';
+        label.setAttribute('role', 'columnheader');
+        label.textContent = '#';
+        for (const [index, column] of dataView.columns.entries()) {
+            group.appendChild(document.createElement('col'));
+            const cell = heading.appendChild(document.createElement('th'));
+            cell.scope = 'col';
+            cell.setAttribute('role', 'columnheader');
+            if (dataView.sort?.col === index)
+                cell.setAttribute('aria-sort', dataView.sort.direction === 1 ? 'ascending' : 'descending');
+            const button = cell.appendChild(document.createElement('button'));
+            button.type = 'button';
+            button.dataset.sort = index;
+            button.disabled = !dataView.complete;
+            button.textContent = columnLetter(index) + ' · ' + column;
+            button.dataset.hoverLabel = 'Sort by ' + column;
+            cell.append(sheetResizeHandle('column', index, 'column ' + columnLetter(index)));
+        }
+        table.createTBody().setAttribute('role', 'rowgroup');
+        sheet.setAttribute('aria-colcount', dataView.columns.length + 1);
+        sheet.replaceChildren(table);
+        applySheetLayout();
+    }
+
+    function applySheetLayout() {
+        const { layout, columns } = dataView;
+        sheet.style.setProperty('--sheet-scale', layout.zoom / 100);
+        sheet.toggleAttribute('data-unfrozen', !layout.freeze);
+        sheet.toggleAttribute('data-hide-grid', !layout.gridlines);
+        sheet.toggleAttribute('data-wrap', layout.wrap);
+        $('#data-zoom').value = layout.zoom;
+        $('#data-freeze').checked = layout.freeze;
+        $('#data-gridlines').checked = layout.gridlines;
+        $('#data-wrap').checked = layout.wrap;
+        const table = sheet.querySelector('.sheet-table');
+        if (!table) return;
+        const sizes = [scaleSheetSize(58), ...columns.map((_, index) => scaleSheetSize(sheetColumnWidth(index)))];
+        table.querySelectorAll('col').forEach((col, index) => { col.style.width = sizes[index] + 'px'; });
+        table.querySelectorAll('[data-resize="column"]').forEach((handle, index) => {
+            handle.setAttribute('aria-valuenow', sheetColumnWidth(index));
+        });
+        table.style.width = sizes.reduce((a, b) => a + b, 0) + 'px';
+        rebuildSheetOffsets();
+        renderSheetRows();
+    }
+
+    function syncSheetFormatControls() {
+        const { selected } = dataView;
+        const range = sheetRange();
+        const format = selected ? sheetCellFormat(selected.row, selected.col) : {};
+        $('#data-bold').setAttribute('aria-pressed', Boolean(format.bold));
+        $('#data-italic').setAttribute('aria-pressed', Boolean(format.italic));
+        $('#data-align').value = format.align || '';
+        $('#data-number').value = format.number || '';
+        $('#data-width').value = selected ? sheetColumnWidth(selected.col) : '';
+        $('#data-height').value = selected ? sheetRowSize(selected.row) : '';
+        for (const control of $$('#data-bold, #data-italic, #data-align, #data-number, #data-clear-format, #data-width, #data-height, #data-size'))
+            control.disabled = !selected;
+        $('#data-fill').disabled = !range || range.top === range.bottom;
+    }
+
+    function updateSheetStatus() {
+        const { rows, visible, edits, complete, loading } = dataView;
+        $('#data-state').textContent = loading ? 'Loading rows · ' + fmt(rows.length) + ' loaded'
+            : fmt(visible.length) + (dataView.search ? ' matching rows' : ' rows')
+              + (edits.size ? ' · ' + fmt(edits.size) + (dataView.dirty ? ' edited cells · CSV draft' : ' edited cells · CSV saved') : '');
+        $('#data-undo').disabled = !dataView.undo.length;
+        $('#data-redo').disabled = !dataView.redo.length;
+        for (const control of $$('#data-search, #data-find, #data-save')) control.disabled = !complete;
+    }
+
+    function syncSheetValue() {
+        const cell = dataView.selected;
+        const first = dataView.anchor || cell;
+        const address = ({row, col}) => columnLetter(col) + (row + 1);
+        sheetValue.disabled = !cell;
+        sheetValue.value = cell ? sheetCell(cell.row, cell.col) ?? '' : '';
+        $('#data-address').value = cell ? (address(first) === address(cell) ? address(cell) : address(first) + ':' + address(cell)) : '';
+        syncSheetFormatControls();
+    }
+
+    function updateSheetOrder() {
+        const { rows, search, sort, columns } = dataView;
+        const indices = rows.map((_, index) => index).filter(row =>
+            !search || columns.some((_, col) => String(sheetCell(row, col) ?? '').toLowerCase().includes(search))
+        );
+        if (sort) {
+            const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+            indices.sort((a, b) => {
+                const left = sheetCell(a, sort.col), right = sheetCell(b, sort.col);
+                if (left == null || right == null) return Number(left == null) - Number(right == null);
+                const order = typeof left === 'number' && typeof right === 'number'
+                    ? left - right : collator.compare(String(left), String(right));
+                return sort.direction * order;
+            });
+        }
+        dataView.visible = indices;
+        if (dataView.selected && !indices.includes(dataView.selected.row)) dataView.selected = null;
+        if (dataView.anchor && !indices.includes(dataView.anchor.row)) dataView.anchor = dataView.selected;
+        rebuildSheetOffsets();
+        syncSheetValue();
+        renderSheetRows();
+        updateSheetStatus();
     }
 
     async function fetchTable() {
         const request = ++dataView.revision;
         const tableName = $('#data-table-select').value;
+        const layoutKey = 'cipher-sheet:' + JSON.stringify([state.status?.source_paths, state.status?.snapshot_id, tableName]);
+        Object.assign(dataView, {
+            table: tableName, columns: [], rows: [], visible: [], edits: new Map(), undo: [], redo: [],
+            selected: null, anchor: null, layoutKey, layout: readSheetLayout(layoutKey), rowOffsets: null,
+            sort: null, search: '', dirty: false, loading: !!tableName, complete: false,
+        });
         const analyze = $('#analyze-table');
         analyze.disabled = !tableName || tableName === state.status?.table_name;
-        analyze.textContent = analyze.disabled ? 'Active for analysis' : 'Analyze this table';
-        const status = $('#data-state');
-        const results = $('#data-results');
-        const previous = $('#data-prev');
-        const next = $('#data-next');
-        previous.disabled = next.disabled = true;
-        status.textContent = 'Loading rows…';
-        const query = new URLSearchParams({ table_name: tableName, page: dataView.page, search: dataView.search });
-        if (dataView.sort) {
-            query.set('sort_col', dataView.sort);
-            query.set('sort_dir', dataView.direction);
-        }
+        analyze.textContent = tableName && analyze.disabled ? 'Active for analysis' : 'Analyze this table';
+        $('#data-search').value = '';
+        sheet.replaceChildren();
+        sheet.removeAttribute('aria-activedescendant');
+        sheet.setAttribute('aria-rowcount', '0');
+        sheet.setAttribute('aria-colcount', '0');
+        syncSheetValue();
+        updateSheetStatus();
+        if (!tableName) return;
+        const params = new URLSearchParams({ table_name: tableName, page_size: 500 });
         try {
-            const result = await api('GET', '/api/table/data?' + query);
-            if (request !== dataView.revision) return;
-            dataView.page = result.page;
-            status.textContent = result.total_rows ? fmt(result.total_rows) + ' rows · Page ' + result.page + ' of ' + result.total_pages : 'No matching rows.';
-            drawTable(results, result.columns, result.rows, column => {
-                dataView.direction = dataView.sort === column && dataView.direction === 'asc' ? 'desc' : 'asc';
-                dataView.sort = column;
-                dataView.page = 1;
-                fetchTable();
-            });
-            previous.disabled = result.page <= 1;
-            next.disabled = result.page >= result.total_pages;
+            let page = 1;
+            let totalPages;
+            do {
+                params.set('page', page);
+                const result = await api('GET', '/api/table/data?' + params);
+                if (request !== dataView.revision) return;
+                totalPages = result.total_pages;
+                if (page === 1) {
+                    dataView.columns = result.columns;
+                    buildSheet();
+                }
+                const offset = dataView.rows.length;
+                dataView.rows.push(...result.rows);
+                dataView.visible.push(...result.rows.map((_, i) => offset + i));
+                rebuildSheetOffsets();
+                renderSheetRows();
+                updateSheetStatus();
+            } while (++page <= totalPages);
+            dataView.complete = true;
+            dataView.loading = false;
+            sheet.querySelectorAll('[data-sort]').forEach(button => { button.disabled = false; });
+            updateSheetStatus();
         } catch (error) {
             if (request !== dataView.revision) return;
-            status.textContent = error.message;
-            results.replaceChildren();
+            dataView.loading = false;
+            $('#data-state').textContent = 'Could not load the full sheet. ' + error.message;
         }
+    }
+
+    function setSheetCell(row, col, value) {
+        const key = sheetCellKey(row, col);
+        if (String(dataView.rows[row][dataView.columns[col]] ?? '') === String(value ?? '')) dataView.edits.delete(key);
+        else dataView.edits.set(key, value);
+        dataView.dirty = dataView.edits.size > 0;
+    }
+
+    function editSheetCell(value) {
+        const { selected } = dataView;
+        if (!selected) return;
+        editSheetCells([{ ...selected, after: value }]);
+    }
+
+    function editSheetCells(cells) {
+        const changes = cells.map(cell => ({ ...cell, before: sheetCell(cell.row, cell.col) }))
+            .filter(({ before, after }) => String(before ?? '') !== String(after ?? ''));
+        recordSheetChange('value', changes);
+    }
+
+    function formatSheetCells(patch) {
+        const changes = sheetRangeCells().map(({ row, col }) => {
+            const before = sheetCellFormat(row, col);
+            return { row, col, before, after: patch ? { ...before, ...patch } : {} };
+        });
+        recordSheetChange('format', changes);
+    }
+
+    function recordSheetChange(kind, changes) {
+        if (!changes.length) return;
+        const entry = { kind, changes };
+        dataView.undo.push(entry);
+        dataView.redo.length = 0;
+        applySheetChange(entry, 'after');
+    }
+
+    function applySheetChange({ kind, changes }, field) {
+        if (kind === 'value') {
+            for (const change of changes) setSheetCell(change.row, change.col, change[field]);
+            updateSheetOrder();
+        } else {
+            const formats = dataView.layout.formats;
+            for (const change of changes) {
+                const key = sheetCellKey(change.row, change.col);
+                const format = change[field];
+                if (Object.values(format).some(Boolean)) formats[key] = format;
+                else delete formats[key];
+            }
+            saveSheetLayout();
+            syncSheetFormatControls();
+            renderSheetRows();
+            updateSheetStatus();
+        }
+    }
+
+    function stepSheetHistory(from, to, field) {
+        const change = from.pop();
+        if (!change) return;
+        to.push(change);
+        applySheetChange(change, field);
+    }
+
+    function selectSheetCell(row, col, reveal = false, extend = false) {
+        if (!extend || !dataView.anchor) dataView.anchor = { row, col };
+        dataView.selected = { row, col };
+        syncSheetValue();
+        if (reveal) {
+            const index = dataView.visible.indexOf(row);
+            const y = sheetRowOffset(index);
+            const bottom = sheetRowOffset(index + 1) + sheet.querySelector('thead').offsetHeight;
+            if (y < sheet.scrollTop) sheet.scrollTop = y;
+            else if (bottom > sheet.scrollTop + sheet.clientHeight) sheet.scrollTop = bottom - sheet.clientHeight;
+        }
+        const cell = document.getElementById('sheet-cell-' + row + '-' + col);
+        if (cell) {
+            const range = sheetRange();
+            for (const tr of sheet.querySelectorAll('tbody tr[aria-rowindex]')) {
+                const index = Number(tr.getAttribute('aria-rowindex')) - 2;
+                for (const td of tr.querySelectorAll('td[data-col]')) {
+                    const column = Number(td.dataset.col);
+                    const within = index >= range.top && index <= range.bottom && column >= range.left && column <= range.right;
+                    if (within) td.setAttribute('aria-selected', 'true');
+                    else td.removeAttribute('aria-selected');
+                    td.toggleAttribute('data-active', td === cell);
+                }
+            }
+            sheet.setAttribute('aria-activedescendant', cell.id);
+        } else {
+            renderSheetRows();
+        }
+        if (reveal) {
+            const target = document.getElementById('sheet-cell-' + row + '-' + col);
+            if (target) {
+                const bounds = target.getBoundingClientRect(), view = sheet.getBoundingClientRect();
+                const gutter = sheet.querySelector('.sheet-corner').offsetWidth;
+                if (bounds.left < view.left + gutter) sheet.scrollLeft -= view.left + gutter - bounds.left;
+                else if (bounds.right > view.left + sheet.clientWidth) sheet.scrollLeft += bounds.right - view.left - sheet.clientWidth;
+            }
+        }
+    }
+
+    function canLeaveSheet() {
+        return !dataView.dirty || window.confirm('Leave this sheet with edits that have not been saved to CSV?');
+    }
+
+    function resizeSheet(axis, index, value) {
+        const column = axis === 'column';
+        const sizes = column ? dataView.layout.widths : dataView.layout.heights;
+        if (value == null) delete sizes[index];
+        else sizes[index] = clampSheetSize(value, column ? sheetWidthLimits : sheetHeightLimits);
+        applySheetLayout();
+        syncSheetFormatControls();
+        saveSheetLayout();
+    }
+
+    function fitSheetColumn(index, header) {
+        const ctx = document.createElement('canvas').getContext('2d');
+        const button = header.querySelector('button');
+        const labelWidth = button.scrollWidth / (dataView.layout.zoom / 100);
+        if (!ctx) return labelWidth + 30;
+        ctx.font = '700 13px ' + getComputedStyle(sheet).fontFamily;
+        let width = labelWidth + 30;
+        for (let row = 0; row < dataView.rows.length; row++) {
+            const value = formattedSheetValue(sheetCell(row, index), sheetCellFormat(row, index).number);
+            for (const line of String(value).split('\n')) width = Math.max(width, ctx.measureText(line).width + 22);
+            if (width >= sheetWidthLimits[1]) break;
+        }
+        return width;
+    }
+
+    function copySheetSelection() {
+        const range = sheetRange();
+        const lines = [];
+        for (let row = range.top; row <= range.bottom; row++) {
+            const values = [];
+            for (let col = range.left; col <= range.right; col++) {
+                const text = String(sheetCell(dataView.visible[row], col) ?? '');
+                values.push(/[\t\r\n"]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text);
+            }
+            lines.push(values.join('\t'));
+        }
+        return lines.join('\r\n');
+    }
+
+    function parseSheetClipboard(text) {
+        const rows = [[]];
+        const field = /"(?:[^"]|"")*"(?=\t|\r|\n|$)|[^\t\r\n]*/y;
+        let offset = 0;
+        while (offset <= text.length) {
+            field.lastIndex = offset;
+            const value = field.exec(text)[0];
+            rows.at(-1).push(value.startsWith('"') && value.endsWith('"') && value.length > 1
+                ? value.slice(1, -1).replaceAll('""', '"') : value);
+            offset = field.lastIndex;
+            if (offset === text.length) break;
+            if (text[offset] === '\t') { offset++; continue; }
+            offset += text.startsWith('\r\n', offset) ? 2 : 1;
+            if (offset < text.length) rows.push([]);
+            else break;
+        }
+        return rows;
+    }
+
+    function pasteSheetSelection(text) {
+        const { visible, columns } = dataView;
+        const { top, left } = sheetRange();
+        const rows = parseSheetClipboard(text);
+        if (top + rows.length > visible.length || rows.some(row => left + row.length > columns.length)) {
+            showNotice('The pasted range extends past the sheet. Select a cell with more room.');
+            return;
+        }
+        editSheetCells(rows.flatMap((row, i) => row.map((after, j) => ({ row: visible[top + i], col: left + j, after }))));
     }
 
     async function openData() {
@@ -1687,10 +2509,11 @@ document.addEventListener('DOMContentLoaded', () => {
         (state.status.profile?.tables || [state.status.table_name]).filter(Boolean).forEach(table => {
             options.add(new Option(table, table));
         });
-        options.value = state.status.table_name || '';
-        $('#data-search').value = '';
-        Object.assign(dataView, { page: 1, sort: '', direction: 'asc', search: '' });
-        fetchTable();
+        const signature = status => JSON.stringify([status?.source_paths, status?.snapshot_id, status?.table_name, status?.profile?.tables]);
+        const keepSheet = signature(source) === dataView.signature && [...options.options].some(option => option.value === dataView.table);
+        options.value = keepSheet ? dataView.table : state.status.table_name || '';
+        dataView.signature = signature(source);
+        if (!keepSheet) fetchTable();
         const relationships = $('#dataset-relationship-list');
         relationships.replaceChildren();
         (state.status.candidate_joins || []).slice(0, 8).forEach(candidate => {
@@ -1762,21 +2585,36 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function closeMenus() {
-        for (const menu of [settingsMenu, profileMenu]) {
-            menu.inert = true;
-            menu.hidden = true;
-        }
-        settingsButton.setAttribute('aria-expanded', 'false');
+        profileMenu.inert = true;
+        profileMenu.hidden = true;
         profileButton.setAttribute('aria-expanded', 'false');
     }
-    function toggleMenu(button, menu) {
-        const opening = menu.hidden;
-        closeMenus();
-        if (!opening) return;
-        menu.hidden = false;
-        menu.inert = false;
-        button.setAttribute('aria-expanded', 'true');
-        (menu.querySelector('button') || menu).focus();
+
+    function showProfilePage(name) {
+        const previous = profilePages.find(page => !page.hidden)?.dataset.profilePage;
+        const target = profilePages.find(page => page.dataset.profilePage === name);
+        if (!target) return;
+        for (const page of profilePages) page.hidden = page !== target;
+        const returnButton = name === 'main' && previous !== 'main'
+            ? target.querySelector(`[data-profile-open="${previous}"]`) : null;
+        (returnButton || target.querySelector('button')).focus({ preventScroll: true });
+    }
+
+    function openProfileMenu(page = 'main') {
+        profileMenu.hidden = false;
+        profileMenu.inert = false;
+        profileButton.setAttribute('aria-expanded', 'true');
+        showProfilePage(page);
+    }
+
+    function renderProfileName(displayName) {
+        const name = typeof displayName === 'string' ? displayName.trim() : '';
+        const label = name || 'Workspace owner';
+        const initials = label.split('@', 1)[0].split(/[\s._-]+/u)
+            .map(part => part.toLocaleUpperCase().match(/[\p{L}\p{N}]\p{M}*/u)?.[0]).filter(Boolean);
+        $('#profile-initials').textContent = (initials.length > 1 ? initials[0] + initials.at(-1) : initials[0]) || 'WO';
+        $('#profile-menu-name').textContent = label;
+        profileNameInput.value = name;
     }
     let activeJob = null;
 
@@ -1893,7 +2731,7 @@ document.addEventListener('DOMContentLoaded', () => {
     window.addEventListener('pywebviewready', enableFolderPicker);
     enableFolderPicker();
 
-    folderButtons.forEach(button => button.addEventListener('click', async () => {
+    async function chooseWorkspaceFolder() {
         if (!workspaceReady || workInProgress) return;
         workInProgress = true;
         folderButtons.forEach(control => { control.disabled = true; });
@@ -1908,38 +2746,226 @@ document.addEventListener('DOMContentLoaded', () => {
             if (state.activeFile?.startsWith('folder/')) state.activeFile = state.openFiles.at(-1)?.path || null;
             renderEditor();
             await loadWorkspace();
+            return true;
         } catch (error) {
             showNotice(error.message || String(error));
         } finally {
             workInProgress = false;
             folderButtons.forEach(control => { control.disabled = false; });
         }
-    }));
+    }
+    folderButtons.forEach(button => button.addEventListener('click', chooseWorkspaceFolder));
     $$('[data-refresh-context]').forEach(button => button.addEventListener('click', async () => {
         if (!workspaceReady || workInProgress) return;
         invalidateFolderView();
         await loadWorkspace();
     }));
 
+    function chatAttachmentList(attachments, removable = false) {
+        const list = document.createElement('div');
+        list.className = removable ? 'prompt-attachments' : 'chat-attachments';
+        const icons = { chat: 'icon-new-chat', dataset: 'icon-datasets', file: 'icon-attach' };
+        for (const item of attachments) {
+            const chip = document.createElement('div');
+            chip.className = 'attachment-chip';
+            chip.dataset.hoverLabel = item.name;
+            chip.innerHTML = `<svg class="nav-icon" aria-hidden="true"><use href="#${icons[item.kind] || icons.file}"/></svg><span></span>`;
+            chip.querySelector('span').textContent = item.name;
+            if (removable) {
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.setAttribute('aria-label', 'Remove ' + item.name);
+                remove.textContent = '×';
+                remove.disabled = attachButton.disabled;
+                remove.addEventListener('click', () => {
+                    draftAttachments.splice(draftAttachments.indexOf(item), 1);
+                    renderDraftAttachments();
+                    if (draftAttachments.length) $('#prompt-attachments button').focus();
+                    else attachButton.focus();
+                });
+                chip.append(remove);
+            }
+            list.append(chip);
+        }
+        return list;
+    }
+
+    function renderDraftAttachments() {
+        const region = $('#prompt-attachments');
+        region.replaceChildren(...chatAttachmentList(draftAttachments, true).children);
+        region.hidden = !draftAttachments.length || webSearchEnabled();
+    }
+
+    function webSearchEnabled() { return webButton.getAttribute('aria-pressed') === 'true'; }
+
+    function refreshPromptPlaceholder() {
+        promptInput.placeholder = webSearchEnabled() ? 'Search the web' :
+            homeCanvas.classList.contains('has-chat') ? 'Ask a follow-up' : 'Ask Cipher about your data';
+    }
+
+    function setWebSearch(enabled) {
+        if (attachmentMenu.matches(':popover-open')) attachmentMenu.hidePopover();
+        webButton.setAttribute('aria-pressed', String(enabled));
+        promptForm.toggleAttribute('data-web-search', enabled);
+        attachButton.disabled = enabled;
+        attachButton.dataset.hoverLabel = enabled ? 'Turn off Web to add attachments' : 'Add attachments';
+        refreshPromptPlaceholder();
+        renderDraftAttachments();
+    }
+
+    function stageAttachments(items) {
+        const known = new Set(draftAttachments.map(item => item.key));
+        const added = items.filter(item => {
+            if (known.has(item.key)) return false;
+            known.add(item.key);
+            return true;
+        });
+        const all = [...draftAttachments, ...added];
+        const error = $('#attachment-error');
+        const reject = message => {
+            if (attachmentDialog.open) {
+                error.textContent = message;
+                error.hidden = false;
+            } else showNotice(message);
+            return false;
+        };
+        if (all.length > 10 || all.filter(item => item.kind === 'chat').length > 5) {
+            return reject('Attach up to 10 items, including up to 5 chats.');
+        }
+        const datasets = all.filter(item => item.kind === 'dataset');
+        if (datasets.reduce((size, item) => size + (item.file?.size || item.size || 0), 0) > 50 * 1024 * 1024) {
+            return reject('Attached datasets must total 50 MB or less.');
+        }
+        draftAttachments.push(...added);
+        renderDraftAttachments();
+        return true;
+    }
+
+    const attachmentChoices = $('#attachment-choices');
+    const attachmentFilter = $('#attachment-filter');
+    const attachmentConfirm = $('#attachment-confirm');
+    let pickerItems = [];
+
+    function openAttachmentPicker(title, description, items) {
+        const staged = new Set(draftAttachments.map(item => item.key));
+        pickerItems = items;
+        $('#attachment-dialog-title').textContent = title;
+        $('#attachment-dialog-description').textContent = description;
+        attachmentFilter.value = '';
+        attachmentFilter.hidden = items.length === 0;
+        $('#attachment-error').hidden = true;
+        attachmentConfirm.disabled = true;
+        attachmentChoices.replaceChildren();
+        if (!items.length) attachmentChoices.textContent = 'Nothing available to attach.';
+        for (const [index, item] of items.entries()) {
+            const label = document.createElement('label');
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.value = index;
+            box.disabled = staged.has(item.key);
+            box.checked = box.disabled;
+            label.append(box, document.createTextNode(item.name));
+            attachmentChoices.append(label);
+        }
+        attachmentDialog.showModal();
+        (items.length ? attachmentFilter : $('#attachment-cancel')).focus();
+    }
+
+    function attachmentFiles(files, fromFolder) {
+        const items = [];
+        for (const file of files) {
+            const path = fromFolder ? file.webkitRelativePath || file.name : file.name;
+            if (fromFolder && path.split('/').some(part => part.startsWith('.'))) continue;
+            const dataset = /\.(csv|tsv|xlsx)$/i.test(file.name);
+            if (!dataset && !/\.(txt|md|json|ya?ml|toml|py|sql|log)$/i.test(file.name)) continue;
+            items.push({
+                key: JSON.stringify([path, file.size, file.lastModified]), kind: dataset ? 'dataset' : 'file',
+                name: path, file,
+            });
+        }
+        if (fromFolder) {
+            openAttachmentPicker('Attach from folder', 'Choose the supported files you want to include.', items);
+        } else {
+            if (items.length < files.length) showNotice('Choose a CSV, TSV, XLSX, or plain-text file.');
+            if (items.length && stageAttachments(items)) promptInput.focus({ preventScroll: true });
+        }
+    }
+
+    function findReferenceChats() {
+        const chats = new Map();
+        const current = conversationId || state.selectedSession;
+        for (const turn of state.sessions) {
+            const id = chatId(turn);
+            if (id === current) continue;
+            if (!chats.has(id)) chats.set(id, []);
+            chats.get(id).push(turn);
+        }
+        return [...chats].reverse().map(([id, turns]) => ({
+            key: 'chat:' + id, kind: 'chat', id, name: describeChat(id, turns).title,
+        }));
+    }
+
+    function changesAttachmentDataset() {
+        const datasets = draftAttachments.filter(item => item.kind === 'dataset');
+        const active = state.status?.source_paths || [];
+        return datasets.length > 0 &&
+            (active.length !== datasets.length || datasets.some(item => !active.includes(item.path)));
+    }
+
+    async function preparePromptAttachments() {
+        const datasets = draftAttachments.filter(item => item.kind === 'dataset');
+        const files = draftAttachments.filter(item => item.kind === 'file');
+        const referenceFiles = await Promise.all(files.map(async item => ({
+            name: Array.from(item.name).slice(-240).join(''),
+            text: Array.from(await item.file.slice(0, 12000).text()).slice(0, 3000).join(''),
+        })));
+        if (changesAttachmentDataset()) {
+            const body = new FormData();
+            const existing = datasets.filter(item => item.path);
+            const local = datasets.filter(item => item.file);
+            for (const item of existing) body.append('existing', item.path);
+            for (const item of local) body.append('files', item.file);
+            await runWorkspaceJob('/api/jobs/import', body);
+            conversationId = null;
+            dataView.signature = '';
+            await refreshStatus();
+            for (const [index, item] of local.entries()) {
+                item.path = state.status.source_paths[existing.length + index];
+                item.key = 'dataset:' + item.path;
+                delete item.file;
+            }
+            await loadWorkspace();
+            renderChat(true);
+        }
+        return {
+            reference_chats: draftAttachments.filter(item => item.kind === 'chat').map(item => item.id),
+            reference_files: referenceFiles, dataset_names: datasets.map(item => item.name),
+        };
+    }
+
     async function submitQuestion(question) {
         const value = question.trim();
         if (!value || !workspaceReady || workInProgress) return;
+        const search = webSearchEnabled();
         workInProgress = true;
-        sendPrompt.disabled = newChatButton.disabled = true;
+        sendPrompt.disabled = newChatButton.disabled = headerNewChat.disabled = attachButton.disabled = webButton.disabled = true;
+        if (attachmentMenu.matches(':popover-open')) attachmentMenu.hidePopover();
+        renderDraftAttachments();
         state.selectedSession = null;
         pendingQuestion = value;
-        sessionContext.textContent = 'Analyzing dataset…';
+        sessionContext.textContent = search ? 'Searching the web…' : 'Analyzing dataset…';
         sessionContext.hidden = false;
-        renderSuggestions();
         renderChat(true);
         showLoading();
         try {
-            if (!conversationId) await api('POST', '/api/sessions/new');
-            const result = await api('POST', '/api/ask', { question: value, conversation_id: conversationId });
+            const options = search ? {web_search: true} : await preparePromptAttachments();
+            if (!search && !conversationId) await api('POST', '/api/sessions/new');
+            const result = await api('POST', '/api/ask', { question: value, conversation_id: conversationId, ...options });
+            if (!search) draftAttachments.length = 0;
             await loadSessions();
             const latest = state.sessions.find(turn => turn.id === result.id);
             if (!latest) throw new Error('Reload Home to recover the saved answer.');
-            if (result.ok) latest.result = result;
+            if (result.ok && !search) latest.result = result;
             selectSession(latest.id, false);
         } catch (error) {
             if (!promptInput.value) promptInput.value = value;
@@ -1947,7 +2973,9 @@ document.addEventListener('DOMContentLoaded', () => {
             renderChat(true);
         } finally {
             workInProgress = false;
-            sendPrompt.disabled = newChatButton.disabled = false;
+            sendPrompt.disabled = newChatButton.disabled = headerNewChat.disabled = webButton.disabled = false;
+            attachButton.disabled = search;
+            renderDraftAttachments();
             hideLoading();
         }
     }
@@ -1963,18 +2991,263 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#snapshots-button').addEventListener('click', openSnapshots);
     $('#validate-data-button').addEventListener('click', runPipeline);
     $('#pipeline-run').addEventListener('click', runPipeline);
+    const renderSheetOnResize = new ResizeObserver(renderSheetRows);
+    renderSheetOnResize.observe(sheet);
+    sheet.addEventListener('scroll', renderSheetRows, { passive: true });
+    let sheetResize = null;
+    let rangePointer = null;
+    sheet.addEventListener('pointerdown', event => {
+        if (event.button !== 0) return;
+        const handle = event.target.closest('[data-resize]');
+        if (handle) {
+            event.preventDefault();
+            const bounds = handle.parentElement.getBoundingClientRect();
+            const frame = sheet.getBoundingClientRect();
+            const axis = handle.dataset.resize;
+            const index = Number(handle.dataset.index);
+            const column = axis === 'column';
+            const guide = document.createElement('span');
+            guide.className = 'sheet-guide';
+            guide.style.cssText = column
+                ? `left:${bounds.right}px;top:${frame.top}px;width:1px;height:${sheet.clientHeight}px`
+                : `left:${frame.left}px;top:${bounds.bottom}px;width:${sheet.clientWidth}px;height:1px`;
+            document.body.append(guide);
+            sheetResize = {
+                axis, index, guide, pointer: event.pointerId, column,
+                origin: column ? event.clientX : event.clientY,
+                edge: column ? bounds.right : bounds.bottom,
+                size: column ? sheetColumnWidth(index) : sheetRowSize(index),
+                value: null,
+            };
+            handle.setPointerCapture(event.pointerId);
+            return;
+        }
+        const cell = event.target.closest('td[data-row]');
+        if (!cell || event.pointerType === 'touch') return;
+        event.preventDefault();
+        if (document.activeElement === sheetValue) editSheetCell(sheetValue.value);
+        const row = Number(cell.dataset.row);
+        if (dataView.visible.includes(row)) {
+            selectSheetCell(row, Number(cell.dataset.col), false, event.shiftKey);
+            rangePointer = event.pointerId;
+            sheet.setAttribute('data-selecting', '');
+        }
+        sheet.focus({ preventScroll: true });
+    });
+    window.addEventListener('pointermove', event => {
+        if (sheetResize?.pointer === event.pointerId) {
+            const { column, origin, size, edge, guide } = sheetResize;
+            const delta = (column ? event.clientX : event.clientY) - origin;
+            const zoom = dataView.layout.zoom / 100;
+            sheetResize.value = clampSheetSize(size + delta / zoom, column ? sheetWidthLimits : sheetHeightLimits);
+            guide.style[column ? 'left' : 'top'] = edge + (sheetResize.value - size) * zoom + 'px';
+        } else if (rangePointer === event.pointerId) {
+            const cell = event.target.closest?.('td[data-row]');
+            if (!cell || !sheet.contains(cell)) return;
+            const row = Number(cell.dataset.row), col = Number(cell.dataset.col);
+            if (dataView.selected?.row !== row || dataView.selected.col !== col) selectSheetCell(row, col, false, true);
+        }
+    });
+    function finishSheetPointer(event) {
+        if (sheetResize?.pointer === event.pointerId) {
+            const { axis, index, value, guide } = sheetResize;
+            sheetResize = null;
+            guide.remove();
+            if (event.type === 'pointerup' && value != null) resizeSheet(axis, index, value);
+        }
+        if (rangePointer === event.pointerId) {
+            rangePointer = null;
+            sheet.removeAttribute('data-selecting');
+        }
+    }
+    window.addEventListener('pointerup', finishSheetPointer);
+    window.addEventListener('pointercancel', finishSheetPointer);
+    sheet.addEventListener('click', event => {
+        const cell = event.target.closest('td[data-row]');
+        const sort = event.target.closest('[data-sort]');
+        if (cell) {
+            sheet.focus({ preventScroll: true });
+            if (event.pointerType === 'touch' || !dataView.selected)
+                selectSheetCell(Number(cell.dataset.row), Number(cell.dataset.col));
+        } else if (sort) {
+            const col = Number(sort.dataset.sort);
+            dataView.sort = { col, direction: dataView.sort?.col === col ? -dataView.sort.direction : 1 };
+            sheet.scrollTop = 0;
+            for (const header of sheet.querySelectorAll('th[aria-sort]')) header.removeAttribute('aria-sort');
+            sort.closest('th').setAttribute('aria-sort', dataView.sort.direction === 1 ? 'ascending' : 'descending');
+            updateSheetOrder();
+        }
+    });
+    sheet.addEventListener('dblclick', event => {
+        const handle = event.target.closest('[data-resize]');
+        if (handle) {
+            const index = Number(handle.dataset.index);
+            resizeSheet(handle.dataset.resize, index, handle.dataset.resize === 'column' ? fitSheetColumn(index, handle.parentElement) : null);
+            return;
+        }
+        if (!event.target.closest('td[data-row]')) return;
+        sheetValue.focus();
+        sheetValue.select();
+    });
+    sheet.addEventListener('keydown', event => {
+        const handle = event.target.closest('[data-resize]');
+        if (handle && event.key.startsWith('Arrow')) {
+            const axis = handle.dataset.resize;
+            const column = axis === 'column';
+            const directions = column ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'];
+            if (!directions.includes(event.key)) return;
+            event.preventDefault();
+            const index = Number(handle.dataset.index);
+            const current = column ? sheetColumnWidth(index) : sheetRowSize(index);
+            resizeSheet(axis, index, current + (event.key === directions[0] ? -8 : 8));
+            sheet.querySelector(`[data-resize="${axis}"][data-index="${index}"]`)?.focus({preventScroll: true});
+            return;
+        }
+        if (event.target !== sheet || !dataView.visible.length) return;
+        const { selected, visible, columns } = dataView;
+        if (event.ctrlKey && ['z', 'y'].includes(event.key.toLowerCase())) {
+            event.preventDefault();
+            if (event.key.toLowerCase() === 'y' || event.shiftKey) $('#data-redo').click();
+            else $('#data-undo').click();
+            return;
+        }
+        const moves = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
+        if (Object.hasOwn(moves, event.key)) {
+            event.preventDefault();
+            const [dy, dx] = moves[event.key];
+            const row = selected ? visible.indexOf(selected.row) + dy : 0;
+            const col = selected ? selected.col + dx : 0;
+            selectSheetCell(visible[Math.max(0, Math.min(row, visible.length - 1))],
+                Math.max(0, Math.min(col, columns.length - 1)), true, event.shiftKey);
+        } else if (event.ctrlKey && event.key.toLowerCase() === 'd' && !$('#data-fill').disabled) {
+            event.preventDefault();
+            $('#data-fill').click();
+        } else if (selected && ['F2', 'Enter', 'Delete'].includes(event.key)) {
+            event.preventDefault();
+            if (event.key === 'Delete') editSheetCells(sheetRangeCells().map(cell => ({ ...cell, after: '' })));
+            else { sheetValue.focus(); sheetValue.select(); }
+        } else if (selected && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing) {
+            event.preventDefault();
+            sheetValue.focus();
+            sheetValue.value = event.key;
+        }
+    });
+    sheet.addEventListener('copy', event => {
+        if (event.target !== sheet || !dataView.selected) return;
+        event.clipboardData.setData('text/plain', copySheetSelection());
+        event.preventDefault();
+    });
+    sheet.addEventListener('paste', event => {
+        if (event.target !== sheet || !dataView.selected) return;
+        if (event.clipboardData.types.includes('text/plain')) pasteSheetSelection(event.clipboardData.getData('text/plain'));
+        event.preventDefault();
+    });
+    sheetValue.addEventListener('change', () => editSheetCell(sheetValue.value));
+    sheetValue.addEventListener('keydown', event => {
+        if (event.key === 'Tab' && dataView.selected) {
+            const { row, col } = dataView.selected;
+            const index = dataView.visible.indexOf(row);
+            const next = index * dataView.columns.length + col + (event.shiftKey ? -1 : 1);
+            if (next < 0 || next >= dataView.visible.length * dataView.columns.length) return;
+            event.preventDefault();
+            const nextRow = dataView.visible[Math.floor(next / dataView.columns.length)];
+            editSheetCell(sheetValue.value);
+            if (dataView.visible.includes(nextRow))
+                selectSheetCell(nextRow, next % dataView.columns.length, true);
+            sheet.focus({ preventScroll: true });
+        } else if (event.key === 'Enter' || event.key === 'Escape') {
+            event.preventDefault();
+            if (event.key === 'Enter') editSheetCell(sheetValue.value);
+            else syncSheetValue();
+            sheet.focus({ preventScroll: true });
+        }
+    });
+    $('#data-undo').addEventListener('click', () => stepSheetHistory(dataView.undo, dataView.redo, 'before'));
+    $('#data-redo').addEventListener('click', () => stepSheetHistory(dataView.redo, dataView.undo, 'after'));
+    $('#data-fill').addEventListener('click', () => {
+        const range = sheetRange();
+        const first = dataView.visible[range.top];
+        const cells = sheetRangeCells({ ...range, top: range.top + 1 });
+        editSheetCells(cells.map(cell => ({ ...cell, after: sheetCell(first, cell.col) ?? '' })));
+    });
+    for (const prop of ['bold', 'italic']) {
+        $('#data-' + prop).addEventListener('click', event => {
+            formatSheetCells({ [prop]: event.currentTarget.getAttribute('aria-pressed') !== 'true' });
+        });
+    }
+    for (const prop of ['align', 'number']) {
+        $('#data-' + prop).addEventListener('change', event => formatSheetCells({ [prop]: event.target.value }));
+    }
+    $('#data-clear-format').addEventListener('click', () => formatSheetCells(null));
+    $('#data-size').addEventListener('click', () => {
+        const range = sheetRange();
+        if (!range) return;
+        const width = $('#data-width').valueAsNumber, height = $('#data-height').valueAsNumber;
+        const { widths, heights } = dataView.layout;
+        if (Number.isFinite(width)) for (let col = range.left; col <= range.right; col++)
+            widths[col] = clampSheetSize(width, sheetWidthLimits);
+        if (Number.isFinite(height)) for (let i = range.top; i <= range.bottom; i++)
+            heights[dataView.visible[i]] = clampSheetSize(height, sheetHeightLimits);
+        applySheetLayout();
+        syncSheetFormatControls();
+        saveSheetLayout();
+    });
+    for (const input of $$('#data-width, #data-height')) input.addEventListener('keydown', event => {
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        $('#data-size').click();
+    });
+    for (const prop of ['zoom', 'gridlines', 'freeze', 'wrap']) {
+        $('#data-' + prop).addEventListener('change', event => {
+            if (!dataView.layout) return;
+            dataView.layout[prop] = prop === 'zoom' ? Number(event.target.value) : event.target.checked;
+            applySheetLayout();
+            saveSheetLayout();
+        });
+    }
+    $('#data-reset-size').addEventListener('click', () => {
+        if (!dataView.layout) return;
+        dataView.layout.widths = {};
+        dataView.layout.heights = {};
+        applySheetLayout();
+        syncSheetFormatControls();
+        saveSheetLayout();
+    });
+    $('#data-save').addEventListener('click', () => {
+        if (!dataView.complete) return;
+        const quote = value => '"' + String(value ?? '').replaceAll('"', '""') + '"';
+        const records = [dataView.columns.map(quote).join(',') + '\r\n'];
+        const order = dataView.sort && !dataView.search ? dataView.visible : dataView.rows.keys();
+        for (const row of order)
+            records.push(dataView.columns.map((_, col) => quote(sheetCell(row, col))).join(',') + '\r\n');
+        const href = URL.createObjectURL(new Blob(records, { type: 'text/csv;charset=utf-8' }));
+        const link = document.createElement('a');
+        link.href = href;
+        link.download = dataView.table + (dataView.edits.size ? '-edited' : '') + '.csv';
+        link.click();
+        dataView.dirty = false;
+        updateSheetStatus();
+        setTimeout(() => URL.revokeObjectURL(href), 30000);
+        showNotice('CSV copy downloaded.');
+    });
     $('#data-search-form').addEventListener('submit', event => {
         event.preventDefault();
-        dataView.search = $('#data-search').value.trim();
-        dataView.page = 1;
-        fetchTable();
+        if (!dataView.complete) return;
+        dataView.search = $('#data-search').value.trim().toLowerCase();
+        sheet.scrollTop = 0;
+        updateSheetOrder();
     });
-    $('#data-table-select').addEventListener('change', () => {
-        Object.assign(dataView, { page: 1, sort: '', direction: 'asc' });
-        fetchTable();
+    $('#data-table-select').addEventListener('change', event => {
+        if (canLeaveSheet()) fetchTable();
+        else event.target.value = dataView.table;
+    });
+    window.addEventListener('beforeunload', event => {
+        if (!dataView.dirty) return;
+        event.preventDefault();
+        event.returnValue = true;
     });
     $('#analyze-table').addEventListener('click', async () => {
-        if (!workspaceReady || workInProgress) return;
+        if (!workspaceReady || workInProgress || !canLeaveSheet()) return;
         const button = $('#analyze-table');
         const name = $('#data-table-select').value;
         workInProgress = true;
@@ -1992,8 +3265,6 @@ document.addEventListener('DOMContentLoaded', () => {
             button.disabled = false;
         } finally { workInProgress = false; }
     });
-    $('#data-prev').addEventListener('click', () => { dataView.page -= 1; fetchTable(); });
-    $('#data-next').addEventListener('click', () => { dataView.page += 1; fetchTable(); });
     systemTheme.addEventListener('change', () => { if (preferredTheme === 'system') applyTheme('system'); });
     applyTheme(storedTheme());
 
@@ -2074,10 +3345,13 @@ document.addEventListener('DOMContentLoaded', () => {
             tools.querySelector('summary').focus();
             return;
         }
-        const menuButton = !settingsMenu.hidden ? settingsButton : !profileMenu.hidden ? profileButton : null;
-        if (menuButton) {
-            closeMenus();
-            menuButton.focus();
+        if (!profileMenu.hidden) {
+            event.preventDefault();
+            if (profilePages[0].hidden) showProfilePage('main');
+            else {
+                closeMenus();
+                profileButton.focus({ preventScroll: true });
+            }
             return;
         }
         const label = $('.sidecar :hover > .sidebar-label') ?? $('.sidecar :focus-visible > .sidebar-label');
@@ -2089,7 +3363,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const treeItem = $(`.workspace-tree-item[data-path="${CSS.escape(state.activeFile)}"]`);
         if (treeItem) treeItem.focus();
     });
-    newChatButton.addEventListener('click', async () => {
+    async function startNewChat() {
         if (!workspaceReady || workInProgress) return;
         workInProgress = true;
         try {
@@ -2098,22 +3372,235 @@ document.addEventListener('DOMContentLoaded', () => {
             resetStage();
             launchHeadlinePending = false;
             advanceHomeHeadline();
+            draftAttachments.length = 0;
+            setWebSearch(false);
             promptInput.value = '';
             promptInput.focus();
         } catch (error) {
             showNotice(error.message);
         } finally { workInProgress = false; }
+    }
+    newChatButton.addEventListener('click', startNewChat);
+    headerNewChat.addEventListener('click', startNewChat);
+    headerChatMenu.addEventListener('click', () => {
+        if (chatMenuContext?.trigger === headerChatMenu) {
+            closeChatMenu(true);
+            return;
+        }
+        const chat = getActiveChat();
+        if (chat) openChatMenu(chat, headerChatMenu);
     });
-    settingsButton.addEventListener('click', () => toggleMenu(settingsButton, settingsMenu));
-    profileButton.addEventListener('click', () => toggleMenu(profileButton, profileMenu));
+    headerShareChat.addEventListener('click', () => {
+        const chat = getActiveChat();
+        if (chat) runChatAction(chat, 'share', headerShareChat);
+    });
+    webButton.addEventListener('click', () => {
+        setWebSearch(!webSearchEnabled());
+        promptInput.focus({ preventScroll: true });
+    });
+    attachButton.addEventListener('click', () => {
+        if (!workspaceReady || workInProgress) return;
+        if (attachmentMenu.matches(':popover-open')) {
+            attachmentMenu.hidePopover();
+            return;
+        }
+        attachmentMenu.showPopover({ source: attachButton });
+        const anchor = attachButton.getBoundingClientRect();
+        const width = attachmentMenu.offsetWidth;
+        const height = attachmentMenu.offsetHeight;
+        attachmentMenu.style.left = Math.max(8, Math.min(anchor.left, document.documentElement.clientWidth - width - 8)) + 'px';
+        attachmentMenu.style.top = Math.max(8, Math.min(anchor.top - height - 8, innerHeight - height - 8)) + 'px';
+        attachmentMenu.querySelector('button').focus({ preventScroll: true });
+    });
+    attachmentMenu.addEventListener('toggle', () => {
+        attachButton.setAttribute('aria-expanded', String(attachmentMenu.matches(':popover-open')));
+    });
+    attachmentMenu.addEventListener('keydown', event => {
+        if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const buttons = [...attachmentMenu.querySelectorAll('button')];
+        const index = buttons.indexOf(document.activeElement);
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+            : (index + (event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length;
+        buttons[next].focus({ preventScroll: true });
+    });
+    attachmentMenu.addEventListener('click', async event => {
+        const action = event.target.closest('[data-attachment-action]')?.dataset.attachmentAction;
+        if (!action) return;
+        attachmentMenu.hidePopover();
+        attachButton.focus({ preventScroll: true });
+        if (action === 'files' || action === 'folder') {
+            $('#attachment-' + action).click();
+        } else if (action === 'chats') {
+            openAttachmentPicker('Attach chat context', 'Use recent turns from another chat as context for this message.', findReferenceChats());
+        } else {
+            try {
+                const workspace = await api('GET', '/api/workspace/tree');
+                if (state.view !== 'home' || attachmentDialog.open || workInProgress) return;
+                const uploads = workspace.tree.find(node => node.path === '.')?.children?.find(node => node.path === 'data/raw');
+                const datasets = (uploads?.children || []).map(file => ({
+                    key: 'dataset:' + file.path, kind: 'dataset', name: file.name, path: file.path, size: file.size,
+                }));
+                openAttachmentPicker('Attach uploaded datasets', 'Selected datasets become the active data for this question.', datasets);
+            } catch (error) {
+                showNotice(error.message);
+            }
+        }
+    });
+    for (const source of ['files', 'folder']) {
+        $('#attachment-' + source).addEventListener('change', event => {
+            const input = event.currentTarget;
+            if (input.files.length) attachmentFiles(input.files, source === 'folder');
+            input.value = '';
+        });
+    }
+    attachmentFilter.addEventListener('input', () => {
+        const term = attachmentFilter.value.toLowerCase().trim();
+        [...attachmentChoices.children].forEach((row, index) => {
+            row.hidden = !pickerItems[index].name.toLowerCase().includes(term);
+        });
+    });
+    attachmentChoices.addEventListener('change', () => {
+        attachmentConfirm.disabled = !attachmentChoices.querySelector('input:checked:not(:disabled)');
+    });
+    $('#attachment-cancel').addEventListener('click', () => attachmentDialog.close());
+    $('#attachment-dialog-form').addEventListener('submit', event => {
+        event.preventDefault();
+        const choices = attachmentChoices.querySelectorAll('input:checked:not(:disabled)');
+        if (!choices.length || !stageAttachments([...choices].map(box => pickerItems[box.value]))) return;
+        attachmentDialog.close();
+        promptInput.focus({ preventScroll: true });
+    });
+    attachmentDialog.addEventListener('close', () => {
+        pickerItems = [];
+        attachmentChoices.replaceChildren();
+    });
+    profileButton.addEventListener('click', () => {
+        if (!profileMenu.hidden) {
+            closeMenus();
+            profileButton.focus({ preventScroll: true });
+            return;
+        }
+        openProfileMenu();
+    });
+    profileMenu.addEventListener('click', event => {
+        const button = event.target.closest('[data-profile-open]');
+        if (button) showProfilePage(button.dataset.profileOpen);
+    });
+    profileNameForm.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (profileNameSave.disabled) return;
+        profileNameSave.disabled = profileNameInput.readOnly = true;
+        try {
+            const preferences = await api('PUT', '/api/preferences', {display_name: profileNameInput.value});
+            renderProfileName(preferences.display_name);
+            showNotice('Display name saved.');
+        } catch (error) {
+            showNotice(error.message);
+        } finally {
+            profileNameSave.disabled = profileNameInput.readOnly = false;
+        }
+    });
     document.addEventListener('click', event => {
-        if (!event.target.closest('.menu-popover, #settings-button, #profile-button')) closeMenus();
+        if (!event.target.closest('#profile-menu, #profile-button')) closeMenus();
+    });
+    const workspaceWelcomeKey = 'cipher-workspace-welcome';
+    $('#profile-log-out').addEventListener('click', async () => {
+        closeMenus();
+        if (accountMode) {
+            if (!canLeaveSheet()) return;
+            try {
+                await api('POST', '/api/auth/logout', {});
+                dataView.dirty = false;
+                reloadAccountWindows();
+            } catch (error) { showNotice(error.message); }
+            return;
+        }
+        try { sessionStorage.setItem(workspaceWelcomeKey, 'true'); }
+        catch (_) { /* The welcome screen still works for this page. */ }
+        workspaceWelcome.showModal();
+    });
+    workspaceWelcome.addEventListener('cancel', event => event.preventDefault());
+    $('#reopen-workspace').addEventListener('click', () => {
+        try { sessionStorage.removeItem(workspaceWelcomeKey); }
+        catch (_) { /* The welcome screen still works for this page. */ }
+        workspaceWelcome.close();
+        profileButton.focus({ preventScroll: true });
     });
     $('#run-pipeline-button').addEventListener('click', runPipeline);
     $('#reset-button').addEventListener('click', clearSessions);
+    const voiceButton = promptForm.querySelector('.prompt-voice');
+    const voiceStatus = promptForm.querySelector('.voice-status');
+    const dictationHelp = navigator.userAgent.includes('Windows')
+        ? 'Click in the prompt and press Windows + H for voice typing.'
+        : 'Use your keyboard’s dictation feature to enter text.';
+    let recognition = null;
+    function finishDictation(message = '') {
+        recognition = null;
+        voiceButton.setAttribute('aria-pressed', 'false');
+        voiceButton.setAttribute('aria-label', 'Start voice input');
+        voiceButton.dataset.hoverLabel = 'Start voice input';
+        voiceStatus.textContent = message;
+    }
+    voiceButton.addEventListener('click', () => {
+        promptInput.focus({ preventScroll: true });
+        if (recognition) {
+            recognition.stop();
+            return;
+        }
+        const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!Speech) {
+            finishDictation(dictationHelp);
+            return;
+        }
+        const session = new Speech();
+        recognition = session;
+        session.lang = navigator.language;
+        session.onresult = event => {
+            if (recognition !== session) return;
+            const words = event.results[event.resultIndex][0].transcript.trim();
+            if (!words) return;
+            const start = promptInput.selectionStart;
+            const end = promptInput.selectionEnd;
+            const prefix = /\S$/.test(promptInput.value.slice(0, start)) ? ' ' : '';
+            const suffix = /^\S/.test(promptInput.value.slice(end)) ? ' ' : '';
+            const room = promptInput.maxLength - promptInput.value.length + end - start;
+            promptInput.setRangeText((prefix + words + suffix).slice(0, room), start, end, 'end');
+            promptInput.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        session.onerror = event => {
+            if (recognition !== session) return;
+            finishDictation(event.error === 'no-speech' ? 'No speech heard. Try again.' : dictationHelp);
+        };
+        session.onend = () => { if (recognition === session) finishDictation(); };
+        try {
+            session.start();
+            voiceButton.setAttribute('aria-pressed', 'true');
+            voiceButton.setAttribute('aria-label', 'Stop voice input');
+            voiceButton.dataset.hoverLabel = 'Stop voice input';
+            voiceStatus.textContent = 'Listening…';
+        } catch {
+            finishDictation(dictationHelp);
+        }
+    });
+    function cancelDictation() {
+        const session = recognition;
+        finishDictation();
+        session?.abort();
+    }
+    promptForm.addEventListener('submit', cancelDictation);
+    document.addEventListener('click', event => {
+        if (recognition && !promptForm.contains(event.target)) cancelDictation();
+    }, true);
+    promptInput.addEventListener('keydown', event => {
+        if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+        event.preventDefault();
+        promptForm.requestSubmit();
+    });
     promptForm.addEventListener('submit', event => {
         event.preventDefault();
         if (!workspaceReady || workInProgress || !promptInput.value.trim()) return;
+        if (!webSearchEnabled() && changesAttachmentDataset() && (activeJob || !canLeaveSheet())) return;
         const question = promptInput.value;
         promptInput.value = '';
         promptInput.focus({ preventScroll: true });
@@ -2128,11 +3615,13 @@ document.addEventListener('DOMContentLoaded', () => {
             showNotice('Choose up to 10 CSV, TSV, or XLSX files totaling 50 MB or less.');
             return;
         }
+        if (!canLeaveSheet()) return;
         const body = new FormData();
         files.forEach(file => body.append('files', file));
         body.append('options', JSON.stringify(options));
         try {
             const result = await runWorkspaceJob('/api/jobs/import', body);
+            dataView.signature = '';
             await refreshStatus();
             resetStage();
             state.workspace = null;
@@ -2467,11 +3956,570 @@ document.addEventListener('DOMContentLoaded', () => {
         importFiles(reviewFiles, reviewOptions);
     });
 
+    function updateDesktopNavigation() {
+        $('[data-desktop-command="back"]').disabled = desktopHistoryIndex === 0;
+        $('[data-desktop-command="forward"]').disabled = desktopHistoryIndex === desktopHistory.length - 1;
+    }
+
+    function initDesktopBar() {
+        const native = window.pywebview?.api?.desktop_window;
+        const bar = $('#desktop-bar');
+        if (typeof native !== 'function' || !bar.hidden) return;
+        const triggers = $$('#desktop-menubar > button');
+        const maximizeButton = $('[data-desktop-command="maximize"]');
+        const helpDialog = $('#desktop-help-dialog');
+        let openTrigger = null, openMenu = null;
+        let editTarget = null, editRange = null;
+        let movingMenuFocus = false;
+
+        function updateMaximize(maximized) {
+            if (typeof maximized !== 'boolean') return;
+            bar.toggleAttribute('data-maximized', maximized);
+            maximizeButton.setAttribute('aria-label', maximized ? 'Restore window' : 'Maximize');
+        }
+
+        async function nativeCommand(command) {
+            if (command === 'close' && !canLeaveSheet()) return;
+            try {
+                const result = await native(command);
+                if (command === 'maximize' || command === 'state') updateMaximize(result);
+            } catch (error) { showNotice(error.message || String(error)); }
+        }
+
+        function captureEditContext(target = document.activeElement) {
+            editTarget = target;
+            const selection = window.getSelection();
+            editRange = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0).cloneRange() : null;
+        }
+
+        function canEdit(command) {
+            if (editTarget === sheet) {
+                if (command === 'undo' || command === 'redo') return !$('#data-' + command).disabled;
+                return Boolean(dataView.selected) && ['copy', 'paste', 'delete'].includes(command);
+            }
+            const inField = editTarget?.matches('textarea, input:is(:not([type]), [type="text"], [type="search"], [type="password"], [type="url"], [type="email"])');
+            const writable = (inField && !editTarget.readOnly && !editTarget.disabled) || editTarget?.isContentEditable;
+            const selected = editTarget?.isContentEditable ? Boolean(editRange) :
+                Boolean(inField && editTarget.selectionEnd > editTarget.selectionStart);
+            if (command === 'copy') return selected || Boolean(editRange);
+            if (command === 'cut' || command === 'delete') return writable && selected;
+            return Boolean(writable || (command === 'selectAll' && inField));
+        }
+
+        async function edit(command) {
+            editTarget?.focus({preventScroll: true});
+            if (editTarget === sheet) {
+                if (command === 'undo' || command === 'redo') $('#data-' + command).click();
+                else if (command === 'copy') await navigator.clipboard.writeText(copySheetSelection());
+                else if (command === 'delete') editSheetCells(sheetRangeCells().map(cell => ({...cell, after: ''})));
+                else if (command === 'paste') {
+                    const text = await navigator.clipboard.readText();
+                    if (text && document.activeElement === sheet && dataView.selected) pasteSheetSelection(text);
+                }
+                return;
+            }
+            if (editRange?.commonAncestorContainer.isConnected) {
+                const selection = window.getSelection();
+                selection.removeAllRanges();
+                selection.addRange(editRange);
+            }
+            if (command === 'paste') {
+                const target = editTarget;
+                const text = await navigator.clipboard.readText();
+                if (text && document.activeElement === target) document.execCommand('insertText', false, text);
+            } else document.execCommand(command);
+        }
+
+        const commands = {
+            'new-window': {label: 'New window', shortcut: 'Ctrl+Shift+N', run: () => nativeCommand('new')},
+            'new-chat': {label: 'New chat', shortcut: 'Ctrl+N', run: startNewChat, enabled: () => workspaceReady && !workInProgress},
+            'open-folder': {label: 'Open folder…', shortcut: 'Ctrl+O', enabled: () => workspaceReady && !workInProgress,
+                run: async () => { if (await chooseWorkspaceFolder()) switchView('workspace', true); }},
+            'import': {label: 'Import dataset…', run: () => fileUploadInput.click(),
+                enabled: () => workspaceReady && !workInProgress && !activeJob},
+            'snapshots': {label: 'Saved snapshots…', run: openSnapshots, enabled: () => workspaceReady},
+            'close': {label: 'Close window', shortcut: 'Ctrl+W', run: () => nativeCommand('close')},
+            'settings': {label: 'Settings…', shortcut: 'Ctrl+,', enabled: () => !appShell.hidden,
+                run: () => openProfileMenu('settings')},
+            'shortcuts': {label: 'Keyboard shortcuts', shortcut: 'Ctrl+/', run: () => showHelp('shortcuts')},
+            'about': {label: 'About Cipher', run: () => showHelp('about')},
+        };
+        const editItems = {undo: ['Undo', 'Ctrl+Z'], redo: ['Redo', 'Ctrl+Y'], cut: ['Cut', 'Ctrl+X'],
+            copy: ['Copy', 'Ctrl+C'], paste: ['Paste', 'Ctrl+V'], delete: ['Delete', 'Delete'], selectAll: ['Select all', 'Ctrl+A']};
+        for (const [id, [label, hint]] of Object.entries(editItems)) {
+            commands[id] = {label, hint, enabled: () => canEdit(id), run: () => edit(id)};
+        }
+        const views = sidebarTabButtons.map(tab => tab.dataset.view);
+        for (const tab of sidebarTabButtons) {
+            const view = tab.dataset.view;
+            commands[view] = {label: tab.getAttribute('aria-label') || tab.querySelector('.sidebar-label').textContent,
+                enabled: () => !appShell.hidden, run: () => switchView(view, true)};
+        }
+
+        const menuGroups = [
+            [['new-window', 'new-chat'], ['open-folder', 'import', 'snapshots'], ['close']],
+            [['undo', 'redo'], ['cut', 'copy', 'paste', 'delete', 'selectAll'], ['settings']],
+            [views],
+            [['shortcuts', 'about']],
+        ];
+        const historyShortcuts = {'Ctrl+[': -1, 'Ctrl+]': 1};
+        const shortcuts = new Map(Object.entries(commands).filter(([, command]) => command.shortcut)
+            .map(([id, {shortcut}]) => [shortcut, id]));
+
+        function showHelp(topic) {
+            $('#desktop-help-heading').textContent = topic === 'about' ? 'About Cipher' : 'Keyboard shortcuts';
+            const content = $('#desktop-help-content');
+            if (topic === 'about') {
+                const description = document.createElement('p');
+                description.textContent = 'Cipher is a local workspace for exploring datasets, running pipelines, and analyzing data with Studio.';
+                content.replaceChildren(description);
+            } else {
+                const list = document.createElement('dl');
+                const entries = [['Open menu bar', 'F10'], ['Previous view', 'Ctrl+['], ['Next view', 'Ctrl+]'],
+                    ...[...shortcuts].map(([key, id]) => [commands[id].label.replace(/…$/, ''), key])];
+                for (const [label, key] of entries) {
+                    const term = document.createElement('dt');
+                    const value = document.createElement('dd');
+                    term.textContent = label;
+                    value.textContent = key;
+                    list.append(term, value);
+                }
+                content.replaceChildren(list);
+            }
+            helpDialog.showModal();
+        }
+
+        function moveHistory(delta) {
+            const next = desktopHistoryIndex + delta;
+            if (next < 0 || next >= desktopHistory.length) return;
+            desktopHistoryIndex = next;
+            switchView(desktopHistory[next], true, false);
+        }
+
+        function focusTrigger(trigger) {
+            triggers.forEach(button => { button.tabIndex = button === trigger ? 0 : -1; });
+            movingMenuFocus = true;
+            trigger.focus({preventScroll: true});
+            movingMenuFocus = false;
+        }
+
+        function closeDesktopMenu(restoreFocus = false) {
+            if (!openMenu) return;
+            const trigger = openTrigger;
+            openMenu.hidePopover();
+            trigger.setAttribute('aria-expanded', 'false');
+            openMenu = openTrigger = null;
+            if (restoreFocus) focusTrigger(trigger);
+        }
+
+        function showDesktopMenu(trigger, last = false) {
+            closeDesktopMenu();
+            closeMenus();
+            closeChatMenu();
+            openTrigger = trigger;
+            openMenu = document.getElementById(trigger.getAttribute('aria-controls'));
+            for (const item of openMenu.querySelectorAll('button')) {
+                const id = item.dataset.menuCommand;
+                item.setAttribute('aria-disabled', String(commands[id].enabled?.() === false));
+                if (item.getAttribute('role') === 'menuitemradio') item.setAttribute('aria-checked', String(id === state.view));
+            }
+            trigger.setAttribute('aria-expanded', 'true');
+            triggers.forEach(button => { button.tabIndex = button === trigger ? 0 : -1; });
+            const bounds = trigger.getBoundingClientRect();
+            openMenu.style.top = bar.getBoundingClientRect().bottom + 3 + 'px';
+            openMenu.style.left = '6px';
+            openMenu.showPopover();
+            openMenu.style.left = Math.max(6, Math.min(bounds.left, innerWidth - openMenu.offsetWidth - 6)) + 'px';
+            const items = openMenu.querySelectorAll('button');
+            items[last ? items.length - 1 : 0].focus({preventScroll: true});
+        }
+
+        async function runCommand(id) {
+            if (commands[id].enabled?.() === false) return;
+            try { await commands[id].run(); }
+            catch (error) { showNotice(error.message || String(error)); }
+        }
+
+        for (const [index, trigger] of triggers.entries()) {
+            const menu = document.getElementById(trigger.getAttribute('aria-controls'));
+            for (const [groupIndex, ids] of menuGroups[index].entries()) {
+                if (groupIndex) {
+                    const divider = document.createElement('div');
+                    divider.setAttribute('role', 'separator');
+                    menu.append(divider);
+                }
+                for (const id of ids) {
+                    const {label, shortcut, hint} = commands[id];
+                    const item = document.createElement('button');
+                    item.type = 'button';
+                    item.tabIndex = -1;
+                    item.dataset.menuCommand = id;
+                    item.setAttribute('role', views.includes(id) ? 'menuitemradio' : 'menuitem');
+                    item.textContent = label;
+                    if (shortcut || hint) {
+                        const key = document.createElement('kbd');
+                        key.textContent = shortcut || hint;
+                        key.setAttribute('aria-hidden', 'true');
+                        item.setAttribute('aria-keyshortcuts', key.textContent.replace('Ctrl', 'Control'));
+                        item.append(key);
+                    }
+                    menu.append(item);
+                }
+            }
+            trigger.addEventListener('pointerdown', () => { if (!openMenu) captureEditContext(); });
+            trigger.addEventListener('click', () => {
+                if (openTrigger === trigger) closeDesktopMenu(true);
+                else showDesktopMenu(trigger);
+            });
+            menu.addEventListener('click', event => {
+                const item = event.target.closest('[data-menu-command]');
+                if (!item || item.getAttribute('aria-disabled') === 'true') return;
+                event.stopPropagation();
+                closeDesktopMenu(true);
+                runCommand(item.dataset.menuCommand);
+            });
+        }
+
+        document.addEventListener('pointerdown', event => {
+            if (openMenu && !openMenu.contains(event.target) && !event.target.closest('#desktop-menubar')) closeDesktopMenu();
+        });
+        window.addEventListener('resize', () => closeDesktopMenu(true));
+        document.addEventListener('keydown', event => {
+            if (event.defaultPrevented || event.isComposing || $('dialog[open]')) return;
+            const trigger = event.target.closest?.('#desktop-menubar > button');
+            if (event.key === 'F10' && !event.shiftKey && !event.ctrlKey && !event.altKey) {
+                event.preventDefault();
+                if (openMenu) closeDesktopMenu(true);
+                else {
+                    if (!trigger) captureEditContext();
+                    showDesktopMenu(trigger || triggers[0]);
+                }
+                return;
+            }
+            if (openMenu && (event.key === 'Escape' || event.key === 'Tab')) {
+                closeDesktopMenu(true);
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                }
+                return;
+            }
+            if ((openMenu || trigger) && !event.ctrlKey && !event.altKey && !event.metaKey) {
+                if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+                    event.preventDefault();
+                    const index = triggers.indexOf(openTrigger || trigger);
+                    const next = triggers[(index + (event.key === 'ArrowLeft' ? -1 : 1) + triggers.length) % triggers.length];
+                    if (openMenu) showDesktopMenu(next);
+                    else focusTrigger(next);
+                } else if (trigger && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+                    event.preventDefault();
+                    showDesktopMenu(trigger, event.key === 'ArrowUp');
+                } else if (openMenu && ['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
+                    event.preventDefault();
+                    const items = [...openMenu.querySelectorAll('button')];
+                    const current = items.indexOf(document.activeElement);
+                    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
+                        (current + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+                    items[next].focus({preventScroll: true});
+                }
+                return;
+            }
+            if (!event.ctrlKey || event.altKey || event.metaKey) return;
+            const key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
+            const shortcut = (event.shiftKey ? 'Ctrl+Shift+' : 'Ctrl+') + key;
+            if (shortcuts.has(shortcut)) {
+                event.preventDefault();
+                closeDesktopMenu();
+                if (!event.repeat) runCommand(shortcuts.get(shortcut));
+            } else if (Object.hasOwn(historyShortcuts, shortcut)) {
+                event.preventDefault();
+                closeDesktopMenu();
+                if (!event.repeat) moveHistory(historyShortcuts[shortcut]);
+            }
+        }, true);
+
+        bar.addEventListener('focusin', event => {
+            if (!event.target.matches('#desktop-menubar > button') || movingMenuFocus ||
+                openMenu || bar.contains(event.relatedTarget)) return;
+            if (editTarget !== event.relatedTarget) captureEditContext(event.relatedTarget);
+        });
+        bar.addEventListener('click', event => {
+            const command = event.target.closest('[data-desktop-command]')?.dataset.desktopCommand;
+            if (command === 'back' || command === 'forward') moveHistory(command === 'back' ? -1 : 1);
+            else if (command) nativeCommand(command);
+        });
+        const dragArea = $('#desktop-drag-area');
+        let dragOrigin = null;
+        dragArea.addEventListener('pointerdown', event => {
+            if (event.button === 0) dragOrigin = {x: event.screenX, y: event.screenY};
+        });
+        window.addEventListener('pointermove', event => {
+            if (!dragOrigin || !(event.buttons & 1)) return;
+            if (Math.hypot(event.screenX - dragOrigin.x, event.screenY - dragOrigin.y) < 4) return;
+            dragOrigin = null;
+            nativeCommand('move');
+        });
+        window.addEventListener('pointerup', () => { dragOrigin = null; });
+        window.addEventListener('pointercancel', () => { dragOrigin = null; });
+        window.addEventListener('blur', () => { dragOrigin = null; });
+        dragArea.addEventListener('dblclick', () => nativeCommand('maximize'));
+        window.addEventListener('cipherwindowstate', event => updateMaximize(event.detail));
+        document.documentElement.setAttribute('data-desktop', '');
+        bar.hidden = false;
+        nativeCommand('state');
+    }
+
+    window.addEventListener('pywebviewready', initDesktopBar);
+    initDesktopBar();
+
+    const signInScreen = $('#account-sign-in');
+    const connectionsDialog = $('#account-connections');
+    const emailForm = $('#account-email-form');
+    const authEmail = $('#account-email');
+    const authCode = $('#account-code');
+    const emailSubmit = $('#account-email-submit');
+    const providerNames = {email: 'Email', google: 'Google', apple: 'Apple'};
+    let socialAttempt = null;
+    let emailAttempt = null;
+
+    function authMessage(context, message) {
+        context.querySelector('.account-status').textContent = message;
+    }
+
+    function setAuthBusy(context, busy) {
+        context.querySelectorAll('[data-auth-provider], #account-email-submit, #account-resend-email, #account-change-email, [data-disconnect]')
+            .forEach(button => { button.disabled = busy || button.dataset.lastMethod === 'true'; });
+    }
+
+    function setEmailStep(verify) {
+        authEmail.readOnly = verify;
+        authCode.hidden = authCode.disabled = !verify;
+        $('#account-code-label').hidden = $('#account-email-actions').hidden = !verify;
+        emailSubmit.textContent = verify ? 'Verify code and sign in' : 'Send sign-in email';
+        if (!verify) authCode.value = '';
+    }
+
+    async function waitForAuthFlow(id, isPending) {
+        while (isPending()) {
+            await new Promise(resolve => setTimeout(resolve, 1400));
+            if (!isPending()) return null;
+            const result = await api('POST', '/api/auth/oauth/' + id + '/complete', {});
+            if (!result.pending) return isPending() ? result : null;
+        }
+        return null;
+    }
+
+    function cancelEmail() {
+        if (!emailAttempt) return;
+        const id = emailAttempt;
+        emailAttempt = null;
+        api('DELETE', '/api/auth/oauth/' + id).catch(() => {});
+    }
+
+    async function watchEmail(id) {
+        try {
+            if (await waitForAuthFlow(id, () => emailAttempt === id)) reloadAccountWindows();
+        } catch (error) {
+            if (emailAttempt === id && !socialAttempt) authMessage(signInScreen, error.message);
+        } finally {
+            if (emailAttempt === id) emailAttempt = null;
+        }
+    }
+
+    async function requestSignInEmail() {
+        const {id} = await api('POST', '/api/auth/email', {email: authEmail.value.trim()});
+        cancelEmail();
+        emailAttempt = id;
+        setEmailStep(true);
+        authMessage(signInScreen, 'Open the sign-in link in your email, or enter the verification code if one was sent.');
+        authCode.focus();
+        watchEmail(id);
+    }
+
+    async function emailAction(action) {
+        if (emailSubmit.disabled) return;
+        setAuthBusy(signInScreen, true);
+        try { await action(); }
+        catch (error) { authMessage(signInScreen, error.message); }
+        finally { setAuthBusy(signInScreen, false); }
+    }
+
+    emailForm.addEventListener('submit', event => {
+        event.preventDefault();
+        emailAction(async () => {
+            if (authCode.disabled) await requestSignInEmail();
+            else {
+                await api('POST', '/api/auth/email/verify', {email: authEmail.value.trim(), code: authCode.value.trim()});
+                cancelEmail();
+                reloadAccountWindows();
+            }
+        });
+    });
+    $('#account-resend-email').addEventListener('click', () => emailAction(requestSignInEmail));
+    $('#account-change-email').addEventListener('click', () => {
+        cancelEmail();
+        setEmailStep(false);
+        authMessage(signInScreen, '');
+        authEmail.focus();
+    });
+
+    function renderConnections(account) {
+        currentAccount = account;
+        $('#account-connections-email').textContent = account.email;
+        const list = $('#account-identities');
+        list.replaceChildren(...account.identities.map(identity => {
+            const row = document.createElement('li');
+            const label = document.createElement('div');
+            const name = document.createElement('strong');
+            name.textContent = providerNames[identity.provider];
+            label.append(name);
+            if (identity.email && identity.email !== account.email) {
+                const email = document.createElement('small');
+                email.textContent = identity.email;
+                label.append(email);
+            }
+            row.append(label);
+            if (identity.provider !== 'email') {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'workflow-link';
+                button.dataset.disconnect = identity.id;
+                button.dataset.lastMethod = String(account.identities.length < 2);
+                button.disabled = account.identities.length < 2;
+                button.textContent = 'Disconnect';
+                button.setAttribute('aria-label', 'Disconnect ' + name.textContent);
+                row.append(button);
+            }
+            return row;
+        }));
+        for (const button of connectionsDialog.querySelectorAll('[data-auth-provider]')) {
+            button.hidden = account.identities.some(identity => identity.provider === button.dataset.authProvider);
+        }
+    }
+
+    function stopSocial(attempt, message = '') {
+        if (socialAttempt !== attempt) return;
+        socialAttempt = null;
+        attempt.context.querySelector('.account-browser-actions').hidden = true;
+        authMessage(attempt.context, message);
+        setAuthBusy(attempt.context, false);
+    }
+
+    async function beginSocial(context, provider) {
+        if (socialAttempt) return;
+        const connect = context === connectionsDialog;
+        const attempt = {context, id: null};
+        socialAttempt = attempt;
+        setAuthBusy(context, true);
+        authMessage(context, 'Preparing secure sign-in…');
+        try {
+            const flow = await api('POST', '/api/auth/oauth', {provider, connect});
+            attempt.id = flow.id;
+            if (socialAttempt !== attempt) {
+                await api('DELETE', '/api/auth/oauth/' + flow.id);
+                return;
+            }
+            const actions = context.querySelector('.account-browser-actions');
+            const link = actions.querySelector('a');
+            link.href = flow.url;
+            link.textContent = 'Open ' + providerNames[provider] + ' in browser';
+            actions.hidden = false;
+            link.focus();
+            authMessage(context, 'Complete sign-in in your browser, then return to Cipher.');
+            const openBrowser = window.pywebview?.api?.open_account_browser;
+            if (openBrowser) await openBrowser(flow.id).catch(() => false);
+            const result = await waitForAuthFlow(flow.id, () => socialAttempt === attempt);
+            if (!result) return;
+            if (connect) {
+                renderConnections(result.account);
+                stopSocial(attempt, providerNames[provider] + ' connected.');
+            } else reloadAccountWindows();
+        } catch (error) { stopSocial(attempt, error.message); }
+    }
+
+    function cancelSocial(context) {
+        if (socialAttempt?.context !== context) return;
+        const attempt = socialAttempt;
+        stopSocial(attempt, 'Sign-in cancelled.');
+        if (attempt.id) api('DELETE', '/api/auth/oauth/' + attempt.id).catch(() => {});
+    }
+
+    for (const context of [signInScreen, connectionsDialog]) {
+        context.querySelectorAll('[data-auth-provider]').forEach(button => {
+            button.addEventListener('click', () => beginSocial(context, button.dataset.authProvider));
+        });
+        context.querySelector('.account-browser-actions button').addEventListener('click', () => cancelSocial(context));
+    }
+
+    $('#profile-connections').addEventListener('click', async () => {
+        closeMenus();
+        renderConnections(currentAccount);
+        setAuthBusy(connectionsDialog, true);
+        authMessage(connectionsDialog, 'Loading connections…');
+        connectionsDialog.showModal();
+        try {
+            const {account} = await api('GET', '/api/auth/connections');
+            renderConnections(account);
+            authMessage(connectionsDialog, account.identities.length === 1 ? 'Keep at least one sign-in method connected.' : '');
+        } catch (error) { authMessage(connectionsDialog, error.message); }
+        finally { setAuthBusy(connectionsDialog, false); }
+    });
+    connectionsDialog.addEventListener('close', () => {
+        cancelSocial(connectionsDialog);
+        profileButton.focus({preventScroll: true});
+    });
+    $('#account-identities').addEventListener('click', async event => {
+        const button = event.target.closest('[data-disconnect]');
+        if (!button || button.disabled || !window.confirm(button.getAttribute('aria-label') + ' from Cipher?')) return;
+        setAuthBusy(connectionsDialog, true);
+        try {
+            const {account} = await api('DELETE', '/api/auth/connections/' + encodeURIComponent(button.dataset.disconnect));
+            renderConnections(account);
+            authMessage(connectionsDialog, 'Account disconnected.');
+        } catch (error) { authMessage(connectionsDialog, error.message); }
+        finally { setAuthBusy(connectionsDialog, false); }
+    });
+
+    $('#account-retry').addEventListener('click', () => window.location.reload());
+    async function prepareAccount() {
+        try {
+            const {enabled, account} = await api('GET', '/api/auth/session');
+            accountMode = enabled;
+            currentAccount = account;
+        } catch (error) {
+            appShell.hidden = true;
+            signInScreen.hidden = false;
+            $('#account-retry').hidden = false;
+            setAuthBusy(signInScreen, true);
+            authMessage(signInScreen, error.message);
+            return false;
+        }
+        if (!accountMode) {
+            try {
+                if (sessionStorage.getItem(workspaceWelcomeKey)) workspaceWelcome.showModal();
+            } catch (_) { /* Storage may be disabled. */ }
+            return true;
+        }
+        if (currentAccount) {
+            $('#profile-connections').hidden = false;
+            return true;
+        }
+        appShell.hidden = true;
+        signInScreen.hidden = false;
+        authEmail.focus();
+        return false;
+    }
+
     (async function boot() {
         showLoading();
         initSidebarResize();
         initGlassRefraction();
+        initHoverLabels();
         observeChartSize();
+        new ResizeObserver(([entry]) => {
+            const {blockSize} = entry.borderBoxSize[0];
+            if (blockSize) homeCanvas.style.setProperty('--composer-height', `${blockSize}px`);
+        }).observe(promptForm, {box: 'border-box'});
         const legacyChats = localStorage.getItem('cipher-sidebar-minimized');
         if (legacyChats !== null) contextPanels.home.collapsed = legacyChats === 'true';
         for (const context of Object.values(contextPanels)) {
@@ -2485,6 +4533,7 @@ document.addEventListener('DOMContentLoaded', () => {
         sidebarTabButtons.forEach(tab => highlightObserver.observe(tab));
         requestAnimationFrame(() => appShell.classList.add('motion-ready'));
         try {
+            if (!await prepareAccount()) return;
             await refreshStatus();
             workspaceReady = true;
             if (state.view === 'datasets') openData();
@@ -2492,6 +4541,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if (state.view === 'studio') loadStudio();
             const [preferences] = await Promise.all([api('GET', '/api/preferences'), loadSessions(), loadWorkspace()]);
             if (preferences.theme) saveTheme(preferences.theme);
+            renderProfileName(preferences.display_name);
+            profileNameInput.disabled = profileNameSave.disabled = false;
             const requestedChat = new URLSearchParams(window.location.search).get('chat');
             const activeChat = requestedChat || state.status.conversation_id;
             const latest = [...state.sessions].reverse().find(turn => chatId(turn) === activeChat);
