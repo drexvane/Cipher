@@ -32,6 +32,50 @@ def clean_catalog(tmp_path, monkeypatch):
     M.set_active_catalog(None)
 
 
+def test_workspace_category_counts_follow_selected_table():
+    path = "data/sample_datasets/education_students.csv"
+    choices = client.get("/api/workspace/context").json()["files"]
+    assert {"name": EDUCATION_CSV.name, "path": path, "kind": "dataset"} in choices
+    assert client.post("/api/workspace/load", json={"path": path}).is_success
+    for question in ("how many females are there in dataset education_students", "tell me the no of females"):
+        answer = client.post("/api/ask", json={"question": question}).json()
+        assert answer["records"][0]["row_count"] == 208
+        assert answer["plan"]["where"] == {"sex": ["F"]}
+    csv = b"gender,region,amount\nFemale,East,3\nMale,West,4\nMale,East,2\n"
+    assert client.post("/api/upload", files={"files": ("other.csv", csv, "text/csv")}).is_success
+    for question, count in (("tell me the no of females", 1), ("count East", 2)):
+        answer = client.post("/api/ask", json={"question": question}).json()
+        assert answer["records"][0]["row_count"] == count
+
+
+def test_chat_token_quota(monkeypatch, tmp_path):
+    from dtp.api import server
+    from dtp.api.storage import read_json, write_json
+
+    path = "/api/token-quota"
+    assert client.get(path).json()["used"] == 0
+    assert client.put(path, json={"limit": 0}).status_code == 422
+    assert client.put(path, json={"limit": 10}).json()["limit"] == 10
+    original = server.client.KeywordModel.respond
+
+    def metered(*args, **kwargs):
+        server.client.record_tokens(10, 5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(server.client.KeywordModel, "respond", metered)
+    answer = client.post("/api/ask", json={"question": "total failed logins by department"}).json()
+    used = client.get(path).json()["used"]
+    assert used >= 15 and used % 15 == 0
+    assert client.post(f"/api/sessions/{answer['id']}/retry").status_code == 200
+    assert client.get(path).json()["used"] > used
+    client.post("/api/reset")
+    assert client.get(path).json()["used"] > used
+    file = next(tmp_path.glob("*/token-quota.json"))
+    write_json(file, {**read_json(file), "day": "2001-01-01"})
+    reset = client.get(path).json()
+    assert reset["used"] == 0 and reset["limit"] == 10
+
+
 def test_api_status_endpoint():
     response = client.get("/api/status")
     assert response.status_code == 200
@@ -88,6 +132,50 @@ def test_api_sessions_endpoint_tracks_and_reset_turns():
 
     client.post("/api/reset")
     assert client.get("/api/sessions").json()["sessions"] == []
+
+
+def test_answer_details_feedback_and_retry_survive_workspace_reload(monkeypatch):
+    from dtp.api import server
+    from dtp.agent.session import Session
+
+    seen = []
+    original_ask = Session.ask
+
+    def capture_ask(session, question, *, references=None, reference_plan=None):
+        seen.append((session.plan.to_dict() if session.plan is not None else None, references))
+        return original_ask(session, question, references=references, reference_plan=reference_plan)
+
+    monkeypatch.setattr(Session, "ask", capture_ask)
+    question = "total failed logins by department"
+    reference = {"name": "definitions.txt", "text": "Private workspace context."}
+    first = client.post("/api/ask", json={"question": question, "reference_files": [reference]}).json()
+    assert first["ok"]
+    answer_url = f"/api/sessions/{first['id']}"
+    assert client.patch(f"{answer_url}/feedback", json={"rating": "positive"}).json() == {"rating": "positive"}
+    assert client.patch(f"{answer_url}/feedback", json={"rating": "maybe"}).status_code == 422
+    saved = client.post("/api/analyses", json={"answer_id": first["id"], "name": "Failed logins"}).json()
+    second = client.post("/api/ask", json={
+        "question": "total failed logins by user id", "conversation_id": first["conversation_id"],
+    }).json()
+    assert second["ok"]
+    assert seen[-1][0] == first["plan"]
+    workspace = server._workspaces.pop(client.cookies.get(server.COOKIE))
+    workspace.warehouse.close()
+
+    history = client.get("/api/sessions").json()["sessions"]
+    assert history[0]["feedback"] == "positive"
+    assert history[0]["saved_analyses"] == [saved]
+    assert history[0]["run_sources"]["table_name"] == first["table_name"]
+    assert "retry_context" not in history[0]
+    assert "Private workspace context" not in str(history)
+
+    retried = client.post(f"{answer_url}/retry").json()
+    assert retried["ok"]
+    assert retried["conversation_id"] == first["conversation_id"]
+    assert retried["id"] not in {first["id"], second["id"]}
+    assert seen[-1] == (None, [reference])
+    assert client.get(f"/api/export/json?answer_id={first['id']}").status_code == 200
+    assert client.patch(f"{answer_url}/feedback", json={"rating": None}).json() == {"rating": None}
 
 
 def test_chat_metadata_and_independent_branch_survive_workspace_reload():

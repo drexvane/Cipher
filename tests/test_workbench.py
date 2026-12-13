@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
 from dtp.api import web_search
-from dtp.api.server import app
+from dtp.api.server import Session, app
 
 
 @pytest.fixture
@@ -72,8 +72,15 @@ def test_prompt_attachment_reuses_uploaded_datasets_and_chat_calculation(workben
     assert "Categories group similar products." not in str(turns)
 
 
-def test_web_lookup_persists_sources_and_keeps_the_dataset_plan(workbench, monkeypatch):
+def test_web_context_joins_the_agent_turn_and_preserves_the_dataset_plan(workbench, monkeypatch):
     requests = []
+    inputs = []
+
+    original_ask = Session.ask
+
+    def ask(session, question, **kwargs):
+        inputs.append((question, kwargs["references"]))
+        return original_ask(session, question, **kwargs)
 
     def search(url, params, key=""):
         requests.append((url, params, key))
@@ -84,26 +91,51 @@ def test_web_lookup_persists_sources_and_keeps_the_dataset_plan(workbench, monke
 
     monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
     monkeypatch.setattr(web_search, "read_search_response", search)
+    monkeypatch.setattr(Session, "ask", ask)
+    monkeypatch.setattr(web_search, "summarize", lambda question, sources, model: "DuckDB is an analytical engine [1].")
     first = workbench.post("/api/ask", json={"question": "total failed logins by department"}).json()
     assert first["ok"], first
+    question = "total failed logins by department"
     lookup = workbench.post("/api/ask", json={
-        "question": "DuckDB", "web_search": True, "conversation_id": first["conversation_id"],
+        "question": question, "web_search": True, "conversation_id": first["conversation_id"],
         "reference_files": [{"name": "local.txt", "text": "local reference"}],
     }).json()
-    assert requests == [(web_search.WIKIPEDIA_URL, {"q": "DuckDB", "limit": 5}, "")]
-    assert lookup["ok"] and lookup["kind"] == "web_search"
-    assert lookup["web"] == {"provider": "Wikipedia", "sources": [{
+    assert requests == [(web_search.WIKIPEDIA_URL, {"q": question, "limit": 5}, "")]
+    assert lookup["ok"] and lookup["plan"] == first["plan"]
+    assert lookup["records"] == first["records"]
+    assert inputs[-1] == (question, [
+        {"name": "local.txt", "text": "local reference"},
+        {"name": "Web source: DuckDB", "text": "An analytical database & query engine."},
+    ])
+    assert lookup["web"] == {"provider": "Wikipedia", "context": "DuckDB is an analytical engine [1].", "sources": [{
         "title": "DuckDB", "url": "https://en.wikipedia.org/wiki/DuckDB",
         "snippet": "An analytical database & query engine.",
     }]}
     assert lookup["conversation_id"] == first["conversation_id"]
-    assert lookup["result"] is None
     next_turn = workbench.post("/api/ask", json={
         "question": "break down by event type", "conversation_id": lookup["conversation_id"],
     }).json()
     assert next_turn["ok"], next_turn
     assert next_turn["plan"]["metrics"] == first["plan"]["metrics"]
-    assert workbench.get("/api/sessions").json()["sessions"][-2]["web"] == lookup["web"]
+    turns = workbench.get("/api/sessions").json()["sessions"]
+    assert turns[-2]["web"] == lookup["web"]
+    assert turns[-2]["result"]["records"] == lookup["records"]
+    assert turns[-2]["attachments"] == [{"kind": "file", "name": "local.txt"}]
+    assert "web" not in turns[-1]
+    assert len(requests) == 1
+
+
+def test_search_failure_keeps_the_analysis_available(workbench, monkeypatch):
+    def unavailable(query):
+        raise web_search.SearchError("Search is unavailable.")
+
+    monkeypatch.setattr(web_search, "search", unavailable)
+    result = workbench.post("/api/ask", json={
+        "question": "total failed logins by department", "web_search": True,
+    }).json()
+    assert result["ok"]
+    assert result["records"]
+    assert result["web"] == {"sources": [], "error": "Search is unavailable."}
 
 
 def test_web_lookup_uses_configured_provider_and_filters_invalid_links(monkeypatch):
@@ -274,6 +306,10 @@ def test_working_folder_lists_datasets_and_previews_files_within_the_grant(workb
     ticket = grant_folder(folder)
     assert workbench.post("/api/workspace/folder", json={"ticket": ticket}).json() == {"name": "Project"}
     assert workbench.post("/api/workspace/folder", json={"ticket": ticket}).status_code == 403
+    choices = workbench.get("/api/workspace/context").json()["files"]
+    assert {item["path"]: item["kind"] for item in choices if item["path"].startswith("folder/")} == {
+        "folder/data/sales.csv": "dataset", "folder/README.md": "file",
+    }
     root = workbench.get("/api/workspace/folder/tree").json()
     assert [(item["path"], item["type"]) for item in root["children"]] == [
         ("folder/data", "directory"), ("folder/README.md", "file"),

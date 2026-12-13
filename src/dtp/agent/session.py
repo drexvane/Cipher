@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import re
 from typing import Any
 
 import pandas as pd
@@ -37,7 +38,7 @@ from .. import metrics as M
 from ..warehouse import Warehouse
 from . import plan as P
 from . import tools as T
-from .client import PLAN_TOKENS, SUMMARY_TOKENS, KeywordModel, Model
+from .client import PLAN_TOKENS, SUMMARY_TOKENS, KeywordModel, Model, OllamaModel
 from .guard import PlanError, Refusal, refuse, scope_screen, verify_summary
 
 MAX_TILES = 5           # a KPI row wider than this is a table
@@ -130,6 +131,42 @@ class Answer:
         return "\n".join(line for line in lines if line)
 
 
+def category_count(question: str, wh: Warehouse, catalog: M.Catalog) -> P.Plan | None:
+    """Resolve simple counts against actual category labels, including coded values."""
+    if not catalog or "row_count" not in catalog.metrics:
+        return None
+    text = question.casefold().strip().rstrip("?.!").strip()
+    if catalog.name:
+        table = re.escape(catalog.name.casefold())
+        text = re.sub(rf'\s+(?:in|from|of)\s+(?:the\s+)?(?:dataset\s+)?["\x60@]?{table}(?:\.(?:csv|tsv|xlsx))?["\x60]?$', '', text)
+    match = re.fullmatch(
+        r"(?:(?:please |can you |could you )?(?:tell me |give me |show me )?)"
+        r"(?:the )?(?:how many|number of|no\.? of|count(?: of)?|total(?: number of)?)\s+"
+        r"(.+?)(?: are there| do we have)?", text)
+    if not match:
+        return None
+    subject = match[1].strip()
+    if subject in {"rows", "records", "entries"}:
+        return P.Plan(metrics=["row_count"])
+    subject = re.sub(r"\s+(?:students?|people|employees?|patients?|users?|customers?|rows?|records?)$", "", subject)
+    codes = {"female": "f", "females": "f", "women": "f", "girls": "f",
+             "male": "m", "males": "m", "men": "m", "boys": "m"}
+    code = codes.get(subject)
+    matches = {}
+    for key, dim in catalog.dimensions.items():
+        if code and not re.search(r"\b(?:sex|gender)\b", dim.label, re.I):
+            continue
+        if not code and len(catalog.dimensions) > 30:
+            return None
+        for value in M.dimension_values(wh, key, limit=100, catalog=catalog):
+            label = value.strip().casefold()
+            if label == subject or (code and (label == code or codes.get(label) == code)):
+                matches.setdefault(key, []).append(value)
+    if len(matches) == 1:
+        return P.Plan(metrics=["row_count"], where=matches)
+    return None
+
+
 class Session:
     """One process's worth of memory: the last plan, and the snapshot it belongs to.
 
@@ -205,6 +242,10 @@ class Session:
                  reference_plan: P.Plan | None = None) -> P.Plan:
         """The plan call, then the validator. Nothing has run against data yet."""
         cat = getattr(self.wh, "catalog", None) or M.get_active_catalog()
+        if isinstance(self.model, (KeywordModel, OllamaModel)) and not references:
+            count = category_count(question, self.wh, cat)
+            if count is not None:
+                return P.validate(count, self.wh)
         current = self.plan or reference_plan
         system = T.system_prompt(self.wh, current=current)
         user = question
@@ -276,6 +317,8 @@ class Session:
         20), formatted exactly as the screen shows it, so the verifier and the model
         are looking at the same numbers at the same precision.
         """
+        if plan.metrics == ["row_count"] and plan.where and not plan.by and not plan.grain:
+            return computed, False, ""
         reply = self.model.respond(T.SUMMARY_SYSTEM, T.frame_digest(frame, plan),
                                    max_tokens=SUMMARY_TOKENS)
         said = reply.text.strip()
@@ -425,6 +468,9 @@ def _computed(plan: P.Plan, frame: pd.DataFrame, chart: str, dims: list[str],
     if not keys:
         return _say_shape(frame, dims, keys)
     if not dims:
+        if keys == ["row_count"] and plan.where and not frame.empty:
+            filters = plan.filters().describe(M.get_active_catalog())
+            return f"{int(frame.iloc[0]['row_count']):,} records match {filters}."
         return _say_totals(frame, keys)
     if chart == "line":
         return I.say_anomalies(I.find_anomalies(frame, keys[0], label_col=dims[0]),

@@ -23,6 +23,26 @@ class _Response:
         return False
 
 
+def test_reported_token_usage(monkeypatch):
+    counts = []
+    responses = iter([
+        {"usage": {"total_tokens": 73, "prompt_tokens": 60, "completion_tokens": 13}},
+        {"usage": {"prompt_tokens": 45, "completion_tokens": 5}},
+        {"prompt_eval_count": 32, "eval_count": 9},
+        {},
+    ])
+    monkeypatch.setattr("urllib.request.urlopen", lambda *args, **kwargs: _Response(next(responses)))
+    nim = client.NvidiaNimModel(key="test-key", base_url="https://nim.example/v1")
+    ollama = client.OllamaModel()
+    meter = client.token_recorder.set(counts.append)
+    try:
+        for model in (nim, nim, ollama, ollama):
+            model.respond("system", "question")
+    finally:
+        client.token_recorder.reset(meter)
+    assert counts == [73, 50, 41]
+
+
 def test_nvidia_defaults_and_explicit_selection(monkeypatch):
     monkeypatch.setenv("DTP_AGENT_PROVIDER", "nvidia")
     monkeypatch.setenv("NVIDIA_API_KEY", "test-key")

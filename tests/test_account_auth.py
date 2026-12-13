@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 from copy import deepcopy
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
@@ -19,13 +20,55 @@ PROJECT = "https://cipher-fixture.supabase.co"
 ORIGIN_HEADER = {"Origin": ORIGIN}
 
 
+@pytest.mark.skipif(not os.getenv("CIPHER_TEST_POSTGRES_DSN"), reason="Needs a local test database")
+def test_remember_local_sign_in(monkeypatch, tmp_path):
+    import psycopg
+
+    dsn = os.environ["CIPHER_TEST_POSTGRES_DSN"]
+    monkeypatch.setenv("CIPHER_POSTGRES_DSN", dsn)
+    monkeypatch.setenv("CIPHER_AUTH_ORIGIN", ORIGIN)
+    monkeypatch.setenv("CIPHER_WORKSPACE_DIR", str(tmp_path))
+    credentials = {"email": f"{uuid4().hex}@example.test", "password": uuid4().hex}
+    account_auth.configured_auth().initialize()
+    cookie = account_auth.SESSION_COOKIE
+    try:
+        with TestClient(app, base_url=ORIGIN, client=("127.0.0.1", 51300), headers=ORIGIN_HEADER) as browser:
+            def restart():
+                account_auth.create_postgres_service.cache_clear()
+                return browser.get("/api/auth/session").json()["account"]
+
+            signed = browser.post("/api/auth/signup", json={**credentials, "remember": True})
+            signed.raise_for_status()
+            assert "Max-Age=2592000" in signed.headers["set-cookie"]
+            assert restart()["email"] == credentials["email"]
+            old = browser.cookies[cookie]
+            browser.post("/api/auth/logout").raise_for_status()
+            browser.cookies.set(cookie, old, domain="127.0.0.1", path="/")
+            assert restart() is None
+            once = browser.post("/api/auth/password", json=credentials)
+            once.raise_for_status()
+            assert "Max-Age" not in once.headers["set-cookie"]
+            assert browser.get("/api/auth/session").json()["account"]
+            assert restart() is None
+            browser.post("/api/auth/password", json={**credentials, "remember": True}).raise_for_status()
+            assert restart()["email"] == credentials["email"]
+            with psycopg.connect(dsn) as db:
+                db.execute("UPDATE cipher_sessions SET expires_at = now() WHERE token_hash = %s",
+                           (account_auth.secret_hash(browser.cookies[cookie]),))
+            assert restart() is None
+    finally:
+        account_auth.create_postgres_service.cache_clear()
+        with psycopg.connect(dsn) as db:
+            db.execute("DELETE FROM cipher_accounts WHERE email = %s", (credentials["email"],))
+
+
 class FakeProvider:
     def __init__(self):
         self.users = {}
         self.tokens = {}
         self.codes = {}
-        self.email_issued = set()
-        self.email_links = {}
+        self.email_issued = {}
+        self.passwords = {}
         self.pkce_verified = 0
         self.last_logout = None
 
@@ -57,22 +100,28 @@ class FakeProvider:
     async def request(self, method, path, *, body=None, access_token=None):
         parsed = urlsplit(path)
         email = self.tokens.get(access_token)
-        if (method, parsed.path) == ("POST", "/otp"):
-            self.email_issued.add(body["email"])
-            assert body["code_challenge_method"] == "s256"
-            code = str(uuid4())
-            self.codes[code] = (body["email"], body["code_challenge"])
-            self.email_links[body["email"]] = parse_qs(parsed.query)["redirect_to"][0] + "?" + urlencode({"code": code})
-            self.user(body["email"])
+        if method == "POST" and parsed.path in {"/otp", "/signup", "/recover", "/resend"}:
+            address = body["email"]
+            assert not parsed.query and "code_challenge" not in body
+            if parsed.path == "/signup":
+                self.user(address)
+                self.passwords[address] = body["password"]
+            if parsed.path == "/otp":
+                assert not body["create_user"]
+            if address not in self.users:
+                raise HTTPException(400)
+            self.email_issued[address] = "recovery" if parsed.path == "/recover" else "email"
             return {}
         if (method, parsed.path) == ("POST", "/verify"):
-            if body["email"] not in self.email_issued or body["token"] != "123456":
+            if self.email_issued.get(body["email"]) != body["type"] or body["token"] != "123456":
                 raise HTTPException(400)
-            assert body["type"] == "email"
-            self.email_issued.remove(body["email"])
-            self.user(body["email"])
+            del self.email_issued[body["email"]]
             return self.issue_tokens(body["email"])
         if (method, parsed.path) == ("POST", "/token"):
+            if parsed.query == "grant_type=password":
+                if body["password"] != self.passwords.get(body["email"]):
+                    raise HTTPException(400)
+                return self.issue_tokens(body["email"])
             if parsed.query == "grant_type=refresh_token":
                 if body["refresh_token"] not in self.tokens:
                     raise HTTPException(400)
@@ -86,6 +135,9 @@ class FakeProvider:
         if not email:
             raise HTTPException(400)
         if (method, parsed.path) == ("GET", "/user"):
+            return deepcopy(self.users[email])
+        if (method, parsed.path) == ("PUT", "/user"):
+            self.passwords[email] = body["password"]
             return deepcopy(self.users[email])
         if (method, parsed.path) == ("GET", "/user/identities/authorize"):
             query = parse_qs(parsed.query)
@@ -122,7 +174,7 @@ def managed(monkeypatch, tmp_path):
 
 
 def email_login(client, email):
-    assert client.post("/api/auth/email", json={"email": email}).status_code == 200
+    assert client.post("/api/auth/signup", json={"email": email, "password": "initial fixture password"}).status_code == 200
     return client.post("/api/auth/email/verify", json={"email": email, "code": "123456"})
 
 
@@ -130,6 +182,23 @@ def oauth_start(client, provider, connect=False):
     response = client.post("/api/auth/oauth", json={"provider": provider, "connect": connect})
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def test_password_login_reuses_the_verified_email_account(managed):
+    client, provider, _ = managed
+    email = "ada@example.com"
+    password = "fixture password"
+    assert client.put("/api/auth/password", json={"password": password}).status_code == 401
+    assert email_login(client, email).status_code == 200
+    account = client.get("/api/auth/session").json()["account"]
+    assert client.put("/api/auth/password", json={"password": password},
+                      headers={"Origin": "https://other.example"}).status_code == 403
+    assert client.put("/api/auth/password", json={"password": password}).json() == {"updated": True}
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.post("/api/auth/password", json={"email": email, "password": "incorrect"}).status_code == 401
+    assert client.post("/api/auth/password", json={"email": email, "password": password}).status_code == 200
+    assert client.get("/api/auth/session").json()["account"] == account
+    assert not provider.email_issued
 
 
 def test_email_session_enforces_account_isolation_and_revocation(managed):
@@ -162,20 +231,28 @@ def test_email_session_enforces_account_isolation_and_revocation(managed):
     assert client.get("/api/preferences").json()["display_name"] == "First account"
 
 
-def test_email_link_uses_pkce_and_returns_to_the_original_cipher_window(managed):
+def test_signup_login_code_and_password_recovery(managed):
     client, provider, _ = managed
     email = "ada@example.com"
-    flow = client.post("/api/auth/email", json={"email": email}).json()
-    complete = f"/api/auth/oauth/{flow['id']}/complete"
-    assert client.post(complete, json={}).json() == {"pending": True}
-    assert client.get(f"/api/auth/browser/{flow['id']}", follow_redirects=False).status_code == 404
-    with TestClient(app, base_url=ORIGIN, client=("127.0.0.1", 51301), headers=ORIGIN_HEADER) as browser:
-        assert browser.get(provider.email_links[email]).status_code == 200
-        assert browser.post(complete, json={}).status_code == 404
-        assert browser.get("/api/status").status_code == 401
-    assert client.post(complete, json={}).json()["account"]["email"] == email
-    assert provider.pkce_verified == 1
-    assert client.get("/api/status").status_code == 200
+    verify = {"email": email, "code": "123456"}
+    assert client.post("/api/auth/email", json={"email": email}).json() == {"sent": True}
+    assert email not in provider.users
+    assert client.post("/api/auth/email/verify", json=verify).status_code == 401
+    assert email_login(client, email).status_code == 200
+    account = client.get("/api/auth/session").json()["account"]
+    client.post("/api/auth/logout").raise_for_status()
+    assert client.post("/api/auth/email", json={"email": email}).json() == {"sent": True}
+    client.post("/api/auth/email/verify", json=verify).raise_for_status()
+    client.post("/api/auth/logout").raise_for_status()
+    client.post("/api/auth/recovery", json={"email": email}).raise_for_status()
+    assert client.post("/api/auth/email/verify", json=verify).status_code == 401
+    reset = {**verify, "password": "new fixture password"}
+    assert client.post("/api/auth/recovery/verify", json=reset).json() == {"updated": True}
+    assert client.post("/api/auth/recovery/verify", json=reset).status_code == 401
+    assert client.get("/api/auth/session").json()["account"] is None
+    client.post("/api/auth/password", json={"email": email, "password": reset["password"]}).raise_for_status()
+    assert client.get("/api/auth/session").json()["account"] == account
+    assert provider.pkce_verified == 0
 
 
 @pytest.mark.parametrize("social", ["google", "apple"])

@@ -734,6 +734,7 @@ class AskRequest(BaseModel):
     reference_files: list[QuestionAttachment] = Field(default_factory=list, max_length=10)
     dataset_names: list[str] = Field(default_factory=list, max_length=10)
     web_search: bool = False
+    dataset_selection_changed: bool = False
 
 
 class LoadWorkspaceRequest(BaseModel):
@@ -793,11 +794,49 @@ def get_status(compact: bool = False) -> dict[str, Any]:
     }
 
 
+class TokenQuotaRequest(BaseModel):
+    limit: int = Field(strict=True, ge=1, le=1_000_000_000)
+
+
+@app.get("/api/token-quota")
+def token_quota() -> dict[str, Any]:
+    saved = read_json(state.root / "token-quota.json")
+    today = datetime.now().date().isoformat()
+    return {"day": today, "limit": saved.get("limit", 100_000),
+            "used": saved.get("used", 0) if saved.get("day") == today else 0}
+
+
+@app.put("/api/token-quota")
+def update_token_quota(payload: TokenQuotaRequest) -> dict[str, Any]:
+    quota = {**token_quota(), "limit": payload.limit}
+    write_json(state.root / "token-quota.json", quota)
+    return quota
+
+
+def record_chat_usage(count: int) -> None:
+    # Workspace middleware serializes chat calls and budget changes.
+    quota = token_quota()
+    quota["used"] += count
+    try:
+        write_json(state.root / "token-quota.json", quota)
+    except OSError:
+        log.warning("Could not save chat token usage", exc_info=True)
+
+
 @app.get("/api/sessions")
 def get_sessions() -> dict[str, Any]:
     """Return the current process's agent activity as a compact session list."""
     initialize_default_dataset()
-    return {"sessions": state.session_turns, "chats": state.chat_metadata}
+    saved_analyses: dict[str, list[dict[str, str]]] = {}
+    for item in state.analyses.values():
+        if answer_id := item.get("answer_id"):
+            saved_analyses.setdefault(answer_id, []).append({"id": item["id"], "name": item["name"]})
+    sessions = []
+    for turn in state.session_turns:
+        public = {key: value for key, value in turn.items() if key != "retry_context"}
+        public["saved_analyses"] = saved_analyses.get(turn["id"], [])
+        sessions.append(public)
+    return {"sessions": sessions, "chats": state.chat_metadata}
 
 
 def chat_key(turn: dict[str, Any]) -> str:
@@ -907,6 +946,27 @@ def delete_session_endpoint(session_id: str) -> dict[str, Any]:
     if turn is not None:
         remove_chat_turns([turn])
     return {"ok": True, "remaining": len(state.session_turns)}
+
+
+class AnswerFeedback(BaseModel):
+    rating: Literal["positive", "negative"] | None
+
+
+@app.patch("/api/sessions/{session_id}/feedback")
+def rate_answer(session_id: str, payload: AnswerFeedback) -> dict[str, str | None]:
+    turn = next((turn for turn in state.session_turns if turn["id"] == session_id), None)
+    if turn is None:
+        raise HTTPException(404, "Answer not found.")
+    previous = state.session_turns
+    state.session_turns = [
+        {**item, "feedback": payload.rating} if item is turn else item for item in previous
+    ]
+    try:
+        persist_workspace()
+    except OSError:
+        state.session_turns = previous
+        raise
+    return {"rating": payload.rating}
 
 
 @app.get("/api/preferences")
@@ -1066,6 +1126,21 @@ def get_working_folder_datasets():
     paths = workspace_folders.datasets_in_folder(root, SUPPORTED_FILES)
     return {"datasets": [{"name": Path(path).name, "path": "folder/" + path,
                           "directory": Path(path).parent.as_posix()} for path in paths]}
+
+
+@app.get("/api/workspace/context")
+def workspace_context():
+    """List selectable sources without opening their contents."""
+    tree = get_workspace_tree()
+    groups = next(node["children"] for node in tree["tree"] if node["path"] == ".")
+    paths = [item["path"] for group in groups for item in group["children"]]
+    text = WORKSPACE_TEXT | FOLDER_TEXT | {".docx"}
+    if state.working_folder:
+        root = working_folder_target("folder")
+        paths.extend("folder/" + name for name in workspace_folders.datasets_in_folder(root, SUPPORTED_FILES | text))
+    return {"files": [{"path": path, "name": Path(path).name,
+                       "kind": "dataset" if Path(path).suffix.lower() in SUPPORTED_FILES else "file"}
+                      for path in paths if Path(path).suffix.lower() in SUPPORTED_FILES | text]}
 
 
 @app.post("/api/workspace/documents", status_code=201)
@@ -1757,8 +1832,8 @@ async def background_import(files: list[UploadFile] = File(default=[]), options:
         remaining = MAX_UPLOAD_BYTES - sum(len(content) for content, _ in sources)
         reusable = []
         for path in existing:
-            if not path.startswith("data/raw/"):
-                raise HTTPException(422, "Choose existing datasets from workspace uploads.")
+            if not path.startswith(("data/raw/", "data/sample_datasets/")):
+                raise HTTPException(422, "Choose a sample or uploaded dataset.")
             target = workspace_file(path)
             with target.open("rb") as handle:
                 content = handle.read(remaining + 1)
@@ -2153,6 +2228,7 @@ def pin_analysis(payload: PinRequest):
     if not baseline or result["plan"].get("kind", "aggregate") != "aggregate":
         raise HTTPException(409, "Save a completed aggregate with an available JSON export.")
     item = {"id": uuid4().hex, "name": (payload.name.strip() or result["question"])[:120],
+            "answer_id": payload.answer_id,
             "question": result["question"], "table": result["table_name"], "plan": result["plan"],
             "sources": result.get("sources", []), "baseline": baseline, "chart": result.get("figure")}
     state.analyses[item["id"]] = item
@@ -2229,89 +2305,144 @@ def question_references(payload: AskRequest):
     return attachments, [reference for reference in references if reference["text"]], reference_plan
 
 
-def answer_web_search(question: str, conversation_id: str | None) -> dict[str, Any]:
-    if len(question) > 600 or len(question.split()) > 75:
-        raise HTTPException(422, "Keep web searches to 600 characters and 75 words.")
-    if conversation_id and not chat_turns(conversation_id):
-        raise HTTPException(404, "This chat is no longer available.")
+def lookup_web_context(question: str) -> dict[str, Any]:
+    # Only search the submitted question. Files, chat history and dataset rows stay out of the lookup.
+    query = " ".join(question[:600].split()[:75])
     try:
-        provider, sources = web_search.search(question)
+        provider, sources = web_search.search(query)
     except web_search.SearchError as exc:
-        raise HTTPException(502, str(exc)) from exc
-    summary = ""
-    if sources:
-        try:
-            summary = web_search.summarize(question, sources, _get_model())
-        except Exception:
-            # The sources are still useful when the optional narrative model fails.
-            pass
-    summary = summary or (f"Found {len(sources)} {'source' if len(sources) == 1 else 'sources'} via {provider}."
-                          if sources else f"No matching sources found via {provider}.")
-    conversation_id = conversation_id or uuid4().hex
-    turn = {
-        "id": uuid4().hex, "conversation_id": conversation_id, "kind": "web_search",
-        "subject": question[:56], "question": question, "summary": summary, "model": provider,
-        "time": datetime.now(timezone.utc).isoformat(), "status": "ready", "result": None,
-        "web": {"provider": provider, "sources": sources},
-    }
-    previous = state.conversation_id, state.session
-    state.conversation_id = conversation_id
-    state.session = state.conversations.get(conversation_id)
-    state.session_turns.append(turn)
-    try:
-        persist_workspace()
-    except OSError:
-        state.session_turns.pop()
-        state.conversation_id, state.session = previous
-        raise
-    return {"ok": True, **turn}
+        return {"sources": [], "error": str(exc)}
+    return {"provider": provider, "sources": sources}
 
 
 @app.post("/api/ask")
 def ask_question(payload: AskRequest) -> dict[str, Any]:
+    return run_question(payload)
+
+
+@app.post("/api/sessions/{session_id}/retry")
+def retry_answer(session_id: str) -> dict[str, Any]:
+    turn = next((turn for turn in state.session_turns if turn["id"] == session_id), None)
+    if turn is None:
+        raise HTTPException(404, "Answer not found.")
+    initialize_default_dataset()
+    result = turn.get("result") or {}
+    sources = turn.get("run_sources") or result
+    if (turn.get("dataset_id") != state.dataset_id
+            or (turn.get("table_name") or result.get("table_name")) not in {None, state.active_table_name}
+            or ("snapshot_id" in sources and sources["snapshot_id"] != state.active_snapshot_id)):
+        raise HTTPException(409, "Open the dataset, table, and version used for this answer before retrying.")
+    replay = turn.get("retry_context")
+    if replay is None:
+        if any(item["kind"] != "dataset" for item in turn.get("attachments", [])):
+            raise HTTPException(409, "This older answer cannot replay its attachments. Attach them to a new message.")
+        history = chat_turns(chat_key(turn))
+        prior_plan = next(
+            (item["result"]["plan"] for item in reversed(history[:history.index(turn)])
+             if item.get("result") and item.get("dataset_id") == state.dataset_id
+             and (item.get("table_name") or item["result"].get("table_name")) == state.active_table_name),
+            None,
+        )
+        replay = {"prior_plan": prior_plan, "references": []}
+    payload = AskRequest(question=turn["question"], conversation_id=chat_key(turn),
+                         plan=replay.get("plan"), web_search=bool(turn.get("web")))
+    return run_question(payload, retry_context=replay, attachments=turn.get("attachments") or [])
+
+
+def record_question_turn(turn: dict[str, Any], session: Session) -> None:
+    previous = state.session_turns, state.conversation_id, state.session
+    state.session_turns = [*state.session_turns, turn]
+    state.conversation_id, state.session = turn["conversation_id"], session
+    try:
+        persist_workspace()
+    except OSError:
+        state.session_turns, state.conversation_id, state.session = previous
+        remove_answer_files(turn["id"])
+        raise
+    state.conversations[turn["conversation_id"]] = session
+
+
+def run_question(payload: AskRequest, *, retry_context: dict[str, Any] | None = None,
+                 attachments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     q = payload.question.strip()
     if len(q) > 2000:
         raise HTTPException(status_code=422, detail="Keep the question under 2,000 characters.")
     if not q:
         raise HTTPException(status_code=400, detail="Empty question provided.")
-    if payload.web_search:
-        if payload.plan is not None:
-            raise HTTPException(422, "Send a search or a dataset calculation in each message.")
-        return answer_web_search(q, payload.conversation_id)
-
     initialize_default_dataset()
     if not state.warehouse:
         raise HTTPException(status_code=500, detail="Analytics session not initialized.")
 
-    attachments, references, reference_plan = question_references(payload)
-    conversation_id = (payload.conversation_id or state.conversation_id) if payload.plan is None else None
+    if retry_context is None:
+        attachments, references, reference_plan = question_references(payload)
+    else:
+        references = list(retry_context["references"])
+        stored_plan = retry_context.get("reference_plan")
+        reference_plan = plan.from_tool_input(stored_plan) if stored_plan else None
+    conversation_id = (payload.conversation_id or state.conversation_id
+                       if payload.plan is None or retry_context is not None else None)
     conversation_id = conversation_id or uuid4().hex
-    session = state.conversations.get(conversation_id)
+    session = state.conversations.get(conversation_id) if retry_context is None else None
     if session is None:
         history = [turn for turn in state.session_turns if turn["conversation_id"] == conversation_id]
-        if (payload.conversation_id and not history) or any(
+        if retry_context is None and ((payload.conversation_id and not history) or any(
             turn.get("dataset_id") != state.dataset_id
             or (turn.get("table_name") or (turn.get("result") or {}).get("table_name") or state.active_table_name)
             != state.active_table_name for turn in history if turn.get("kind") != "web_search"
-        ):
+        )):
             raise HTTPException(status_code=409, detail="Open the original dataset or start a new session.")
         try:
             session = Session(state.warehouse, _get_model(state.warehouse) if payload.plan is None else client.KeywordModel(), state.active_snapshot_id)
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        last_plan = next((turn["result"]["plan"] for turn in reversed(history) if turn.get("result")), None)
+        last_plan = (retry_context.get("prior_plan") if retry_context is not None else next(
+            (turn["result"]["plan"] for turn in reversed(history) if turn.get("result")), None))
         if last_plan:
             session.plan = plan.from_tool_input(last_plan)
-        state.conversations[conversation_id] = session
-    state.conversation_id = conversation_id
-    state.session = session
-    answer = (session.ask(q, references=references, reference_plan=reference_plan) if payload.plan is None
-              else session.run_plan(q, payload.plan))
+    if (payload.plan is None and client.provider_id() == "local"
+            and isinstance(session.model, client.KeywordModel) and references):
+        session.model = _get_model(state.warehouse)
+        if isinstance(session.model, client.KeywordModel) and any(item["kind"] == "file" for item in attachments or []):
+            raise HTTPException(503, "Start Ollama with a local chat model to use document excerpts, then resend.")
+    run_metadata = {
+        "run_sources": {
+            "dataset_name": state.active_dataset_name, "table_name": state.active_table_name,
+            "snapshot_id": state.active_snapshot_id, "sources": list(state.source_paths),
+        },
+        "dataset_selection_changed": payload.dataset_selection_changed and bool(payload.dataset_names),
+        "retry_context": {
+            "prior_plan": session.plan.to_dict() if session.plan is not None else None,
+            "reference_plan": reference_plan.to_dict() if reference_plan is not None else None,
+            "references": list(references), "plan": payload.plan,
+        },
+    }
+    web = lookup_web_context(q) if payload.web_search else None
+    if web:
+        references.extend({"name": f"Web source: {source['title']}", "text": source["snippet"]}
+                          for source in web["sources"] if source["snippet"])
+    meter = client.token_recorder.set(record_chat_usage)
+    try:
+        answer = (session.ask(q, references=references, reference_plan=reference_plan) if payload.plan is None
+                  else session.run_plan(q, payload.plan))
+        if answer.ok and web and web["sources"]:
+            try:
+                context = web_search.summarize(q, web["sources"], session.model)
+                if context:
+                    web["context"] = context
+            except Exception:
+                # Keep the completed dataset answer and source links when summarization fails.
+                log.warning("Web context summary failed", exc_info=True)
+    finally:
+        client.token_recorder.reset(meter)
+    web_fields = {"web": web} if web is not None else {}
     answer_id = uuid4().hex
     session_title_str = q[:1].upper() + q[1:56]
 
     if not answer.ok:
         refusal_msg = answer.refusal.message if getattr(answer, "refusal", None) else "Query could not be answered."
+        if "keyless stub" in refusal_msg:
+            refusal_msg = (f"I couldn’t match that question to {state.active_dataset_name}. "
+                           "Try specifying a column and value, or start a local Ollama model for more flexible questions.")
         suggs = list(answer.refusal.suggestions) if getattr(answer, "refusal", None) and answer.refusal.suggestions else []
         if not suggs and state.warehouse:
             suggs = get_starter_prompts(state.warehouse)
@@ -2330,9 +2461,10 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
             "model": getattr(answer, "model", "DuckDB Engine"),
             "status": "needs-input",
             "result": None,
+            **run_metadata,
+            **web_fields,
         }
-        state.session_turns.append(session_turn)
-        persist_workspace()
+        record_question_turn(session_turn, session)
         return {
             "ok": False,
             "id": answer_id,
@@ -2341,6 +2473,7 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
             "subject": session_title_str,
             "refusal": refusal_msg,
             "suggestions": suggs[:4],
+            **web_fields,
         }
 
     # Format KPI tiles
@@ -2448,6 +2581,8 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
         "model": getattr(answer, "model", "DuckDB Engine"),
         "status": "ready" if answer.ok else "needs-input",
         "result": result_payload,
+        **run_metadata,
+        **web_fields,
     }
     dataset_name = state.active_dataset_name
     with M.catalog_context(session.wh.catalog):
@@ -2462,10 +2597,9 @@ def ask_question(payload: AskRequest) -> dict[str, Any]:
         )
     } | {"records": json.loads(answer.frame.to_json(orient="records", date_format="iso", double_precision=15))
          if answer.frame is not None else []})
-    state.session_turns.append(session_turn)
-    persist_workspace()
+    record_question_turn(session_turn, session)
 
-    return result_payload
+    return {**result_payload, **web_fields}
 
 
 @app.post("/api/sessions/new")
@@ -2538,7 +2672,7 @@ def export_data_bundle(answer_id: str) -> Response:
 
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
-    return FileResponse(WEB_DIR / "index.html")
+    return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/{filename}", include_in_schema=False)
@@ -2547,4 +2681,6 @@ def frontend_asset(filename: str) -> FileResponse:
         return FileResponse(Path(plotly.__file__).resolve().parent / "package_data" / filename)
     if filename not in {"app.js", "style.css", "ocean-reflection.svg", "config.js", "index.html"}:
         raise HTTPException(status_code=404, detail="File not found.")
+    if filename == "index.html":
+        return index()
     return FileResponse(WEB_DIR / filename)

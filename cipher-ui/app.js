@@ -2,6 +2,19 @@
 document.addEventListener('DOMContentLoaded', () => {
     const $ = selector => document.querySelector(selector);
     const $$ = selector => [...document.querySelectorAll(selector)];
+    let textSize = 13;
+    try { textSize = Math.max(10, Math.min(21, Number(localStorage.getItem('cipher-text-size')) || 13)); } catch {}
+    function setTextSize(size) {
+        textSize = Math.max(10, Math.min(21, size));
+        document.documentElement.style.fontSize = 16 * textSize / 13 + 'px';
+        try { localStorage.setItem('cipher-text-size', textSize); } catch {}
+    }
+    setTextSize(textSize);
+    document.addEventListener('keydown', event => {
+        if (!event.ctrlKey || event.altKey || event.metaKey || !['+', '=', '-', '0'].includes(event.key)) return;
+        event.preventDefault();
+        setTextSize(event.key === '0' ? 13 : textSize + (event.key === '-' ? -1 : 1));
+    }, true);
     const state = { status: null, sessions: [], chats: {}, selectedSession: null, answer: null, workspace: null, openFolders: new Set(['.']), openFiles: [], loadingFiles: new Set(), activeFile: null, view: 'home', chartId: null };
 
     const viewTabs = $('.sidebar-tabs');
@@ -21,10 +34,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const datasetsPanel = $('#datasets-panel');
     const filesPanel = $('#files-panel');
     const contextPanels = {
-        home: {panel: chatPanel, label: 'chats', key: 'cipher-chats-minimized', collapsed: null},
-        datasets: {panel: datasetsPanel, label: 'datasets', key: 'cipher-datasets-minimized', collapsed: false},
-        workspace: {panel: filesPanel, label: 'Explorer', key: 'cipher-explorer-minimized', collapsed: false},
+        home: chatPanel,
+        datasets: datasetsPanel,
+        workspace: filesPanel,
     };
+    const sidebarStorageKey = 'cipher-navigation-minimized';
+    let sidebarCollapsed = null;
+    let compactSidebarOpen = false;
     const homeCanvas = $('.home-canvas');
     const homeIntro = $('.home-intro');
     const homeThread = $('#home-thread');
@@ -33,6 +49,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const headerNewChat = $('#header-new-chat');
     const headerChatMenu = $('#header-chat-menu');
     const headerShareChat = $('#header-share-chat');
+    const headerRunDetails = $('#header-run-details');
+    const runDetails = $('#run-details');
+    const runDetailsResponse = $('#run-details-turn');
+    const runDetailsAttach = $('#run-details-attach');
+    let runDetailsChat = null;
+    let showRunDetails = false;
+    let runDetailsTurn = null;
+    let readingAnswer = null;
     const chatMessages = $('#chat-messages');
     const sessionContext = $('#session-context');
     const analysisGrid = $('#analysis-grid');
@@ -51,6 +75,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const attachButton = $('#prompt-attach');
     const webButton = $('#prompt-web');
     const attachmentMenu = $('#attachment-menu');
+    let attachmentTrigger = null;
     const attachmentDialog = $('#attachment-dialog');
     const draftAttachments = [];
     const profileButton = $('#profile-button');
@@ -64,6 +89,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const editorTabstrip = $('#editor-tabstrip');
     const editorPanel = $('#editor-panel');
     const sidebarResizer = $('.sidebar-resizer');
+    const sidebar = $('#app-sidebar');
     const sidebarToggle = $('#sidebar-toggle');
     const sidebarToggleLabel = sidebarToggle.querySelector('.sidebar-label');
     let toggleHintShown = false;
@@ -72,6 +98,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const themeStorageKey = 'cipher-theme';
     const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
     const narrowLayout = window.matchMedia('(max-width: 680px)');
+    const compactDesktop = window.matchMedia('(max-width: 960px)');
     const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
     let preferredTheme = 'dark';
     const folderChildren = new Map();
@@ -79,25 +106,60 @@ document.addEventListener('DOMContentLoaded', () => {
     let folderRevision = 0;
     let folderDatasets = null;
     let folderDatasetRequest = null;
-    const taglines = [
-        'What would you like to explore?',
-        'Find the pattern in your data.',
-        'What changed, and where?',
-        'Give your numbers a closer look.',
-    ];
     const tagline = $('#home-tagline');
-    const taglineCookie = 'cipher_home_headline=';
-    // Cookies survive the desktop server choosing a new port on the next launch.
-    const savedTagline = document.cookie.split('; ').find(cookie => cookie.startsWith(taglineCookie));
-    const previousTagline = Number(savedTagline?.slice(taglineCookie.length));
-    if (taglines[previousTagline]) tagline.textContent = taglines[previousTagline];
+    const taglineCookie = 'cipher_chat_phrases=';
+    let greetingName = '';
+    tagline.addEventListener('click', () => promptInput.focus());
+
+    function firstName(displayName) {
+        // Local accounts initially use the email handle as their display name.
+        const handle = displayName.split('@')[0].split(/[\s._+]+/u)[0].replace(/\d+$/, '');
+        if (!/^[\p{L}][\p{L}\p{M}’'-]{0,23}$/u.test(handle)) return '';
+        return handle.charAt(0).toLocaleUpperCase() + handle.slice(1);
+    }
+
+    function homePhrases() {
+        const name = greetingName ? ', ' + greetingName : '';
+        return [
+            'What are you curious about today?',
+            'What should we compare' + name + '?',
+            'Which number caught your eye?',
+            'Where should we start' + name + '?',
+            'What changed since last month?',
+            'Hi' + name + '. What’s on your mind?',
+            'Which trend should we chart?',
+            'What would you like to explore' + name + '?',
+            'What surprised you in the data?',
+            'Good to see you' + name + '.',
+            'What would you like to explain?',
+            'What are we looking for' + name + '?',
+            'Which metric matters most today?',
+            'What’s your first question' + name + '?',
+            'What decision are you working on?',
+        ];
+    }
+
     let launchHeadlinePending = true;
 
     function advanceHomeHeadline() {
-        const current = taglines.indexOf(tagline.textContent);
-        const next = (current + 1) % taglines.length;
-        tagline.textContent = taglines[next];
-        document.cookie = `${taglineCookie}${next}; Max-Age=31536000; Path=/; SameSite=Strict`;
+        const phrases = homePhrases();
+        // Remember only phrase indices across app launches and desktop windows.
+        const saved = document.cookie.split('; ').find(cookie => cookie.startsWith(taglineCookie));
+        const seen = saved ? saved.slice(taglineCookie.length).split('.').map(Number) : [];
+        const indices = phrases.map((_, index) => index);
+        let choices = indices.filter(index => !seen.includes(index));
+        if (!choices.length) {
+            choices = indices.filter(index => index !== seen.at(-1));
+            seen.length = 0;
+        }
+        const next = choices[Math.floor(Math.random() * choices.length)];
+        seen.push(next);
+        document.cookie = `${taglineCookie}${seen.join('.')}; Max-Age=31536000; Path=/; SameSite=Strict`;
+        showHeadline(phrases[next]);
+    }
+
+    function showHeadline(text) {
+        tagline.textContent = text;
         if (!reduceMotion.matches) {
             tagline.animate([{ opacity: 0, translate: '0 4px' }, { opacity: 1, translate: '0 0' }],
                 { duration: 200, easing: 'ease-out' });
@@ -111,90 +173,14 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
         launchHeadlinePending = false;
-        advanceHomeHeadline();
-    }
-
-    function refractionMap(width, height, radius, bevel) {
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const context = canvas.getContext('2d');
-        const map = context.createImageData(width, height);
-        // Trace a vertical ray through a quarter-round glass rim. Encode the
-        // sampling offset along its inward normal in the red and green channels.
-        const indexOfRefraction = 1.5;
-        for (let y = 0; y < height; y++) {
-            const dy = Math.max(radius, Math.min(height - radius, y + .5)) - (y + .5);
-            for (let x = 0; x < width; x++) {
-                const dx = Math.max(radius, Math.min(width - radius, x + .5)) - (x + .5);
-                const distance = Math.hypot(dx, dy);
-                const rim = Math.min(1, Math.max(0, (distance - radius + bevel) / bevel));
-                let bend = 0;
-                if (rim > 0 && distance > 0) {
-                    const incident = Math.asin(rim);
-                    const refracted = Math.asin(rim / indexOfRefraction);
-                    bend = Math.tan(incident - refracted) / distance;
-                }
-                const pixel = (y * width + x) * 4;
-                map.data[pixel] = 128 + dx * bend * 110;
-                map.data[pixel + 1] = 128 + dy * bend * 110;
-                map.data[pixel + 3] = 255;
-            }
-        }
-        context.putImageData(map, 0, 0);
-        return canvas.toDataURL();
-    }
-
-    function initGlassRefraction() {
-        if (!CSS.supports('backdrop-filter', 'url("#lens") blur(2px)')) return;
-        const svg = (tag, attrs) => {
-            const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
-            Object.entries(attrs).forEach(([key, value]) => element.setAttribute(key, value));
-            return element;
-        };
-        const filters = svg('svg', { width: 0, height: 0, 'aria-hidden': true, style: 'position: absolute' });
-        document.body.append(filters);
-        const controls = $$('.prompt-bar, .glass-control, .sidecar');
-        for (const [index, control] of controls.entries()) {
-            const rail = control.classList.contains('sidecar');
-            const id = (rail ? 'cipher-sidebar' : control.id || 'cipher-glass-' + index) + '-lens';
-            const filter = svg('filter', { id, x: 0, y: 0, filterUnits: 'userSpaceOnUse', 'color-interpolation-filters': 'sRGB' });
-            const map = svg('feImage', { x: 0, y: 0, width: '100%', height: '100%', preserveAspectRatio: 'none', result: 'bevel' });
-            const displacement = svg('feDisplacementMap', {
-                in: 'SourceGraphic', in2: 'bevel', scale: 24, xChannelSelector: 'R', yChannelSelector: 'G',
-            });
-            filter.append(map, displacement);
-            filters.append(filter);
-            let lensUpdate;
-            let lastSize;
-            new ResizeObserver(([entry]) => {
-                clearTimeout(lensUpdate);
-                const { inlineSize, blockSize } = entry.borderBoxSize[0];
-                const width = Math.ceil(inlineSize);
-                const height = Math.ceil(blockSize);
-                const size = width + 'x' + height;
-                if (!width || !height || size === lastSize) return;
-                lensUpdate = setTimeout(() => {
-                    const cssRadius = parseFloat(getComputedStyle(control).borderTopLeftRadius);
-                    const radius = rail ? Math.min(cssRadius, width / 2, height / 2) : cssRadius;
-                    const bevel = Math.max(1, Math.min(radius, height / 4, rail ? 23 : 18));
-                    for (const layer of [filter, map]) {
-                        layer.setAttribute('width', width);
-                        layer.setAttribute('height', height);
-                    }
-                    displacement.setAttribute('scale', String(rail ? bevel * .76 : bevel * 3));
-                    map.setAttribute('href', refractionMap(width, height, radius, bevel));
-                    control.style.setProperty(rail ? '--rail-optics' : '--glass-optics',
-                        rail ? `blur(16px) url("#${id}")` : `url("#${id}") blur(.65px)`);
-                    lastSize = size;
-                }, 80);
-            }).observe(control, { box: 'border-box' });
-        }
+        const hour = new Date().getHours();
+        const period = hour < 5 || hour >= 17 ? 'evening' : hour < 12 ? 'morning' : 'afternoon';
+        showHeadline('Good ' + period + (greetingName ? ', ' + greetingName : '') + '.');
     }
 
     function initHoverLabels() {
         const pill = $('#app-hover-label');
-        const selector = 'button, a[href], input:not([type="hidden"]), select, textarea, summary, label, [role="button"], [role="tab"], [role="separator"], [data-hover-label], .modebar-btn[data-title]';
+        const selector = '.chat-header-button, .session-options, .prompt-attach, .prompt-voice, .prompt-send, .view-tools > summary[aria-label]';
         const hoverCapable = matchMedia('(any-hover: hover)');
         const gap = 6;
         const edge = 8;
@@ -203,27 +189,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
         function target(element) {
             if (!(element instanceof Element)) return null;
-            const candidate = element.closest(selector);
-            const control = candidate instanceof HTMLLabelElement ? candidate.control : candidate;
-            if (!control || control.matches('.sidecar button:has(> .sidebar-label)') ||
-                control.closest('[inert], [aria-hidden="true"], .desktop-menu, .desktop-menubar')) return null;
+            const control = element.closest(selector);
+            if (!control || control.closest('[inert], [aria-hidden="true"]')) return null;
             return control;
-        }
-
-        function labelText(control) {
-            const label = control.labels?.[0];
-            let labelled = '';
-            if (label) {
-                const text = label.cloneNode(true);
-                text.querySelectorAll('input, select, textarea, button').forEach(field => field.remove());
-                labelled = text.textContent;
-            }
-            const ids = (control.getAttribute('aria-labelledby') || '').split(/\s+/);
-            const explicitName = ids.map(id => document.getElementById(id)?.textContent || '').join(' ').trim();
-            const text = control.dataset.hoverLabel || control.dataset.title || control.getAttribute('aria-label') ||
-                explicitName || labelled || control.getAttribute('placeholder') || control.innerText || '';
-            const compact = text.replace(/\s+/g, ' ').trim();
-            return compact.length > 180 ? compact.slice(0, 177).trimEnd() + '…' : compact;
         }
 
         const removal = new MutationObserver(() => {
@@ -239,7 +207,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         function show() {
             if (!anchor?.isConnected || !anchor.getClientRects().length) { hide(); return; }
-            const text = labelText(anchor);
+            const text = anchor.dataset.hoverLabel || anchor.getAttribute('aria-label');
             if (!text) { hide(); return; }
             const layer = anchor.closest('dialog[open], [popover]:popover-open') || document.body;
             if (pill.parentElement !== layer) layer.append(pill);
@@ -296,7 +264,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function observeChartSize() {
         let resizeTimer;
-        new ResizeObserver(() => {
+        const observer = new ResizeObserver(() => {
             clearTimeout(resizeTimer);
             resizeTimer = setTimeout(() => {
                 const plot = $('.app-view:not([hidden]) .js-plotly-plot');
@@ -308,7 +276,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     Plotly.Plots.resize(plot).catch(() => { /* The chart may be hidden before resizing. */ });
                 }
             }, 80);
-        }).observe($('.workbench'));
+        });
+        observer.observe($('.workbench'));
+        observer.observe(homeThread);
     }
 
     // Sidebar resize functionality
@@ -325,7 +295,7 @@ document.addEventListener('DOMContentLoaded', () => {
         sidebarResizer.addEventListener('mousedown', (e) => {
             isResizing = true;
             startX = e.clientX;
-            startWidth = contextSidebar.offsetWidth;
+            startWidth = sidebar.offsetWidth;
             sidebarResizer.classList.add('resizing');
             appShell.classList.add('sidebar-resizing');
             document.body.style.cursor = 'col-resize';
@@ -347,7 +317,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 appShell.classList.remove('sidebar-resizing');
                 document.body.style.cursor = '';
                 document.body.style.userSelect = '';
-                const currentWidth = contextSidebar.offsetWidth;
+                const currentWidth = sidebar.offsetWidth;
                 localStorage.setItem('cipher-sidebar-width', currentWidth);
             }
         });
@@ -362,39 +332,42 @@ document.addEventListener('DOMContentLoaded', () => {
         if (toggleHintShown) sidebarToggle.dataset.labelDismissed = '';
     }
 
+    function desktopLayout() {
+        return document.documentElement.hasAttribute('data-desktop');
+    }
+
     function toggleContextSidebar() {
-        const context = contextPanels[state.view];
-        if (!context) return;
-        context.collapsed = !contextSidebar.inert;
-        if (context.collapsed) closeChatMenu();
-        localStorage.setItem(context.key, String(context.collapsed));
+        const expanded = sidebarToggle.getAttribute('aria-expanded') === 'true';
+        if (desktopLayout() && compactDesktop.matches) {
+            compactSidebarOpen = !expanded;
+        } else {
+            sidebarCollapsed = expanded;
+            localStorage.setItem(sidebarStorageKey, String(sidebarCollapsed));
+        }
         updateContextSidebar();
     }
 
     function updateContextSidebar() {
-        const context = contextPanels[state.view];
-        const showToggle = Boolean(context);
-        const collapsed = context?.collapsed ?? narrowLayout.matches;
-        const panel = collapsed ? null : context?.panel;
+        const desktop = desktopLayout();
+        const stacked = !desktop && narrowLayout.matches;
+        const compact = desktop && compactDesktop.matches;
+        const collapsed = compact ? !compactSidebarOpen : (sidebarCollapsed ?? stacked);
+        const panel = collapsed ? null : contextPanels[state.view];
         const focused = document.activeElement;
-        if ((contextSidebar.contains(focused) && !panel?.contains(focused)) || (!showToggle && focused === sidebarToggle)) {
-            (showToggle ? sidebarToggle : viewTabs.querySelector('[aria-selected="true"]'))?.focus();
+        if (collapsed && !appShell.classList.contains('sidebar-collapsed')) closeChatMenu();
+        if (contextSidebar.contains(focused) && !panel?.contains(focused)) {
+            sidebarToggle.focus({ preventScroll: true });
         }
+        document.documentElement.toggleAttribute('data-sidebar-stacked', stacked);
+        viewTabs.setAttribute('aria-orientation', stacked ? 'horizontal' : 'vertical');
         for (const section of [chatPanel, datasetsPanel, filesPanel]) section.hidden = section !== panel;
-        appShell.classList.toggle('context-hidden', !panel);
-        contextSidebar.inert = !panel;
+        appShell.classList.toggle('sidebar-overlay', compact && compactSidebarOpen);
+        appShell.classList.toggle('sidebar-collapsed', collapsed);
+        contextSidebar.hidden = !panel;
         contextSidebar.setAttribute('aria-label', panel === datasetsPanel ? 'Datasets' :
             panel === filesPanel ? 'Workspace files' : 'Recent chats');
-        if (!showToggle) dismissToggleHint();
-        sidebarToggle.setAttribute('aria-hidden', String(!showToggle));
-        sidebarToggle.tabIndex = showToggle ? 0 : -1;
-        sidebarToggle.inert = !showToggle;
-        sidebarToggle.setAttribute('aria-expanded', String(Boolean(panel)));
-        if (context) {
-            sidebarToggle.setAttribute('aria-controls', context.panel.id);
-            const label = (collapsed ? 'Show ' : 'Hide ') + context.label;
-            sidebarToggle.setAttribute('aria-label', label);
-        } else sidebarToggle.removeAttribute('aria-controls');
+        sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
+        sidebarToggle.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Minimize sidebar');
     }
 
     function storedTheme() {
@@ -425,6 +398,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const apiBase = (window.CIPHER_CONFIG?.API_BASE_URL || '').replace(/\/$/, '');
     let conversationId = null;
     let pendingQuestion = '';
+    let pendingRetry = null;
     let workInProgress = false;
     let workspaceReady = false;
     let accountMode = false;
@@ -460,7 +434,6 @@ document.addEventListener('DOMContentLoaded', () => {
     function setStatus(text) {
         const status = $('#status-text');
         status.textContent = text;
-        status.dataset.hoverLabel = text;
     }
 
     // Keep the meaning of each source color when recoloring older and saved charts.
@@ -598,6 +571,20 @@ document.addEventListener('DOMContentLoaded', () => {
         if (focus) panel.focus();
     }
 
+    const chartEdits = new Map();
+    function showChartInspector(open) {
+        $('#chart-inspector').hidden = !open;
+        $('#chart-properties').setAttribute('aria-expanded', String(open));
+        const graph = $('#gallery-plot');
+        if (graph.data && window.Plotly) Plotly.Plots.resize(graph);
+    }
+    $('#chart-properties').onclick = () => showChartInspector($('#chart-inspector').hidden);
+    $('#gallery-plot').addEventListener('click', event => {
+        const axis = event.target.closest('.xtitle, .ytitle, .xtick, .ytick, .legend');
+        if (!axis) return;
+        showChartInspector(true);
+        $(axis.closest('.legend') ? '#chart-legend' : axis.matches('.xtitle, .xtick') ? '#chart-x-title' : '#chart-y-title').focus();
+    });
     function renderCharts() {
         const choices = [...state.sessions].reverse().filter(entry => chartFor(entry.result));
         const select = $('#chart-select');
@@ -612,7 +599,40 @@ document.addEventListener('DOMContentLoaded', () => {
         state.chartId = select.value = choice.id;
         const result = choice.result;
         $('#chart-source').textContent = [result.dataset_name, result.table_name, result.snapshot_id].filter(Boolean).join(' · ');
-        plot(chartFor(result), $('#gallery-plot'), true);
+        const spec = structuredClone(chartFor(result));
+        spec.layout ||= {};
+        const edits = chartEdits.get(choice.id) || {};
+        chartEdits.set(choice.id, edits);
+        const docs = $('#chart-documents');
+        docs.replaceChildren(...choices.map(entry => {
+            const tab = document.createElement('button');
+            tab.textContent = entry.subject || entry.question;
+            tab.setAttribute('aria-pressed', String(entry.id === choice.id));
+            tab.onclick = () => { state.chartId = entry.id; renderCharts(); };
+            return tab;
+        }));
+        for (const axis of ['x', 'y']) {
+            const config = spec.layout[axis + 'axis'] ||= {};
+            const input = $('#chart-' + axis + '-title');
+            if (axis in edits) config.title = { ...(typeof config.title === 'object' ? config.title : {}), text: edits[axis] };
+            input.value = config.title?.text || (typeof config.title === 'string' ? config.title : '');
+            input.onchange = () => { edits[axis] = input.value; renderCharts(); };
+        }
+        if ('legend' in edits) spec.layout.showlegend = edits.legend;
+        const legend = $('#chart-legend');
+        legend.checked = spec.layout.showlegend ?? (spec.data.length > 1 || spec.data.some(trace => trace.type === 'pie'));
+        legend.onchange = () => { edits.legend = legend.checked; renderCharts(); };
+        $('#chart-series').replaceChildren(...spec.data.map((trace, i) => {
+            const label = document.createElement('label');
+            const check = document.createElement('input');
+            check.type = 'checkbox';
+            if (i in edits) trace.visible = edits[i] ? true : 'legendonly';
+            check.checked = trace.visible !== false && trace.visible !== 'legendonly';
+            check.onchange = () => { edits[i] = check.checked; renderCharts(); };
+            label.append(check, trace.name || 'Series ' + (i + 1));
+            return label;
+        }));
+        plot(spec, $('#gallery-plot'), true);
     }
 
     const chatId = turn => turn.conversation_id || turn.id;
@@ -639,7 +659,6 @@ document.addEventListener('DOMContentLoaded', () => {
     function updateChatHeader(turns) {
         const chat = turns.length ? describeChat(chatId(turns[0]), turns) : null;
         chatTitle.textContent = chat?.title || titleFromQuestion(pendingQuestion);
-        chatTitle.dataset.hoverLabel = chatTitle.textContent;
         headerChatMenu.disabled = headerShareChat.disabled = !chat;
     }
 
@@ -647,6 +666,115 @@ document.addEventListener('DOMContentLoaded', () => {
         const id = conversationId || state.selectedSession;
         const turns = state.sessions.filter(turn => chatId(turn) === id);
         return turns.length ? describeChat(id, turns) : null;
+    }
+
+    function setRunDetailsOpen(preferred = showRunDetails) {
+        showRunDetails = preferred;
+        const open = preferred && !chatHeader.hidden;
+        runDetails.hidden = !open;
+        headerRunDetails.setAttribute('aria-expanded', String(open));
+        headerRunDetails.dataset.hoverLabel = open ? 'Hide run details' : 'Show run details';
+    }
+
+    function renderRunDetails(turns) {
+        const chat = turns.length ? chatId(turns[0]) : null;
+        if (runDetailsChat !== chat) {
+            runDetailsChat = chat;
+            runDetailsTurn = null;
+        }
+        const turn = turns.find(item => item.id === runDetailsTurn) ?? turns.at(-1);
+        const empty = $('#run-details-empty');
+        empty.hidden = Boolean(turn);
+        empty.textContent = pendingQuestion ? 'Details will be available when the answer is ready.' : 'No responses in this chat yet.';
+        $('#run-details-content').hidden = !turn;
+        if (!turn) return;
+
+        runDetailsResponse.parentElement.hidden = turns.length < 2;
+        runDetailsResponse.replaceChildren(...turns.map((item, index) =>
+            new Option(`${index + 1}. ${item.subject || item.question || 'Response'}`, item.id)));
+        runDetailsResponse.value = turn.id;
+        const result = turn.result;
+        const source = turn.run_sources || result || turn;
+        const changes = $('#run-details-changes');
+        const sources = $('#run-details-sources');
+        const notes = $('#run-details-notes');
+        function add(list, label, description, link) {
+            const row = list.appendChild(document.createElement('li'));
+            if (link) row.append(link);
+            else row.textContent = label;
+            if (description) {
+                const detail = row.appendChild(document.createElement('small'));
+                detail.textContent = description;
+            }
+            return row;
+        }
+        function detailButton(label, action) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'run-details-link';
+            button.textContent = label;
+            button.addEventListener('click', action);
+            return button;
+        }
+
+        changes.replaceChildren();
+        if (turn.dataset_selection_changed) {
+            add(changes, 'Active dataset changed', source.dataset_name || source.table_name);
+        }
+        if (chartFor(result)) {
+            add(changes, '', 'Available in Charts', detailButton('Chart generated', () => {
+                state.chartId = turn.id;
+                switchView('charts', true);
+            }));
+        }
+        for (const analysis of turn.saved_analyses || []) {
+            add(changes, '', analysis.name, detailButton('Analysis saved', () => openAnalysisTool('saved')));
+        }
+        if (changes.children.length) {
+            for (const change of changes.children) change.classList.add('run-details-change');
+        } else {
+            add(changes, 'No workspace changes');
+        }
+
+        sources.replaceChildren();
+        if (source.table_name || source.dataset_name) {
+            add(sources, source.table_name || source.dataset_name, source.snapshot_id ? `Dataset · ${source.snapshot_id}` : 'Dataset');
+        }
+        for (const path of new Set(source.sources || [])) {
+            const name = path.split(/[\\/]/).at(-1);
+            add(sources, name || path, 'Dataset file').title = path;
+        }
+        const attachmentKinds = {dataset: 'Attached dataset', file: 'Attached file', chat: 'Referenced chat'};
+        for (const attachment of turn.attachments || []) {
+            if (attachment.kind === 'dataset' && (source.sources || []).some(path =>
+                path === attachment.name || path.split(/[\\/]/).at(-1) === attachment.name)) continue;
+            add(sources, attachment.name, attachmentKinds[attachment.kind]);
+        }
+        const webSources = chatWebSources(turn);
+        for (const item of webSources) {
+            const link = document.createElement('a');
+            link.href = item.url.href;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = item.title;
+            add(sources, '', item.url.hostname, link);
+        }
+        if (turn.web && !webSources.length) {
+            add(sources, turn.web.error || 'Web search returned no sources.');
+        }
+        if (!sources.children.length) add(sources, 'No sources recorded for this response.');
+
+        $('#run-details-method').textContent = result?.plan_summary || result?.caption ||
+            (result ? 'No method summary recorded.' : 'No completed calculation.');
+        notes.replaceChildren();
+        if (Number.isInteger(result?.result_rows)) {
+            add(notes, `${result.result_rows.toLocaleString()} result rows`).className = 'run-details-result-count';
+        }
+        for (const note of result?.evidence?.notes || []) add(notes, note);
+        const plan = $('#run-details-plan');
+        plan.hidden = !result?.plan || !Object.keys(result.plan).length;
+        plan.open = false;
+        plan.querySelector('pre').textContent = plan.hidden ? '' : JSON.stringify(result.plan, null, 2);
     }
 
     function chatRow(chat) {
@@ -660,7 +788,6 @@ document.addEventListener('DOMContentLoaded', () => {
         const last = chat.turns.at(-1);
         if (chat.id === (conversationId || state.selectedSession)) button.setAttribute('aria-current', 'true');
         button.toggleAttribute('data-unread', Boolean(chat.metadata.unread));
-        button.dataset.hoverLabel = chat.title;
         button.querySelector('.session-item-subject').textContent = chat.title;
         button.setAttribute('aria-label', `${chat.title}${chat.metadata.unread ? ', unread' : ''}`);
         options.dataset.chatId = chat.id;
@@ -819,8 +946,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const parts = chat.turns.map(turn => {
             const text = `## You\n\n${turn.question || turn.subject}\n\n## Cipher\n\n${turn.summary || turn.result?.summary || ''}`;
             const sources = chatWebSources(turn);
-            return sources.length ? text + '\n\n### Sources\n\n' + sources.map((source, index) =>
-                `${index + 1}. ${source.title} · <${source.url.href}>`).join('\n') : text;
+            if (!sources.length) return text;
+            const context = turn.web.context ? '\n\n### Web context\n\n' + turn.web.context : '';
+            return text + context + '\n\n### Sources\n\n' + sources.map((source, index) =>
+                `${index + 1}. ${source.title} · <${source.url.href}>`).join('\n');
         });
         return `# ${chat.title}\n\n${parts.join('\n\n---\n\n')}\n`;
     }
@@ -836,17 +965,21 @@ document.addEventListener('DOMContentLoaded', () => {
         return sources;
     }
 
-    function webReply(turn) {
+    function webContext(turn) {
         const reply = document.createElement('section');
         reply.className = 'web-reply';
         const provider = document.createElement('p');
         provider.className = 'web-reply-label';
-        provider.textContent = turn.web.provider;
-        const summary = document.createElement('p');
-        summary.className = 'chat-reply';
-        summary.textContent = turn.summary;
-        reply.append(provider, summary);
         const sources = chatWebSources(turn);
+        provider.textContent = turn.web.provider ? 'Web context · ' + turn.web.provider : 'Web context';
+        reply.append(provider);
+        const context = turn.web.context || turn.web.error || (!sources.length && 'No matching sources found.');
+        if (context) {
+            const summary = document.createElement('p');
+            summary.className = 'chat-reply';
+            summary.textContent = context;
+            reply.append(summary);
+        }
         if (!sources.length) return reply;
         const list = document.createElement('ol');
         list.className = 'web-source-list';
@@ -997,17 +1130,127 @@ document.addEventListener('DOMContentLoaded', () => {
         state.answer = null;
     }
 
+    function answerAction(label, icon, action) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'chat-header-button';
+        button.innerHTML = '<svg class="nav-icon" aria-hidden="true"><use/></svg>';
+        setAnswerAction(button, label, icon);
+        button.addEventListener('click', action);
+        return button;
+    }
+
+    function setAnswerAction(button, label, icon) {
+        button.setAttribute('aria-label', label);
+        button.querySelector('use').setAttribute('href', '#' + icon);
+    }
+
+    function answerText(turn) {
+        return [turn.result?.summary || turn.summary, ...(turn.result?.takeaways || []), turn.web?.context]
+            .filter(Boolean).join('\n\n');
+    }
+
+    function updateReadAloudButton(id) {
+        const button = $(`[data-reading-answer="${CSS.escape(id)}"]`);
+        if (!button) return;
+        const active = readingAnswer?.id === id;
+        setAnswerAction(button, active ? 'Stop reading' : 'Read aloud', active ? 'icon-answer-stop' : 'icon-answer-read');
+        button.setAttribute('aria-pressed', String(active));
+    }
+
+    function finishReading(utterance) {
+        if (readingAnswer?.utterance !== utterance) return;
+        const {id} = readingAnswer;
+        readingAnswer = null;
+        updateReadAloudButton(id);
+    }
+
+    function stopReading() {
+        if (!readingAnswer) return;
+        finishReading(readingAnswer.utterance);
+        window.speechSynthesis.cancel();
+    }
+
+    function readAnswer(turn) {
+        const wasReading = readingAnswer?.id === turn.id;
+        stopReading();
+        if (wasReading) return;
+        const utterance = new SpeechSynthesisUtterance(answerText(turn));
+        utterance.lang = document.documentElement.lang || 'en';
+        const voices = window.speechSynthesis.getVoices().filter(voice => voice.localService);
+        const voice = voices.find(item => item.lang.split('-')[0] === utterance.lang.split('-')[0]) || voices[0];
+        if (voice) utterance.voice = voice;
+        utterance.onend = () => finishReading(utterance);
+        utterance.onerror = () => {
+            if (readingAnswer?.utterance !== utterance) return;
+            finishReading(utterance);
+            showNotice('Could not read this answer aloud. Check the Windows speech settings or try again.');
+        };
+        readingAnswer = {id: turn.id, utterance};
+        updateReadAloudButton(turn.id);
+        window.speechSynthesis.speak(utterance);
+    }
+
+    function answerActions(turn) {
+        const copy = answerAction('Copy answer', 'icon-answer-copy', async () => {
+            const sources = chatWebSources(turn).map(source => `${source.title} · ${source.url.href}`);
+            try {
+                await navigator.clipboard.writeText([answerText(turn), ...sources].filter(Boolean).join('\n\n'));
+                showNotice('Answer copied.');
+            } catch (_) {
+                showNotice('Could not copy the answer to the clipboard.');
+            }
+        });
+        const read = answerAction('Read aloud', 'icon-answer-read', () => readAnswer(turn));
+        read.dataset.readingAnswer = turn.id;
+        read.disabled = !window.speechSynthesis || !window.SpeechSynthesisUtterance;
+        read.setAttribute('aria-pressed', 'false');
+        if (readingAnswer?.id === turn.id) {
+            setAnswerAction(read, 'Stop reading', 'icon-answer-stop');
+            read.setAttribute('aria-pressed', 'true');
+        }
+        const helpful = answerAction('Good response', 'icon-answer-like', () => rate('positive'));
+        const unhelpful = answerAction('Bad response', 'icon-answer-dislike', () => rate('negative'));
+        function showRating() {
+            helpful.setAttribute('aria-pressed', String(turn.feedback === 'positive'));
+            unhelpful.setAttribute('aria-pressed', String(turn.feedback === 'negative'));
+        }
+        async function rate(value) {
+            helpful.disabled = unhelpful.disabled = true;
+            try {
+                const {rating} = await api('PATCH', '/api/sessions/' + encodeURIComponent(turn.id) + '/feedback',
+                    {rating: turn.feedback === value ? null : value});
+                turn.feedback = rating;
+                const current = state.sessions.find(item => item.id === turn.id);
+                if (current) current.feedback = rating;
+                showRating();
+                showNotice(rating ? 'Feedback saved in this workspace.' : 'Feedback removed.');
+            } catch (error) {
+                showNotice(error.message);
+            } finally {
+                helpful.disabled = unhelpful.disabled = false;
+            }
+        }
+        showRating();
+        const retry = answerAction('Retry answer', 'icon-answer-retry', () => submitQuestion(turn.question, turn));
+        if (turn.question) retry.dataset.retryAnswer = '';
+        retry.disabled = workInProgress || !turn.question;
+        return [copy, read, helpful, unhelpful, retry];
+    }
+
     function renderChat(scroll = false) {
         const current = conversationId || state.selectedSession;
         const turns = current ? state.sessions.filter(turn => chatId(turn) === current) : [];
         const visible = Boolean(turns.length || pendingQuestion || !sessionContext.hidden);
+        headerRunDetails.hidden = !turns.length && !pendingQuestion;
         chatHeader.hidden = !visible;
         updateChatHeader(turns);
+        renderRunDetails(turns);
+        setRunDetailsOpen();
         if (visible !== homeIntro.hidden) {
             homeIntro.hidden = visible;
             homeThread.hidden = !visible;
             homeCanvas.classList.toggle('has-chat', visible);
-            refreshPromptPlaceholder();
         }
         clearResultDetails();
         chatMessages.replaceChildren();
@@ -1026,9 +1269,7 @@ document.addEventListener('DOMContentLoaded', () => {
             chatMessages.append(row);
             const selected = turn.id === state.selectedSession;
             if (selected) anchor = row;
-            if (turn.web) {
-                row.append(webReply(turn));
-            } else if (selected && turn.result) {
+            if (selected && turn.result) {
                 row.append(analysisGrid);
                 renderAnswer(turn.result);
             } else {
@@ -1037,8 +1278,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 summary.textContent = turn.summary || turn.result?.summary || 'Cipher could not answer this question.';
                 row.append(summary);
             }
+            if (turn.web) row.append(webContext(turn));
             const actions = document.createElement('div');
             actions.className = 'chat-turn-actions';
+            actions.append(...answerActions(turn));
             if (!selected && turn.result) {
                 const show = document.createElement('button');
                 show.type = 'button';
@@ -1059,7 +1302,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (pendingQuestion) {
             anchor = questionNode(pendingQuestion);
             chatMessages.append(anchor);
-            if (draftAttachments.length && !webSearchEnabled()) chatMessages.append(chatAttachmentList(draftAttachments));
+            const attachments = pendingRetry ? pendingRetry.attachments : draftAttachments;
+            if (attachments?.length) chatMessages.append(chatAttachmentList(attachments));
         }
         if (scroll && anchor) {
             const topInset = parseFloat(getComputedStyle(homeThread).scrollPaddingBlockStart);
@@ -1068,9 +1312,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function resetStage() {
+        stopReading();
+        showRunDetails = false;
         state.selectedSession = null;
         conversationId = null;
         pendingQuestion = '';
+        pendingRetry = null;
         sessionContext.textContent = '';
         sessionContext.hidden = true;
         renderChat();
@@ -1100,9 +1347,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (navigate && workInProgress) return;
         const selected = state.sessions.find(turn => turn.id === id);
         if (!selected) return;
+        if (chatId(selected) !== (conversationId || state.selectedSession) && !pendingQuestion) {
+            showRunDetails = false;
+        }
+        if (conversationId && chatId(selected) !== conversationId) stopReading();
         state.selectedSession = id;
         conversationId = selected.conversation_id || null;
         pendingQuestion = '';
+        pendingRetry = null;
         sessionContext.hidden = true;
         if (navigate) switchView('home');
         renderChat(true);
@@ -1204,6 +1456,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if (name === null) return;
             try {
                 await api('POST', '/api/analyses', { answer_id: result.id, name });
+                await loadSessions();
+                renderRunDetails(getActiveChat()?.turns || []);
                 showNotice('Analysis saved. Open Saved analyses to refresh it.');
             } catch (error) { showNotice(error.message); }
         });
@@ -1235,8 +1489,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 : '';
             const icon = isDirectory ? '<use href="#icon-workspace"/>' :
                 '<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>';
+            const itemState = isDirectory ? `aria-expanded="${isOpen}"` : node.path === state.activeFile ? 'aria-current="true"' : '';
             return `<div class="workspace-tree-node" style="${depthStyle}">
-                <button type="button" class="workspace-tree-item ${isDirectory ? 'workspace-tree-folder' : 'workspace-tree-file'} ${node.path === state.activeFile ? 'active' : ''}" role="treeitem" ${isDirectory ? `aria-expanded="${isOpen}"` : ''} data-path="${esc(node.path)}" data-kind="${esc(node.type)}" data-hover-label="${esc(node.path)}">
+                <button type="button" class="workspace-tree-item ${isDirectory ? 'workspace-tree-folder' : 'workspace-tree-file'}" role="treeitem" ${itemState} data-path="${esc(node.path)}" data-kind="${esc(node.type)}">
                     ${disclosure}<svg class="tree-icon nav-icon" viewBox="0 0 24 24" aria-hidden="true">${icon}</svg><span class="workspace-tree-label">${esc(node.name)}</span>
                 </button>${isOpen ? `<div class="workspace-tree-children" role="group">${children ? renderWorkspaceTree(children, depth + 1) : '<p class="session-list-empty">Loading folder…</p>'}</div>` : ''}
             </div>`;
@@ -1299,7 +1554,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.className = 'session-item dataset-file';
-                button.dataset.hoverLabel = file.path;
                 if (file.path === (workspace.folder_source || workspace.active_file)) button.setAttribute('aria-current', 'true');
                 const name = document.createElement('span');
                 name.className = 'session-item-subject';
@@ -1356,7 +1610,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const active = file.path === state.activeFile;
             const tabId = `editor-tab-${index}`;
             return `<div class="editor-tab ${active ? 'active' : ''}">
-                <button type="button" class="editor-tab-button" id="${tabId}" role="tab" aria-selected="${active}" aria-controls="editor-panel" tabindex="${active ? '0' : '-1'}" data-path="${esc(file.path)}" data-hover-label="${esc(file.path)}">${esc(file.name || file.path)}</button>
+                <button type="button" class="editor-tab-button" id="${tabId}" role="tab" aria-selected="${active}" aria-controls="editor-panel" tabindex="${active ? '0' : '-1'}" data-path="${esc(file.path)}">${esc(file.name || file.path)}</button>
                 <button type="button" class="editor-tab-close" aria-label="Close ${esc(file.name || file.path)}" data-path="${esc(file.path)}">×</button>
             </div>`;
         }).join('');
@@ -1380,7 +1634,7 @@ document.addEventListener('DOMContentLoaded', () => {
         editorPanel.innerHTML = `
             <div class="editor-file-view">
                 <div class="editor-file-header">
-                    <p data-hover-label="${esc(activeFile.path)}">${esc(activeFile.path)}</p>
+                    <p>${esc(activeFile.path)}</p>
                     <div class="editor-file-meta"><span>${esc(activeFile.extension || 'FILE')}</span><span>${esc(activeFile.size_formatted)}</span>${activeFile.lines_count ? `<span>${esc(activeFile.lines_count)} lines</span>` : ''}</div>
                 </div>
                 ${preview}
@@ -1471,14 +1725,22 @@ document.addEventListener('DOMContentLoaded', () => {
         const scope = state.status.table_name ? state.status.table_name + ' · ' : '';
         setStatus(scope + (score == null ? status : status + ' · ' + score + '% complete'));
         if (state.status.recovery_message !== previousRecovery) showNotice(state.status.recovery_message);
-        const context = $('#home-context');
-        context.textContent = state.status.table_name || state.status.dataset_name || 'Browse datasets';
-        context.parentElement.dataset.hoverLabel = context.textContent;
         if (state.view === 'datasets') openData();
         if (state.view === 'pipelines') loadPipeline();
     }
 
     const pipelineView = { runs: [], revision: 0, profileRevision: 0, page: 1 };
+    const stageCanvas = $('.stage-canvas');
+    let panOrigin;
+    stageCanvas.onpointerdown = event => {
+        if (event.button !== 0 || event.target.closest('button')) return;
+        stageCanvas.setPointerCapture(event.pointerId);
+        panOrigin = {x: event.clientX, left: stageCanvas.scrollLeft};
+    };
+    stageCanvas.onpointermove = event => {
+        if (panOrigin) stageCanvas.scrollLeft = panOrigin.left + panOrigin.x - event.clientX;
+    };
+    stageCanvas.onlostpointercapture = () => { panOrigin = null; };
     const pipelineStages = {
         clean: 'Clean inputs', validate: 'Validate data', snapshot: 'Save snapshot',
         dictionary: 'Build dictionary', monitor: 'Compare snapshots',
@@ -1580,7 +1842,7 @@ document.addEventListener('DOMContentLoaded', () => {
         panel.setAttribute('role', 'tabpanel');
         panel.setAttribute('aria-labelledby', panel.id + '-tab');
         panel.innerHTML = `<form class="studio-request" aria-labelledby="${panel.id}-request">
-            <h2 id="${panel.id}-request">New request</h2>
+            <h2 id="${panel.id}-request">${{pipelines: 'Workflow editor', explore: 'Field explorer', data: 'Analysis editor', sql: 'Query editor'}[view.id]}</h2>
             <div class="studio-source">
                 <label>Data source<select class="source"><option value="sample">Studio sample</option>
                     <option value="active">Active Cipher table</option></select></label>
@@ -1588,7 +1850,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <details class="source-preview" hidden><summary>${design.preview}</summary><div class="preview-content"></div></details>
             </div>
             <div class="studio-prompt">
-                <label>Request<textarea required maxlength="4000" rows="5" placeholder="${design.prompt}"></textarea></label>
+                <label>${view.id === 'sql' ? 'Query instructions' : 'Instructions'}<textarea required maxlength="4000" rows="5" placeholder="${design.prompt}"></textarea></label>
             </div>
             <div class="studio-actions">
                 <button class="button primary submit" type="submit">${design.action}</button>
@@ -1614,6 +1876,15 @@ document.addEventListener('DOMContentLoaded', () => {
         const find = selector => panel.querySelector(selector);
         const inputInfo = find('.input-info');
         const disclosure = find('.source-preview');
+        disclosure.open = true;
+        if (view.id === 'pipelines') {
+            const canvas = document.createElement('button');
+            canvas.type = 'button';
+            canvas.className = 'workflow-link';
+            canvas.textContent = 'Open active pipeline canvas →';
+            canvas.onclick = () => switchView('pipelines', true);
+            find('.studio-source').append(canvas);
+        }
         const previewContent = find('.preview-content');
         const submit = find('.submit');
         let revision = 0, hasInput = false, busy = false;
@@ -1650,6 +1921,22 @@ document.addEventListener('DOMContentLoaded', () => {
                 } else if (view.id === 'explore') {
                     previewContent.append(studioTable({columns: ['Field', 'Type', 'Missing'],
                         data: input.fields.map(field => [field.name, field.type, field.missing])}));
+                    const field = document.createElement('select');
+                    field.setAttribute('aria-label', 'Sample distribution field');
+                    field.replaceChildren(...input.preview.columns.map((name, index) => new Option(name, index)));
+                    const distribution = document.createElement('div');
+                    const draw = () => {
+                        const counts = new Map();
+                        for (const row of input.preview.data) {
+                            const value = String(row[Number(field.value)] ?? 'Missing');
+                            counts.set(value, (counts.get(value) || 0) + 1);
+                        }
+                        distribution.replaceChildren(studioTable({columns: ['Sample value', 'Count'],
+                            data: [...counts].sort((a, b) => b[1] - a[1])}));
+                    };
+                    field.onchange = draw;
+                    draw();
+                    previewContent.append(field, distribution);
                 }
                 if (view.id !== 'explore') previewContent.append(studioTable(input.preview));
                 disclosure.hidden = false;
@@ -1809,6 +2096,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const run = pipelineView.runs.find(item => item.id === id);
         const stageStatus = new Map((run?.stages || []).map(stage => [stage.name, stage.ok]));
         const counts = run?.validation_counts;
+        if (counts?.failed || [...stageStatus.values()].includes(false)) $('#pipeline-history-drawer').open = true;
         $('#pipeline-run-summary').textContent = counts?.passed !== undefined
             ? [
                 fmt(counts.passed) + ' passed',
@@ -1820,7 +2108,16 @@ document.addEventListener('DOMContentLoaded', () => {
         const sources = $('#pipeline-run-sources');
         const filenames = sourceLabel(join?.sources || run?.sources);
         sources.textContent = filenames ? 'Run inputs · ' + filenames : '';
-        sources.dataset.hoverLabel = run?.snapshot_id ? 'Snapshot ' + run.snapshot_id : '';
+        const description = {
+            clean: (run?.changes || []).map(change => change.table + ' · ' + change.rows_before + ' → ' + change.rows_after + ' rows').join(' / '),
+            validate: $('#pipeline-run-summary').textContent,
+            snapshot: run?.snapshot_id,
+            dictionary: run?.snapshot_id && 'Column dictionary for snapshot ' + run.snapshot_id,
+            monitor: (run?.changes || []).map(change => change.table + ' · ' + change.status).join(' / '),
+        };
+        const detail = $('#stage-detail');
+        detail.textContent = '';
+        $('#stage-actions').hidden = true;
         const stages = Object.entries(pipelineStages).map(([name, label]) => {
             const item = document.createElement('li');
             const ok = stageStatus.get(name);
@@ -1831,7 +2128,21 @@ document.addEventListener('DOMContentLoaded', () => {
             const status = document.createElement('span');
             status.className = 'pipeline-stage-status';
             status.textContent = ok === undefined ? (run ? 'Not run' : 'Awaiting run') : ok ? 'Complete' : 'Failed';
-            item.append(marker, label, status);
+            const action = document.createElement('button');
+            action.type = 'button';
+            action.append(marker, label, status);
+            action.setAttribute('aria-pressed', 'false');
+            action.onclick = () => {
+                for (const button of $$('#pipeline-stages button')) button.setAttribute('aria-pressed', String(button === action));
+                detail.textContent = label + ' · ' + (description[name] || status.textContent);
+                $('#stage-actions').hidden = false;
+                const execute = $('#run-through-stage');
+                execute.disabled = $('#pipeline-run').disabled;
+                execute.textContent = 'Run through “' + label + '”';
+                execute.onclick = () => runPipeline(name);
+                $('#preview-cleaning').hidden = name !== 'clean';
+            };
+            item.append(action);
             return item;
         });
         $('#pipeline-stages').replaceChildren(...stages);
@@ -1856,7 +2167,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (request !== pipelineView.revision) return;
             const dataset = $('#pipeline-dataset');
             dataset.textContent = overview.table ? 'Active table · ' + overview.table : '';
-            dataset.dataset.hoverLabel = [overview.dataset, overview.table, overview.snapshot_id].filter(Boolean).join(' · ');
             $('#pipeline-run').disabled = !overview.sources.length;
             pipelineList($('#pipeline-inputs'), overview.sources.map(path => sourceLabel([path])));
             const join = overview.join;
@@ -1944,12 +2254,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const dataView = {
         revision: 0, source: null, table: '', columns: [], rows: [], visible: [], selected: null,
-        anchor: null, layout: null, layoutKey: '', rowOffsets: null,
+        anchor: null, layout: null, layoutKey: '', rowOffsets: null, filters: new Map(),
         edits: new Map(), undo: [], redo: [], dirty: false, loading: false, complete: false, sort: null, search: '',
     };
     const sheet = $('#data-results');
     const sheetValue = $('#data-value');
-    const sheetRowHeight = 32;
+    const density = $('#sheet-density');
+    try { density.value = localStorage.getItem('cipher-sheet-density') || '26'; } catch {}
+    let sheetRowHeight = Number(density.value) || 26;
+    density.onchange = () => {
+        sheetRowHeight = Number(density.value);
+        try { localStorage.setItem('cipher-sheet-density', density.value); } catch {}
+        applySheetLayout();
+    };
     const sheetWidthLimits = [56, 720];
     const sheetHeightLimits = [24, 240];
     const sheetZoomLevels = [75, 90, 100, 110, 125, 150];
@@ -2062,7 +2379,6 @@ document.addEventListener('DOMContentLoaded', () => {
         handle.setAttribute('aria-valuemin', min);
         handle.setAttribute('aria-valuemax', max);
         handle.setAttribute('aria-valuenow', column ? sheetColumnWidth(index) : sheetRowSize(index));
-        handle.dataset.hoverLabel = column ? 'Drag to resize column. Double-click to fit.' : 'Drag to resize row. Double-click to reset.';
         return handle;
     }
 
@@ -2135,7 +2451,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 const text = cell.appendChild(document.createElement('div'));
                 text.className = 'sheet-cell-text';
                 text.textContent = formattedSheetValue(value, format.number);
-                cell.dataset.hoverLabel = String(value ?? '');
                 if (format.bold) cell.style.fontWeight = '700';
                 if (format.italic) cell.style.fontStyle = 'italic';
                 if (format.align) cell.style.textAlign = format.align;
@@ -2184,7 +2499,23 @@ document.addEventListener('DOMContentLoaded', () => {
             button.dataset.sort = index;
             button.disabled = !dataView.complete;
             button.textContent = columnLetter(index) + ' · ' + column;
-            button.dataset.hoverLabel = 'Sort by ' + column;
+            const menu = document.createElement('button');
+            menu.className = 'column-options';
+            menu.textContent = dataView.filters.has(index) ? '●' : '⋯';
+            menu.disabled = !dataView.complete;
+            menu.setAttribute('aria-label', 'Options for ' + column);
+            menu.onclick = () => {
+                const dialog = $('#column-tools');
+                dialog.dataset.col = index;
+                $('#column-title').textContent = column;
+                const field = dataView.dictionary?.find(item => item.table === dataView.table && item.name === column);
+                $('#column-type').textContent = field ? [field.dtype, field.role].filter(Boolean).join(' · ') : '';
+                $('#column-filter').value = dataView.filters.get(index) || '';
+                $('#column-sort').value = '';
+                $('#column-format').value = '';
+                dialog.showModal();
+            };
+            cell.append(menu);
             cell.append(sheetResizeHandle('column', index, 'column ' + columnLetter(index)));
         }
         table.createTBody().setAttribute('role', 'rowgroup');
@@ -2248,12 +2579,16 @@ document.addEventListener('DOMContentLoaded', () => {
         sheetValue.value = cell ? sheetCell(cell.row, cell.col) ?? '' : '';
         $('#data-address').value = cell ? (address(first) === address(cell) ? address(cell) : address(first) + ':' + address(cell)) : '';
         syncSheetFormatControls();
+        const range = sheetRange();
+        $('#selection-info').textContent = range ? (range.bottom - range.top + 1) + ' rows × ' + (range.right - range.left + 1) + ' columns' : '';
     }
 
     function updateSheetOrder() {
         const { rows, search, sort, columns } = dataView;
+        const filters = [...dataView.filters];
         const indices = rows.map((_, index) => index).filter(row =>
-            !search || columns.some((_, col) => String(sheetCell(row, col) ?? '').toLowerCase().includes(search))
+            (!search || columns.some((_, col) => String(sheetCell(row, col) ?? '').toLowerCase().includes(search))) &&
+            filters.every(([col, term]) => String(sheetCell(row, col) ?? '').toLowerCase().includes(term))
         );
         if (sort) {
             const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -2281,7 +2616,7 @@ document.addEventListener('DOMContentLoaded', () => {
         Object.assign(dataView, {
             table: tableName, columns: [], rows: [], visible: [], edits: new Map(), undo: [], redo: [],
             selected: null, anchor: null, layoutKey, layout: readSheetLayout(layoutKey), rowOffsets: null,
-            sort: null, search: '', dirty: false, loading: !!tableName, complete: false,
+            sort: null, search: '', filters: new Map(), dirty: false, loading: !!tableName, complete: false,
         });
         const analyze = $('#analyze-table');
         analyze.disabled = !tableName || tableName === state.status?.table_name;
@@ -2316,7 +2651,7 @@ document.addEventListener('DOMContentLoaded', () => {
             } while (++page <= totalPages);
             dataView.complete = true;
             dataView.loading = false;
-            sheet.querySelectorAll('[data-sort]').forEach(button => { button.disabled = false; });
+            sheet.querySelectorAll('[data-sort], .column-options').forEach(button => { button.disabled = false; });
             updateSheetStatus();
         } catch (error) {
             if (request !== dataView.revision) return;
@@ -2344,8 +2679,8 @@ document.addEventListener('DOMContentLoaded', () => {
         recordSheetChange('value', changes);
     }
 
-    function formatSheetCells(patch) {
-        const changes = sheetRangeCells().map(({ row, col }) => {
+    function formatSheetCells(patch, cells = sheetRangeCells()) {
+        const changes = cells.map(({ row, col }) => {
             const before = sheetCellFormat(row, col);
             return { row, col, before, after: patch ? { ...before, ...patch } : {} };
         });
@@ -2533,6 +2868,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const dictionary = await api('GET', '/api/pipeline/dictionary');
             if (dataView.source !== source) return;
+            dataView.dictionary = dictionary.fields || [];
             drawTable(fields, ['table', 'column', 'type', 'role', '% missing'], (dictionary.fields || []).map(field => ({
                 table: field.table, column: field.name, type: field.dtype, role: field.role, '% missing': field.missing_pct,
             })));
@@ -2607,13 +2943,74 @@ document.addEventListener('DOMContentLoaded', () => {
         showProfilePage(page);
     }
 
+    const quotaMeter = $('#token-meter');
+    const quotaPanel = $('#quota-panel');
+    const quotaLimit = $('#quota-limit');
+    let quotaSnapshot, quotaTimer;
+
+    function updateQuotaLabel({used, limit, day}) {
+        clearTimeout(quotaTimer);
+        const reset = new Date(day + 'T00:00:00');
+        reset.setHours(24, 0, 0, 0);
+        const left = reset.getTime() - Date.now();
+        const minutes = Math.max(0, Math.ceil(left / 60000));
+        const countdown = minutes >= 60 ? Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm' : minutes + 'm';
+        const remaining = Math.max(0, 100 * (limit - used) / limit);
+        const percentLeft = remaining > 0 && remaining < 1 ? '<1' : Math.floor(remaining);
+        const label = percentLeft + '% remaining · Resets in ' + countdown;
+        quotaMeter.setAttribute('aria-label', label + '. Edit token quota');
+        $('#quota-label').textContent = label;
+        $('.quota-caption').textContent = 'Chat tokens · ' + percentLeft + '% left';
+        quotaTimer = minutes <= 1
+            ? setTimeout(refreshQuota, Math.max(1000, left))
+            : setTimeout(() => updateQuotaLabel(quotaSnapshot), left % 60000 || 60000);
+    }
+
+    function renderQuota(quota) {
+        const {used, limit, day} = quota;
+        quotaMeter.hidden = false;
+        updateQuotaLabel(quota);
+        $('#quota-arc').setAttribute('stroke-dashoffset', Math.min(100, 100 * used / limit));
+        $('#quota-total').textContent = used.toLocaleString() + ' / ' + limit.toLocaleString() + ' used';
+        if (!quotaPanel.matches(':popover-open')) quotaLimit.value = limit;
+        if (used >= limit && quotaSnapshot?.day === day && quotaSnapshot.used < quotaSnapshot.limit) {
+            showNotice('Daily chat token budget reached. You can keep chatting.');
+        }
+        quotaSnapshot = quota;
+    }
+
+    async function refreshQuota() {
+        if (!workspaceReady) return;
+        try { renderQuota(await api('GET', '/api/token-quota')); }
+        catch {
+            quotaMeter.hidden = true;
+            clearTimeout(quotaTimer);
+            quotaTimer = setTimeout(refreshQuota, 60000);
+        }
+    }
+    window.addEventListener('focus', refreshQuota);
+    quotaPanel.addEventListener('beforetoggle', event => {
+        if (event.newState === 'open') quotaLimit.value = quotaSnapshot.limit;
+    });
+    quotaPanel.addEventListener('submit', async event => {
+        event.preventDefault();
+        try {
+            const quota = await api('PUT', '/api/token-quota', {limit: quotaLimit.valueAsNumber});
+            quotaPanel.hidePopover();
+            renderQuota(quota);
+            quotaMeter.focus();
+        } catch (error) { showNotice(error.message); }
+    });
+
     function renderProfileName(displayName) {
         const name = typeof displayName === 'string' ? displayName.trim() : '';
+        greetingName = firstName(name || currentAccount?.name || '');
         const label = name || 'Workspace owner';
         const initials = label.split('@', 1)[0].split(/[\s._-]+/u)
             .map(part => part.toLocaleUpperCase().match(/[\p{L}\p{N}]\p{M}*/u)?.[0]).filter(Boolean);
         $('#profile-initials').textContent = (initials.length > 1 ? initials[0] + initials.at(-1) : initials[0]) || 'WO';
         $('#profile-menu-name').textContent = label;
+        $('#sidebar-account-name').textContent = label;
         profileNameInput.value = name;
     }
     let activeJob = null;
@@ -2651,14 +3048,15 @@ document.addEventListener('DOMContentLoaded', () => {
         catch (error) { showNotice(error.message); }
     });
 
-    async function runPipeline() {
+    $('#preview-cleaning').onclick = () => $('#review-import-input').click();
+    async function runPipeline(stage) {
         if (!workspaceReady || workInProgress || activeJob) return;
         closeMenus();
         const dialog = $('#pipeline-dialog');
         const summary = $('#pipeline-outcome');
         const checks = $('#pipeline-checks');
         try {
-            const result = await runWorkspaceJob('/api/jobs/pipeline', {});
+            const result = await runWorkspaceJob('/api/jobs/pipeline', typeof stage === 'string' ? {stop_after: stage} : {});
             if (result.version_id) resetStage();
             $('#pipeline-run-select').value = '';
             await refreshStatus();
@@ -2768,7 +3166,6 @@ document.addEventListener('DOMContentLoaded', () => {
         for (const item of attachments) {
             const chip = document.createElement('div');
             chip.className = 'attachment-chip';
-            chip.dataset.hoverLabel = item.name;
             chip.innerHTML = `<svg class="nav-icon" aria-hidden="true"><use href="#${icons[item.kind] || icons.file}"/></svg><span></span>`;
             chip.querySelector('span').textContent = item.name;
             if (removable) {
@@ -2793,24 +3190,13 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderDraftAttachments() {
         const region = $('#prompt-attachments');
         region.replaceChildren(...chatAttachmentList(draftAttachments, true).children);
-        region.hidden = !draftAttachments.length || webSearchEnabled();
+        region.hidden = !draftAttachments.length;
     }
 
     function webSearchEnabled() { return webButton.getAttribute('aria-pressed') === 'true'; }
 
-    function refreshPromptPlaceholder() {
-        promptInput.placeholder = webSearchEnabled() ? 'Search the web' :
-            homeCanvas.classList.contains('has-chat') ? 'Ask a follow-up' : 'Ask Cipher about your data';
-    }
-
     function setWebSearch(enabled) {
-        if (attachmentMenu.matches(':popover-open')) attachmentMenu.hidePopover();
         webButton.setAttribute('aria-pressed', String(enabled));
-        promptForm.toggleAttribute('data-web-search', enabled);
-        attachButton.disabled = enabled;
-        attachButton.dataset.hoverLabel = enabled ? 'Turn off Web to add attachments' : 'Add attachments';
-        refreshPromptPlaceholder();
-        renderDraftAttachments();
     }
 
     function stageAttachments(items) {
@@ -2833,6 +3219,9 @@ document.addEventListener('DOMContentLoaded', () => {
             return reject('Attach up to 10 items, including up to 5 chats.');
         }
         const datasets = all.filter(item => item.kind === 'dataset');
+        if (datasets.length > 1 && datasets.some(item => item.path?.startsWith('folder/'))) {
+            return reject('Attach one working-folder dataset at a time.');
+        }
         if (datasets.reduce((size, item) => size + (item.file?.size || item.size || 0), 0) > 50 * 1024 * 1024) {
             return reject('Attached datasets must total 50 MB or less.');
         }
@@ -2864,7 +3253,7 @@ document.addEventListener('DOMContentLoaded', () => {
             box.value = index;
             box.disabled = staged.has(item.key);
             box.checked = box.disabled;
-            label.append(box, document.createTextNode(item.name));
+            label.append(box, document.createTextNode(item.path || item.name));
             attachmentChoices.append(label);
         }
         attachmentDialog.showModal();
@@ -2905,6 +3294,33 @@ document.addEventListener('DOMContentLoaded', () => {
         }));
     }
 
+    async function workspaceChoices() {
+        const revision = folderRevision;
+        const {files} = await api('GET', '/api/workspace/context');
+        if (revision !== folderRevision) throw new Error('The working folder changed. Choose the file again.');
+        return files.map(item => ({...item, key: item.kind + ':' + item.path, revision}));
+    }
+
+    async function attachNamedDataset(question) {
+        if (draftAttachments.some(item => item.kind === 'dataset')) return;
+        const mention = question.match(/(?:\bdataset\s+|\b(?:in|from)\s+@?|@)["']?([\w.-]+)["']?[?.!]*$/i);
+        if (!mention) return;
+        const target = mention[1].replace(/[.]+$/, '').toLowerCase();
+        const explicit = /^(?:dataset\s|@)/i.test(mention[0]) || /_|\.(csv|tsv|xlsx)$/i.test(target);
+        if (!explicit) return;
+        const matches = (await workspaceChoices()).filter(item => {
+            const name = item.name.toLowerCase();
+            return item.kind === 'dataset' && (name === target || name.replace(/\.[^.]+$/, '') === target);
+        });
+        const selected = matches.length > 1
+            ? matches.filter(item => state.status?.source_paths?.includes(item.path))
+            : matches;
+        if (selected.length !== 1) {
+            throw new Error('Choose the dataset from + → Workspace datasets so I can identify the right file.');
+        }
+        if (!stageAttachments(selected)) throw new Error('Could not attach the dataset.');
+    }
+
     function changesAttachmentDataset() {
         const datasets = draftAttachments.filter(item => item.kind === 'dataset');
         const active = state.status?.source_paths || [];
@@ -2915,17 +3331,31 @@ document.addEventListener('DOMContentLoaded', () => {
     async function preparePromptAttachments() {
         const datasets = draftAttachments.filter(item => item.kind === 'dataset');
         const files = draftAttachments.filter(item => item.kind === 'file');
-        const referenceFiles = await Promise.all(files.map(async item => ({
-            name: Array.from(item.name).slice(-240).join(''),
-            text: Array.from(await item.file.slice(0, 12000).text()).slice(0, 3000).join(''),
-        })));
-        if (changesAttachmentDataset()) {
+        if (draftAttachments.some(item => item.path?.startsWith('folder/') && item.revision !== folderRevision)) {
+            throw new Error('The working folder changed. Remove the old attachment and select the file again.');
+        }
+        const referenceFiles = await Promise.all(files.map(async item => {
+            let text;
+            if (item.file) text = await item.file.slice(0, 12000).text();
+            else {
+                const preview = await api('GET', '/api/workspace/file?path=' + encodeURIComponent(item.path));
+                if (preview.size > 10 * 1024 * 1024) throw new Error(item.name + ' is too large to preview.');
+                text = preview.content;
+            }
+            return {name: Array.from(item.name).slice(-240).join(''), text: Array.from(text).slice(0, 3000).join('')};
+        }));
+        const datasetChanged = changesAttachmentDataset();
+        if (datasetChanged) {
             const body = new FormData();
             const existing = datasets.filter(item => item.path);
             const local = datasets.filter(item => item.file);
             for (const item of existing) body.append('existing', item.path);
             for (const item of local) body.append('files', item.file);
-            await runWorkspaceJob('/api/jobs/import', body);
+            if (datasets.length === 1 && existing.length) {
+                await api('POST', '/api/workspace/load', {path: existing[0].path});
+            } else {
+                await runWorkspaceJob('/api/jobs/import', body);
+            }
             conversationId = null;
             dataView.signature = '';
             await refreshStatus();
@@ -2940,41 +3370,66 @@ document.addEventListener('DOMContentLoaded', () => {
         return {
             reference_chats: draftAttachments.filter(item => item.kind === 'chat').map(item => item.id),
             reference_files: referenceFiles, dataset_names: datasets.map(item => item.name),
+            dataset_selection_changed: datasetChanged,
         };
     }
 
-    async function submitQuestion(question) {
+    async function submitQuestion(question, retry = null) {
         const value = question.trim();
         if (!value || !workspaceReady || workInProgress) return;
-        const search = webSearchEnabled();
+        if (!retry && !conversationId && !state.selectedSession) showRunDetails = true;
+        const search = retry ? Boolean(retry.web) : webSearchEnabled();
+        stopReading();
         workInProgress = true;
-        sendPrompt.disabled = newChatButton.disabled = headerNewChat.disabled = attachButton.disabled = webButton.disabled = true;
+        sendPrompt.disabled = newChatButton.disabled = headerNewChat.disabled = true;
+        attachButton.disabled = runDetailsAttach.disabled = webButton.disabled = true;
         if (attachmentMenu.matches(':popover-open')) attachmentMenu.hidePopover();
         renderDraftAttachments();
         state.selectedSession = null;
         pendingQuestion = value;
-        sessionContext.textContent = search ? 'Searching the web…' : 'Analyzing dataset…';
+        pendingRetry = retry;
+        sessionContext.textContent = retry ? 'Retrying this answer…' :
+            search ? 'Analyzing with web context…' : 'Analyzing dataset…';
         sessionContext.hidden = false;
         renderChat(true);
         showLoading();
         try {
-            const options = search ? {web_search: true} : await preparePromptAttachments();
-            if (!search && !conversationId) await api('POST', '/api/sessions/new');
-            const result = await api('POST', '/api/ask', { question: value, conversation_id: conversationId, ...options });
-            if (!search) draftAttachments.length = 0;
+            let result;
+            if (retry) {
+                result = await api('POST', '/api/sessions/' + encodeURIComponent(retry.id) + '/retry');
+            } else {
+                await attachNamedDataset(value);
+                if (changesAttachmentDataset() && (activeJob || !canLeaveSheet())) {
+                    throw new Error('Finish the current dataset changes before switching files.');
+                }
+                const options = await preparePromptAttachments();
+                if (!conversationId) await api('POST', '/api/sessions/new');
+                result = await api('POST', '/api/ask', {
+                    question: value, conversation_id: conversationId, ...options, web_search: search,
+                });
+                draftAttachments.length = 0;
+            }
             await loadSessions();
             const latest = state.sessions.find(turn => turn.id === result.id);
             if (!latest) throw new Error('Reload Home to recover the saved answer.');
-            if (result.ok && !search) latest.result = result;
+            if (result.ok && latest.result) latest.result = result;
+            runDetailsTurn = null;
             selectSession(latest.id, false);
         } catch (error) {
-            if (!promptInput.value) promptInput.value = value;
-            sessionContext.textContent = error.message;
-            renderChat(true);
+            if (retry) {
+                selectSession(retry.id, false);
+                showNotice(error.message);
+            } else {
+                if (!promptInput.value) promptInput.value = value;
+                sessionContext.textContent = error.message;
+                renderChat(true);
+            }
         } finally {
             workInProgress = false;
+            refreshQuota();
             sendPrompt.disabled = newChatButton.disabled = headerNewChat.disabled = webButton.disabled = false;
-            attachButton.disabled = search;
+            attachButton.disabled = runDetailsAttach.disabled = false;
+            $$('[data-retry-answer]').forEach(button => { button.disabled = false; });
             renderDraftAttachments();
             hideLoading();
         }
@@ -3062,6 +3517,23 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     window.addEventListener('pointerup', finishSheetPointer);
     window.addEventListener('pointercancel', finishSheetPointer);
+    $('#column-cancel').onclick = () => $('#column-tools').close();
+    $('#column-form').onsubmit = event => {
+        event.preventDefault();
+        const dialog = $('#column-tools');
+        const col = Number(dialog.dataset.col);
+        const term = $('#column-filter').value.trim().toLowerCase();
+        if (term) dataView.filters.set(col, term);
+        else dataView.filters.delete(col);
+        const direction = Number($('#column-sort').value);
+        if (direction) dataView.sort = {col, direction};
+        const number = $('#column-format').value;
+        if (number) formatSheetCells({number}, dataView.rows.map((_, row) => ({row, col})));
+        dialog.close();
+        sheet.scrollTop = 0;
+        updateSheetOrder();
+        buildSheet();
+    };
     sheet.addEventListener('click', event => {
         const cell = event.target.closest('td[data-row]');
         const sort = event.target.closest('[data-sort]');
@@ -3284,15 +3756,15 @@ document.addEventListener('DOMContentLoaded', () => {
     sidebarToggle.addEventListener('blur', dismissToggleHint);
     $$('[data-open-view]').forEach(button => button.addEventListener('click', () => switchView(button.dataset.openView, true)));
     $$('[data-import]').forEach(button => button.addEventListener('click', () => fileUploadInput.click()));
-    const updateTabOrientation = () => viewTabs.setAttribute('aria-orientation', narrowLayout.matches ? 'horizontal' : 'vertical');
-    narrowLayout.addEventListener('change', () => {
-        updateTabOrientation();
+    narrowLayout.addEventListener('change', updateContextSidebar);
+    compactDesktop.addEventListener('change', () => {
+        compactSidebarOpen = false;
         updateContextSidebar();
     });
     reduceMotion.addEventListener('change', () => positionSidebarHighlight());
-    updateTabOrientation();
     viewTabs.addEventListener('keydown', event => {
-        const directions = narrowLayout.matches ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'];
+        const directions = viewTabs.getAttribute('aria-orientation') === 'horizontal'
+            ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'];
         if (![...directions, 'Home', 'End'].includes(event.key)) return;
         const current = sidebarTabButtons.indexOf(event.target);
         if (current < 0) return;
@@ -3304,6 +3776,14 @@ document.addEventListener('DOMContentLoaded', () => {
         switchView(sidebarTabButtons[next].dataset.view);
     });
     sidebarToggle.addEventListener('click', toggleContextSidebar);
+    function dismissCompactSidebar() {
+        if (!compactSidebarOpen) return;
+        compactSidebarOpen = false;
+        updateContextSidebar();
+    }
+    const workbench = $('.workbench');
+    workbench.addEventListener('pointerdown', dismissCompactSidebar);
+    workbench.addEventListener('focusin', dismissCompactSidebar);
     $('#chart-select').addEventListener('change', event => {
         state.chartId = event.target.value;
         renderCharts();
@@ -3354,9 +3834,22 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             return;
         }
-        const label = $('.sidecar :hover > .sidebar-label') ?? $('.sidecar :focus-visible > .sidebar-label');
-        if (!narrowLayout.matches && label && getComputedStyle(label).pointerEvents === 'auto') {
+        if (state.view === 'home' && !runDetails.hidden && runDetails.contains(event.target)) {
+            if (attachmentMenu.matches(':popover-open')) return;
+            event.preventDefault();
+            setRunDetailsOpen(false);
+            headerRunDetails.focus({ preventScroll: true });
+            return;
+        }
+        const label = $(':is(.sidecar, .desktop-history) :hover > .sidebar-label') ??
+            $(':is(.sidecar, .desktop-history) :focus-visible > .sidebar-label');
+        if (label && getComputedStyle(label).pointerEvents === 'auto') {
             label.parentElement.dataset.labelDismissed = '';
+            return;
+        }
+        if (compactSidebarOpen) {
+            dismissCompactSidebar();
+            sidebarToggle.focus({ preventScroll: true });
             return;
         }
         if (state.view !== 'workspace' || !state.activeFile) return;
@@ -3374,6 +3867,7 @@ document.addEventListener('DOMContentLoaded', () => {
             advanceHomeHeadline();
             draftAttachments.length = 0;
             setWebSearch(false);
+            renderDraftAttachments();
             promptInput.value = '';
             promptInput.focus();
         } catch (error) {
@@ -3394,26 +3888,43 @@ document.addEventListener('DOMContentLoaded', () => {
         const chat = getActiveChat();
         if (chat) runChatAction(chat, 'share', headerShareChat);
     });
+    headerRunDetails.addEventListener('click', () => setRunDetailsOpen(runDetails.hidden));
+    $('#close-run-details').addEventListener('click', () => {
+        setRunDetailsOpen(false);
+        headerRunDetails.focus({ preventScroll: true });
+    });
+    runDetailsResponse.addEventListener('change', () => {
+        runDetailsTurn = runDetailsResponse.value;
+        renderRunDetails(getActiveChat()?.turns || []);
+    });
     webButton.addEventListener('click', () => {
         setWebSearch(!webSearchEnabled());
         promptInput.focus({ preventScroll: true });
     });
-    attachButton.addEventListener('click', () => {
+    function toggleAttachmentMenu(trigger) {
         if (!workspaceReady || workInProgress) return;
         if (attachmentMenu.matches(':popover-open')) {
             attachmentMenu.hidePopover();
             return;
         }
-        attachmentMenu.showPopover({ source: attachButton });
-        const anchor = attachButton.getBoundingClientRect();
+        attachmentTrigger = trigger;
+        attachmentMenu.showPopover({ source: trigger });
+        const anchor = trigger.getBoundingClientRect();
         const width = attachmentMenu.offsetWidth;
         const height = attachmentMenu.offsetHeight;
         attachmentMenu.style.left = Math.max(8, Math.min(anchor.left, document.documentElement.clientWidth - width - 8)) + 'px';
-        attachmentMenu.style.top = Math.max(8, Math.min(anchor.top - height - 8, innerHeight - height - 8)) + 'px';
+        const above = anchor.top - height - 8;
+        const top = above >= 8 ? above : anchor.bottom + 8;
+        attachmentMenu.style.top = Math.max(8, Math.min(top, innerHeight - height - 8)) + 'px';
         attachmentMenu.querySelector('button').focus({ preventScroll: true });
-    });
+    }
+    attachButton.addEventListener('click', () => toggleAttachmentMenu(attachButton));
+    runDetailsAttach.addEventListener('click', () => toggleAttachmentMenu(runDetailsAttach));
     attachmentMenu.addEventListener('toggle', () => {
-        attachButton.setAttribute('aria-expanded', String(attachmentMenu.matches(':popover-open')));
+        const open = attachmentMenu.matches(':popover-open');
+        for (const trigger of [attachButton, runDetailsAttach]) {
+            trigger.setAttribute('aria-expanded', String(open && attachmentTrigger === trigger));
+        }
     });
     attachmentMenu.addEventListener('keydown', event => {
         if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
@@ -3428,20 +3939,21 @@ document.addEventListener('DOMContentLoaded', () => {
         const action = event.target.closest('[data-attachment-action]')?.dataset.attachmentAction;
         if (!action) return;
         attachmentMenu.hidePopover();
-        attachButton.focus({ preventScroll: true });
+        attachmentTrigger?.focus({ preventScroll: true });
         if (action === 'files' || action === 'folder') {
             $('#attachment-' + action).click();
         } else if (action === 'chats') {
             openAttachmentPicker('Attach chat context', 'Use recent turns from another chat as context for this message.', findReferenceChats());
         } else {
             try {
-                const workspace = await api('GET', '/api/workspace/tree');
+                const files = await workspaceChoices();
                 if (state.view !== 'home' || attachmentDialog.open || workInProgress) return;
-                const uploads = workspace.tree.find(node => node.path === '.')?.children?.find(node => node.path === 'data/raw');
-                const datasets = (uploads?.children || []).map(file => ({
-                    key: 'dataset:' + file.path, kind: 'dataset', name: file.name, path: file.path, size: file.size,
-                }));
-                openAttachmentPicker('Attach uploaded datasets', 'Selected datasets become the active data for this question.', datasets);
+                if (action === 'datasets') {
+                    openAttachmentPicker('Workspace datasets', 'Choose a dataset or end your question with @ followed by its name.',
+                        files.filter(item => item.kind === 'dataset'));
+                } else {
+                    openAttachmentPicker('Workspace files', 'Attach datasets or text excerpts. Chat uses up to 3,000 characters per document and 12,000 across all references.', files);
+                }
             } catch (error) {
                 showNotice(error.message);
             }
@@ -3457,7 +3969,7 @@ document.addEventListener('DOMContentLoaded', () => {
     attachmentFilter.addEventListener('input', () => {
         const term = attachmentFilter.value.toLowerCase().trim();
         [...attachmentChoices.children].forEach((row, index) => {
-            row.hidden = !pickerItems[index].name.toLowerCase().includes(term);
+            row.hidden = !(pickerItems[index].path || pickerItems[index].name).toLowerCase().includes(term);
         });
     });
     attachmentChoices.addEventListener('change', () => {
@@ -3600,7 +4112,6 @@ document.addEventListener('DOMContentLoaded', () => {
     promptForm.addEventListener('submit', event => {
         event.preventDefault();
         if (!workspaceReady || workInProgress || !promptInput.value.trim()) return;
-        if (!webSearchEnabled() && changesAttachmentDataset() && (activeJob || !canLeaveSheet())) return;
         const question = promptInput.value;
         promptInput.value = '';
         promptInput.focus({ preventScroll: true });
@@ -3705,6 +4216,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!window.confirm('Remove this saved analysis?')) return;
                 try {
                     await api('DELETE', '/api/analyses/' + item.id);
+                    const turn = state.sessions.find(entry => entry.id === item.answer_id);
+                    if (turn) turn.saved_analyses = (turn.saved_analyses || []).filter(entry => entry.id !== item.id);
+                    renderRunDetails(getActiveChat()?.turns || []);
                     await renderSavedAnalyses();
                 } catch (error) { toolsStatus.textContent = error.message; }
             });
@@ -4031,6 +4545,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const commands = {
+            'larger-type': {label: 'Increase text size', hint: 'Ctrl++', run: () => setTextSize(textSize + 1)},
+            'smaller-type': {label: 'Decrease text size', hint: 'Ctrl+-', run: () => setTextSize(textSize - 1)},
+            'reset-type': {label: 'Default text size', hint: 'Ctrl+0', run: () => setTextSize(13)},
             'new-window': {label: 'New window', shortcut: 'Ctrl+Shift+N', run: () => nativeCommand('new')},
             'new-chat': {label: 'New chat', shortcut: 'Ctrl+N', run: startNewChat, enabled: () => workspaceReady && !workInProgress},
             'open-folder': {label: 'Open folder…', shortcut: 'Ctrl+O', enabled: () => workspaceReady && !workInProgress,
@@ -4059,7 +4576,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const menuGroups = [
             [['new-window', 'new-chat'], ['open-folder', 'import', 'snapshots'], ['close']],
             [['undo', 'redo'], ['cut', 'copy', 'paste', 'delete', 'selectAll'], ['settings']],
-            [views],
+            [views, ['larger-type', 'smaller-type', 'reset-type']],
             [['shortcuts', 'about']],
         ];
         const historyShortcuts = {'Ctrl+[': -1, 'Ctrl+]': 1};
@@ -4264,7 +4781,9 @@ document.addEventListener('DOMContentLoaded', () => {
         window.addEventListener('blur', () => { dragOrigin = null; });
         dragArea.addEventListener('dblclick', () => nativeCommand('maximize'));
         window.addEventListener('cipherwindowstate', event => updateMaximize(event.detail));
+        bar.querySelector('.desktop-history').prepend(sidebarToggle);
         document.documentElement.setAttribute('data-desktop', '');
+        updateContextSidebar();
         bar.hidden = false;
         nativeCommand('state');
     }
@@ -4276,27 +4795,53 @@ document.addEventListener('DOMContentLoaded', () => {
     const connectionsDialog = $('#account-connections');
     const emailForm = $('#account-email-form');
     const authEmail = $('#account-email');
+    const authPassword = $('#account-password');
+    const resetConfirm = $('#account-reset-confirm');
     const authCode = $('#account-code');
     const emailSubmit = $('#account-email-submit');
     const providerNames = {email: 'Email', google: 'Google', apple: 'Apple'};
     let socialAttempt = null;
-    let emailAttempt = null;
+    let emailMode = 'signin';
+    let passwordOnly = false;
 
     function authMessage(context, message) {
         context.querySelector('.account-status').textContent = message;
     }
 
     function setAuthBusy(context, busy) {
-        context.querySelectorAll('[data-auth-provider], #account-email-submit, #account-resend-email, #account-change-email, [data-disconnect]')
+        context.querySelectorAll('[data-auth-provider], #account-email-submit, #account-resend-email, #account-change-email, [data-email-mode], #account-set-password button, [data-disconnect]')
             .forEach(button => { button.disabled = busy || button.dataset.lastMethod === 'true'; });
     }
 
     function setEmailStep(verify) {
+        const reset = emailMode === 'recovery' && verify;
+        const needsPassword = emailMode === 'signin' || (emailMode === 'signup' && !verify) || reset;
         authEmail.readOnly = verify;
         authCode.hidden = authCode.disabled = !verify;
         $('#account-code-label').hidden = $('#account-email-actions').hidden = !verify;
-        emailSubmit.textContent = verify ? 'Verify code and sign in' : 'Send sign-in email';
+        authPassword.hidden = authPassword.disabled = !needsPassword;
+        authPassword.autocomplete = emailMode === 'signin' ? 'current-password' : 'new-password';
+        authPassword.minLength = emailMode === 'signin' ? 0 : 8;
+        authPassword.maxLength = emailMode === 'signin' ? 256 : 72;
+        const label = $('#account-password-label');
+        label.hidden = !needsPassword;
+        label.textContent = reset ? 'New password' : 'Password';
+        resetConfirm.hidden = resetConfirm.disabled = !reset;
+        $('#account-reset-confirm-label').hidden = !reset;
+        $('#account-sign-in-heading').textContent = {
+            signin: 'Sign in to Cipher', signup: 'Create a Cipher account',
+            otp: 'Sign in with a code', recovery: 'Reset your password',
+        }[emailMode];
+        emailSubmit.textContent = verify ? (reset ? 'Reset password' : 'Verify code and sign in') :
+            {signin: 'Sign in', signup: 'Create account', otp: 'Send sign-in code', recovery: 'Send reset code'}[emailMode];
+        for (const button of $$('[data-email-mode]')) {
+            const mode = button.dataset.emailMode;
+            button.hidden = mode === emailMode || (passwordOnly && ['otp', 'recovery'].includes(mode))
+                || (emailMode === 'signup' && verify && mode !== 'signin');
+        }
         if (!verify) authCode.value = '';
+        if (!needsPassword) authPassword.value = '';
+        if (!reset) resetConfirm.value = '';
     }
 
     async function waitForAuthFlow(id, isPending) {
@@ -4309,31 +4854,16 @@ document.addEventListener('DOMContentLoaded', () => {
         return null;
     }
 
-    function cancelEmail() {
-        if (!emailAttempt) return;
-        const id = emailAttempt;
-        emailAttempt = null;
-        api('DELETE', '/api/auth/oauth/' + id).catch(() => {});
-    }
-
-    async function watchEmail(id) {
-        try {
-            if (await waitForAuthFlow(id, () => emailAttempt === id)) reloadAccountWindows();
-        } catch (error) {
-            if (emailAttempt === id && !socialAttempt) authMessage(signInScreen, error.message);
-        } finally {
-            if (emailAttempt === id) emailAttempt = null;
-        }
-    }
-
-    async function requestSignInEmail() {
-        const {id} = await api('POST', '/api/auth/email', {email: authEmail.value.trim()});
-        cancelEmail();
-        emailAttempt = id;
+    async function requestEmailCode(resend = false) {
+        const payload = {email: authEmail.value.trim()};
+        const path = {signup: resend ? '/signup/resend' : '/signup', otp: '/email', recovery: '/recovery'}[emailMode];
+        if (emailMode === 'signup' && !resend) payload.password = authPassword.value;
+        await api('POST', '/api/auth' + path, payload);
         setEmailStep(true);
-        authMessage(signInScreen, 'Open the sign-in link in your email, or enter the verification code if one was sent.');
+        authMessage(signInScreen, emailMode === 'signup'
+            ? 'Enter the verification code sent to your email.'
+            : 'If the email is registered, you’ll receive a code. Enter it here.');
         authCode.focus();
-        watchEmail(id);
     }
 
     async function emailAction(action) {
@@ -4347,21 +4877,49 @@ document.addEventListener('DOMContentLoaded', () => {
     emailForm.addEventListener('submit', event => {
         event.preventDefault();
         emailAction(async () => {
-            if (authCode.disabled) await requestSignInEmail();
-            else {
-                await api('POST', '/api/auth/email/verify', {email: authEmail.value.trim(), code: authCode.value.trim()});
-                cancelEmail();
+            const payload = {email: authEmail.value.trim()};
+            if (passwordOnly) payload.remember = $('#account-remember').checked;
+            if (emailMode === 'signin') {
+                await api('POST', '/api/auth/password', {...payload, password: authPassword.value});
                 reloadAccountWindows();
+            } else if (passwordOnly && emailMode === 'signup') {
+                const workspace_claim = await window.pywebview?.api?.claim_existing_workspace(payload.email.toLowerCase()) || '';
+                await api('POST', '/api/auth/signup', {...payload, password: authPassword.value, workspace_claim});
+                reloadAccountWindows();
+            } else if (authCode.disabled) {
+                await requestEmailCode();
+            } else {
+                payload.code = authCode.value.trim();
+                if (emailMode === 'recovery') {
+                    if (authPassword.value !== resetConfirm.value) throw new Error('Passwords do not match.');
+                    await api('POST', '/api/auth/recovery/verify', {...payload, password: authPassword.value});
+                    emailMode = 'signin';
+                    setEmailStep(false);
+                    authPassword.value = '';
+                    authMessage(signInScreen, 'Password reset. Sign in with your new password.');
+                    authPassword.focus();
+                } else {
+                    await api('POST', '/api/auth/email/verify', payload);
+                    reloadAccountWindows();
+                }
             }
         });
     });
-    $('#account-resend-email').addEventListener('click', () => emailAction(requestSignInEmail));
-    $('#account-change-email').addEventListener('click', () => {
-        cancelEmail();
+    for (const button of $$('[data-email-mode]')) {
+        button.onclick = () => {
+            emailMode = button.dataset.emailMode;
+            authPassword.value = '';
+            setEmailStep(false);
+            authMessage(signInScreen, '');
+            (emailMode === 'signin' && authEmail.value ? authPassword : authEmail).focus();
+        };
+    }
+    $('#account-resend-email').onclick = () => emailAction(() => requestEmailCode(true));
+    $('#account-change-email').onclick = () => {
         setEmailStep(false);
         authMessage(signInScreen, '');
         authEmail.focus();
-    });
+    };
 
     function renderConnections(account) {
         currentAccount = account;
@@ -4396,6 +4954,31 @@ document.addEventListener('DOMContentLoaded', () => {
             button.hidden = account.identities.some(identity => identity.provider === button.dataset.authProvider);
         }
     }
+
+    const passwordForm = $('#account-set-password');
+    connectionsDialog.addEventListener('close', () => {
+        passwordForm.reset();
+        $('#account-password-settings').open = false;
+    });
+    passwordForm.addEventListener('submit', async event => {
+        event.preventDefault();
+        const password = $('#account-new-password').value;
+        if (password !== $('#account-confirm-password').value) {
+            authMessage(connectionsDialog, 'Passwords do not match.');
+            return;
+        }
+        setAuthBusy(connectionsDialog, true);
+        try {
+            await api('PUT', '/api/auth/password', {password});
+            passwordForm.reset();
+            $('#account-password-settings').open = false;
+            authMessage(connectionsDialog, 'Password saved. You can use it the next time you sign in.');
+        } catch (error) {
+            authMessage(connectionsDialog, error.message);
+        } finally {
+            setAuthBusy(connectionsDialog, false);
+        }
+    });
 
     function stopSocial(attempt, message = '') {
         if (socialAttempt !== attempt) return;
@@ -4483,9 +5066,13 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#account-retry').addEventListener('click', () => window.location.reload());
     async function prepareAccount() {
         try {
-            const {enabled, account} = await api('GET', '/api/auth/session');
+            const {enabled, account, method} = await api('GET', '/api/auth/session');
             accountMode = enabled;
             currentAccount = account;
+            passwordOnly = method === 'password';
+            $('#account-remember').parentElement.hidden = !passwordOnly;
+            signInScreen.querySelector('.account-provider-actions').hidden = passwordOnly;
+            setEmailStep(false);
         } catch (error) {
             appShell.hidden = true;
             signInScreen.hidden = false;
@@ -4501,7 +5088,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return true;
         }
         if (currentAccount) {
-            $('#profile-connections').hidden = false;
+            $('#profile-connections').hidden = passwordOnly;
             return true;
         }
         appShell.hidden = true;
@@ -4513,19 +5100,15 @@ document.addEventListener('DOMContentLoaded', () => {
     (async function boot() {
         showLoading();
         initSidebarResize();
-        initGlassRefraction();
         initHoverLabels();
         observeChartSize();
         new ResizeObserver(([entry]) => {
             const {blockSize} = entry.borderBoxSize[0];
             if (blockSize) homeCanvas.style.setProperty('--composer-height', `${blockSize}px`);
         }).observe(promptForm, {box: 'border-box'});
-        const legacyChats = localStorage.getItem('cipher-sidebar-minimized');
-        if (legacyChats !== null) contextPanels.home.collapsed = legacyChats === 'true';
-        for (const context of Object.values(contextPanels)) {
-            const stored = localStorage.getItem(context.key);
-            if (stored !== null) context.collapsed = stored === 'true';
-        }
+        const savedSidebar = localStorage.getItem(sidebarStorageKey) ??
+            localStorage.getItem('cipher-chats-minimized') ?? localStorage.getItem('cipher-sidebar-minimized');
+        if (savedSidebar !== null) sidebarCollapsed = savedSidebar === 'true';
         updateContextSidebar();
         positionSidebarHighlight();
         const highlightObserver = new ResizeObserver(() => positionSidebarHighlight());
@@ -4536,6 +5119,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!await prepareAccount()) return;
             await refreshStatus();
             workspaceReady = true;
+            refreshQuota();
             if (state.view === 'datasets') openData();
             if (state.view === 'pipelines') loadPipeline();
             if (state.view === 'studio') loadStudio();
@@ -4544,18 +5128,18 @@ document.addEventListener('DOMContentLoaded', () => {
             renderProfileName(preferences.display_name);
             profileNameInput.disabled = profileNameSave.disabled = false;
             const requestedChat = new URLSearchParams(window.location.search).get('chat');
-            const activeChat = requestedChat || state.status.conversation_id;
-            const latest = [...state.sessions].reverse().find(turn => chatId(turn) === activeChat);
-            if (latest && (requestedChat || !state.chats[activeChat]?.archived)) {
+            // Only an explicit "Open in new window" link should restore a chat.
+            if (!requestedChat) return;
+            const latest = [...state.sessions].reverse().find(turn => chatId(turn) === requestedChat);
+            if (latest) {
                 selectSession(latest.id, false);
-                if (requestedChat && state.chats[requestedChat]?.unread) {
+                if (state.chats[requestedChat]?.unread) {
                     saveChat(requestedChat, {unread: false}).catch(error => showNotice(error.message));
                 }
-            } else if (requestedChat) showNotice('This chat is no longer available.');
+            } else showNotice('This chat is no longer available.');
         }
         catch (error) {
             setStatus('Offline');
-            $('#home-context').textContent = 'Workspace offline';
             showNotice(`Cipher could not reach the local API: ${error.message}`);
         }
         finally {
