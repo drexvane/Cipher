@@ -1,0 +1,59 @@
+[package]
+name = "cipher-desktop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "cipher-rust"
+
+[lib]
+name = "cipher_core"
+path = "native/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "cipher"
+path = "native/main.rs"
+
+[[bin]]
+name = "cipher-rust"
+path = "native/app/main.rs"
+
+[[bin]]
+name = "cipher-cli"
+path = "native/console.rs"
+
+[profile.release]
+strip = true
+
+[dependencies]
+serde_yaml_ng = "0.10"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+csv = "1"
+bytes = "1"
+quick-xml = "0.38"
+parquet = {version="57", default-features=false, features=["snap","flate2-rust_backened","zstd","lz4"]}
+tiny_http = "0.12"
+urlencoding = "2"
+url = "2"
+getrandom = "0.3"
+chrono = "0.4"
+postgres = "0.19"
+scrypt = "0.11"
+sha2 = "0.10"
+subtle = "2"
+calamine = "0.31"
+rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
+zip = { version = "4", default-features = false, features = ["deflate"] }
+ureq = { version = "3", default-features = false, features = ["json","native-tls-no-default"] }
+multer = "3"
+futures-lite = "2"
+tract-onnx = "0.22"
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(windows)'.dependencies]
+tao = "0.34"
+wry = "0.53"
+rfd = "0.15"

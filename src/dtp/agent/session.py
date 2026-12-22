@@ -135,6 +135,9 @@ def category_count(question: str, wh: Warehouse, catalog: M.Catalog) -> P.Plan |
     """Resolve simple counts against actual category labels, including coded values."""
     if not catalog or "row_count" not in catalog.metrics:
         return None
+    from .. import native
+    if native.core is not None:
+        return native.count_plan(question, wh, catalog)
     text = question.casefold().strip().rstrip("?.!").strip()
     if catalog.name:
         table = re.escape(catalog.name.casefold())

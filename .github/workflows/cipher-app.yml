@@ -11,6 +11,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  rust-desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: ./scripts/build-rust.ps1 -Test
+      - run: node scripts/test-rust-desktop.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cipher-Rust-Windows
+          path: dist/Cipher-Rust/
+          if-no-files-found: error
+
   regression:
     runs-on: windows-latest
     steps:
@@ -36,6 +51,11 @@ jobs:
       - run: python -m pytest tests/test_api_server.py
       - run: node --check cipher-ui/app.js
       - run: python scripts/build-web.py
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - run: python -m pytest tests/test_api_server.py tests/test_workbench.py
+        env:
+          CIPHER_NATIVE: "1"
       - run: ./scripts/build-windows.ps1 -Zip
       - uses: actions/upload-artifact@v4
         with:

@@ -1729,6 +1729,404 @@ document.addEventListener('DOMContentLoaded', () => {
         if (state.view === 'pipelines') loadPipeline();
     }
 
+    function createPipelineDesigner() {
+        const view = $('#pipelines-view');
+        const classic = view.querySelector('.page');
+        classic.hidden = true;
+        const back = document.createElement('button');
+        back.className = 'button';
+        back.textContent = '← Designer';
+        classic.querySelector('header').prepend(back);
+        const root = document.createElement('div');
+        root.className = 'flow';
+        view.prepend(root);
+        const paths = {
+            source:'M3 5h18v14H3z M3 10h18 M9 10v9',
+            fill:'M4 4h16v16H4z M4 12h16 M12 4v16 M6 14h4v4H6z',
+            impute:'M4 6h16M4 18h16M9 12h6M12 9v6',
+            deduplicate:'M9 9h12v12H9z M15 6V3H3v12h3',
+            drop_missing:'M4 6h16M4 18h16M6 12h2m4 0h2m4 0h1',
+            rename:'M4 20l5-1L21 7l-5-5L4 14z M13 5l5 5',
+            drop:'M5 4h14v16H5z M9 9l6 6m-6 0 6-6',
+            concat:'M4 3h16v6H4z M4 15h16v6H4z',
+            square:'M3 9l8 11m0-11L3 20m12-14a3 3 0 1 1 6 0l-6 6h6',
+            multiply:'M5 5l14 14M5 19 19 5',
+            one_hot:'M4 4h4v16H4z M11 4h3v16h-3z M17 4h3v16h-3z',
+            scatter:'M3 3v18h18 M8 14h1v1H8z M12 7h1v1h-1z M17 11h1v1h-1z M19 4h1v1h-1z',
+            regression:'M3 3v18h18 M7 16 21 4 M9 9h1 M16 14h1',
+            correlation:'M4 18l5-9 5 5 6-10M4 21h17',
+            score:'M3 17a10 10 0 1 1 18 0 M12 14l5-6M9 19h6',
+            clean:'M12 3l2 7 7 2-7 2-2 7-2-7-7-2 7-2z M19 2v4m-2-2h4',
+            filter:'M3 4h18l-7 9v6l-4 2v-8z',
+            sort:'M5 4v16m-3-3 3 3 3-3 M11 5h10m-10 6h7m-7 6h4',
+            join:'M15 12a6 6 0 1 1-12 0 6 6 0 1 1 12 0 M21 12a6 6 0 1 1-12 0 6 6 0 1 1 12 0',
+            profile:'M4 3v17h17 M9 15v-4m5 4V5m5 10V8',
+            sql:'M8 6l-6 6 6 6m8-12 6 6-6 6m-3-14-2 16',
+            transform:'M3 6h18M3 18h18M8 3v6m8 6v6',
+            fit:'M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6',
+            arrange:'M2 9h6v6H2z M16 3h6v6h-6z M16 15h6v6h-6z M8 12h4V6h4m-4 6v6h4',
+            play:'M6 4l13 8-13 8z', undo:'M8 4l-5 5 5 5 M3 9h11a6 6 0 0 1 0 12',
+            redo:'M16 4l5 5-5 5 M21 9H10a6 6 0 0 0 0 12'
+        };
+        const icon = key => '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+(paths[key] || paths.transform)+'"/></svg>';
+        root.innerHTML = `
+            <header><strong>Pipelines</strong>
+                <select aria-label="Open saved pipeline" id="flow-open"><option value="">New pipeline</option></select>
+                <input id="flow-title" aria-label="Pipeline name" maxlength="100" placeholder="Untitled pipeline">
+                <button id="flow-new">+ New</button><button id="flow-classic">Data checks</button>
+                <button id="flow-save">Save</button><button id="flow-run">${icon('play')} Run pipeline</button>
+            </header>
+            <div class="flow-stage" tabindex="0" aria-label="Pipeline canvas">
+                <div class="flow-world"></div>
+                <div class="flow-tools">
+                    <button data-cmd="undo" aria-label="Undo">${icon('undo')}</button>
+                    <button data-cmd="redo" aria-label="Redo">${icon('redo')}</button>
+                    <button data-cmd="out" aria-label="Zoom out">−</button>
+                    <button data-cmd="reset" aria-label="Reset zoom">100%</button>
+                    <button data-cmd="in" aria-label="Zoom in">+</button>
+                    <button data-cmd="fit" aria-label="Fit pipeline">${icon('fit')}</button>
+                    <button data-cmd="arrange" aria-label="Arrange steps">${icon('arrange')}</button>
+                </div>
+                <div class="flow-message" role="status"></div>
+            </div>
+            <aside aria-label="Pipeline tools">
+                <div class="flow-tabs"><button id="flow-library">Tools</button><button id="flow-settings">Configure</button></div>
+                <div class="flow-palette"><input type="search" placeholder="Search tools" aria-label="Search tools">
+                    <div class="flow-list"></div></div>
+                <div class="flow-fields" hidden></div>
+            </aside>
+            <dialog aria-label="Pipeline output"><button id="flow-close">Close</button><div class="flow-result"></div></dialog>`;
+        const find = s => root.querySelector(s);
+        const stage = find('.flow-stage'), world = find('.flow-world'), fields = find('.flow-fields');
+        const title = find('#flow-title'), open = find('#flow-open'), message = find('.flow-message');
+        const endpoint = '/api/studio/projects';
+        const tools = Object.assign(Object.create(null), {
+            clean:['Clean data','Prepare',[], 'Trim spaces and remove empty and duplicate rows.'],
+            fill:['Fill blanks','Prepare',['column','value']],
+            impute:['Impute values','Prepare',['column','strategy']],
+            deduplicate:['Remove duplicates','Prepare',['columns']],
+            drop_missing:['Remove missing rows','Prepare',['columns']],
+            filter:['Filter by value','Transform',['column','value'],'Keep rows equal to the specified value.'],
+            sort:['Sort rows','Transform',['column','descending']],
+            rename:['Rename column','Transform',['column','name']],
+            drop:['Drop column','Transform',['column']],
+            sql:['SQL query','Transform',['query'],'Query the previous step as active_table.'],
+            join:['Join tables','Combine',['table','left_key','right_key','kind']],
+            concat:['Append rows','Combine',['table'],'Choose a table with matching columns.'],
+            square:['Square values','Features',['column','name']],
+            multiply:['Multiply columns','Features',['column','other','name']],
+            standardize:['Standardize','Features',['column','name']],
+            one_hot:['One-hot encode','Features',['column','name']],
+            profile:['Data profile','Output',[], 'Inspect counts, missing values and statistics.'],
+            scatter:['Scatter plot','Output',['x','y']],
+            correlation:['Correlation','Output',['x','y']],
+            regression:['Linear regression','Output',['x','y']],
+            score:['Score model','Output',['uri'],'Enter a registered model URI.']
+        });
+        const terminal = op => tools[op]?.[1] === 'Output' || ['aggregate','experiments'].includes(op);
+        const glyph = op => icon(Object.hasOwn(paths,op) ? op : terminal(op) ? 'profile' : 'transform');
+        const label = op => tools[op]?.[0] || op;
+        let tables = [], doc, selected = 0, offset = [0,0], scale = 1, drag, saved = '', busy = false;
+        root.inert = true;
+        const past = [], future = [];
+        const snapshot = () => JSON.stringify(doc);
+        function checkpoint() {
+            past.push(snapshot());
+            if (past.length > 60) past.shift();
+            future.length = 0;
+        }
+        function restore(from,to) {
+            if (!from.length) return;
+            to.push(snapshot());
+            doc = JSON.parse(from.pop());
+            selected = Math.min(selected, doc.actions.length);
+            title.value = doc.name;
+            draw(); inspect();
+        }
+        function arrange() {
+            doc.layout = Array.from({length:doc.actions.length+1}, (_,i)=>[i*244,0]);
+        }
+        function transform() {
+            world.style.transform = 'translate('+offset[0]+'px,'+offset[1]+'px) scale('+scale+')';
+            stage.style.backgroundPosition = offset.map(n=>n+'px').join(' ');
+            stage.style.backgroundSize = 22*scale+'px '+22*scale+'px';
+            find('[data-cmd=reset]').textContent = Math.round(scale*100)+'%';
+        }
+        function fit() {
+            const xs = doc.layout.map(p=>p[0]), ys = doc.layout.map(p=>p[1]);
+            const left = Math.min(...xs), top = Math.min(...ys);
+            const width = Math.max(...xs)-left+190, height = Math.max(...ys)-top+88;
+            scale = Math.max(.08,Math.min(1,(stage.clientWidth-64)/width,(stage.clientHeight-96)/height));
+            offset = [(stage.clientWidth-width*scale)/2-left*scale,(stage.clientHeight-height*scale)/2-top*scale-12];
+            transform();
+        }
+        function zoom(value,x=stage.clientWidth/2,y=stage.clientHeight/2) {
+            const next = Math.min(2.5,Math.max(.08,value));
+            offset = [x,y].map((v,i)=>v-(v-offset[i])*next/scale);
+            scale = next;
+            transform();
+        }
+        function draw() {
+            const nodes = [{op:'source'},...doc.actions];
+            const markup = [], wires = [];
+            nodes.forEach((a,i)=>{
+                const [x,y] = doc.layout[i];
+                const hint = i ? [a.column,a.other,a.name,a.table,a.x,a.y,a.value,a.uri,a.query,a.columns?.join?.(', ')].filter(v=>v!=null && v!=='').join(' · ') : doc.table;
+                markup.push('<button class="flow-node" data-index="'+i+'" aria-pressed="'+(selected===i)+'" style="left:'+x+'px;top:'+y+'px">'+
+                    '<span>'+glyph(a.op)+(i ? String(i).padStart(2,'0')+' / '+(tools[a.op]?.[1] || 'Studio') : 'Input')+'</span>'+
+                    '<b>'+esc(i ? label(a.op) : 'Dataset')+'</b><small>'+esc(hint || (i ? tools[a.op]?.[2].length ? 'Configure step' : 'All columns' : 'Choose table'))+'</small></button>');
+                const end = doc.layout[i+1];
+                if (end) {
+                    const dx = Math.max(50,Math.abs(end[0]-x-190)*.45);
+                    wires.push('<path d="M'+(x+190)+' '+(y+44)+' C'+(x+190+dx)+' '+(y+44)+' '+(end[0]-dx)+' '+(end[1]+44)+' '+end[0]+' '+(end[1]+44)+'"/>');
+                }
+                if (!terminal(a.op)) {
+                    const px = end ? (x+190+end[0])/2 : x+220;
+                    const py = end ? (y+end[1])/2+44 : y+44;
+                    markup.push('<button class="flow-add" aria-label="Insert after step '+i+'" data-after="'+i+'" style="left:'+px+'px;top:'+py+'px">+</button>');
+                }
+            });
+            world.innerHTML = '<svg class="flow-wires" aria-hidden="true">'+wires.join('')+'</svg>'+markup.join('');
+            find('[data-cmd=undo]').disabled = !past.length;
+            find('[data-cmd=redo]').disabled = !future.length;
+            find('#flow-save').textContent = snapshot() === saved && doc.id ? 'Saved' : 'Save';
+        }
+        function library(show) {
+            fields.hidden = show;
+            find('.flow-palette').hidden = !show;
+            find('#flow-library').setAttribute('aria-pressed',show);
+            find('#flow-settings').setAttribute('aria-pressed',!show);
+        }
+        function palette() {
+            const search = find('input[type=search]').value.trim().toLowerCase();
+            let html = '', group;
+            for (const [op,[name,section]] of Object.entries(tools)) {
+                if (!(name+' '+section+' '+op).toLowerCase().includes(search)) continue;
+                if (group !== section) html += '<h3>'+(group=section)+'</h3>';
+                html += '<button draggable="true" data-tool-op="'+op+'">'+glyph(op)+name+'<span>+</span></button>';
+            }
+            find('.flow-list').innerHTML = html || 'No matching tools';
+        }
+        function add(op,position) {
+            if (!Object.hasOwn(tools,op)) return;
+            if (doc.actions.length>=24) return showNotice('A pipeline can contain up to 24 steps.');
+            const last = doc.actions.length, output = terminal(doc.actions.at(-1)?.op);
+            if (terminal(op) && output) return showNotice('Remove the current output before adding another.');
+            checkpoint();
+            const index = terminal(op) ? last : Math.min(selected,last-Number(output));
+            const [x,y] = doc.layout[index];
+            if (!position) for (const p of doc.layout.slice(index+1)) p[0]+=244;
+            doc.layout.splice(index+1,0,position || [x+244,y]);
+            const action = {op};
+            for (const key of tools[op][2]) action[key] = {strategy:'mean',descending:false,kind:'inner',columns:[],query:'SELECT * FROM active_table'}[key] ?? '';
+            doc.actions.splice(index,0,action);
+            selected = index+1;
+            draw(); inspect();
+            if (!position) fit();
+        }
+        function inspect() {
+            library(false);
+            const action = doc.actions[selected-1] || doc;
+            const spec = selected ? tools[action.op] : ['Dataset','Input',['table']];
+            fields.innerHTML = '<h3>'+esc(spec?.[0] || action.op)+'</h3><p>'+esc(spec?.[3] || '')+'</p><datalist id="flow-cols"></datalist>';
+            const list = find('#flow-cols');
+            if (selected && doc.table) {
+                const params = new URLSearchParams({table_name:doc.table,page:1});
+                api('GET','/api/pipeline/profile?'+params).then(profile=>{
+                    const names = new Set(profile.columns.map(c=>c.name));
+                    for (const prev of doc.actions.slice(0,selected-1)) {
+                        if (['drop','rename'].includes(prev.op)) names.delete(prev.column);
+                        if (prev.name) names.add(prev.name);
+                    }
+                    list.replaceChildren(...Array.from(names,n=>new Option(n,n)));
+                }).catch(()=>{});
+            }
+            const choices = {strategy:['mean','median'],kind:['inner','left'],table:tables,descending:['Ascending','Descending']};
+            for (const key of spec?.[2] || []) {
+                const label = document.createElement('label');
+                label.textContent = ({columns:'Columns, comma separated',name:'New column',other:'Second column',uri:'Model URI',descending:'Order',x:'X column',y:'Y column'})[key] || key.replaceAll('_',' ');
+                const el = document.createElement(choices[key] ? 'select' : key==='query' ? 'textarea' : 'input');
+                el.name = key;
+                if (choices[key]) {
+                    if (key==='table') el.add(new Option('Select dataset',''));
+                    for (const option of choices[key]) el.add(new Option(option,option));
+                } else if (['column','other','x','y','left_key'].includes(key)) el.setAttribute('list','flow-cols');
+                el.value = key==='descending' ? choices[key][Number(!!action[key])] : action[key] ?? '';
+                let editing = false;
+                el.onblur = ()=>{editing=false;};
+                el.oninput = ()=>{
+                    if (!editing || el.tagName==='SELECT') checkpoint();
+                    editing=true;
+                    action[key] = key==='descending' ? el.selectedIndex===1 : key==='columns' ? el.value.split(',').map(s=>s.trim()).filter(Boolean) : el.value;
+                    draw();
+                };
+                label.append(el); fields.append(label);
+            }
+            if (!selected) return;
+            const controls = document.createElement('div');
+            controls.innerHTML = '<button data-move="-1">Earlier</button><button data-move="1">Later</button><button data-remove>Remove</button><button id="flow-preview">Run to here</button>';
+            fields.append(controls);
+            for (const button of controls.querySelectorAll('[data-move]')) {
+                const target = selected-1+Number(button.dataset.move);
+                button.disabled = !doc.actions[target] || terminal(action.op) || terminal(doc.actions[target]?.op);
+                button.onclick = ()=>{
+                    checkpoint();
+                    doc.actions[selected-1] = doc.actions[target];
+                    doc.actions[target] = action;
+                    selected = target+1;
+                    draw(); inspect();
+                };
+            }
+            find('[data-remove]').onclick = ()=>{
+                checkpoint();
+                doc.actions.splice(selected-1,1);
+                doc.layout.splice(selected--,1);
+                draw(); library(true);
+            };
+            find('#flow-preview').onclick = ()=>execute(false,selected);
+        }
+        function start(project,table) {
+            const revision = project?.revisions[project.cursor];
+            doc = {id:project?.id || '',name:project?.name || '',table:revision?.table || table || '',
+                actions:revision?.actions || [],layout:revision?.layout};
+            if (!Array.isArray(doc.layout) || doc.layout.length!==doc.actions.length+1 ||
+                doc.layout.some(p=>!Array.isArray(p) || p.length!==2 || !p.every(Number.isFinite))) arrange();
+            selected = doc.actions.length;
+            saved = snapshot();
+            past.length = future.length = 0;
+            title.value = doc.name;
+            open.value = doc.id;
+            find('input[type=search]').value=''; palette();
+            message.textContent = 'Drag to pan · Scroll to zoom · Add tools from the right';
+            library(true); draw(); fit();
+        }
+        async function refresh() {
+            const {projects} = await api('GET',endpoint);
+            open.replaceChildren(new Option('New pipeline',''),...projects.map(p=>new Option(p.name,p.id)));
+            open.value = doc.id;
+        }
+        async function guard(fn) {
+            if (busy) return;
+            busy = root.inert = true;
+            try { await fn(); }
+            catch(error) { message.textContent = error.message; showNotice(error.message); }
+            finally { busy = root.inert = false; }
+        }
+        function execute(save,count=doc.actions.length) {
+            return guard(async()=>{
+                if (!tables.includes(doc.table)) { selected=0; draw(); inspect(); throw Error('Choose a source dataset.'); }
+                if (!count) throw Error('Add a step from Tools.');
+                const actions = doc.actions.slice(0,count);
+                for (const [i,a] of actions.entries()) {
+                    if (tools[a.op]?.[2].some(k=>k!=='value' && (a[k]==null || String(a[k]).trim()===''))) {
+                        selected=i+1; draw(); inspect(); throw Error('Complete step '+selected+' before continuing.');
+                    }
+                }
+                if (save) {
+                    doc.name = title.value.trim() || doc.table+' pipeline';
+                    title.value = doc.name;
+                    const project = await api('POST',endpoint,{...doc,action:'save'});
+                    doc.id = project.id;
+                    saved = snapshot();
+                    draw(); await refresh();
+                    message.textContent = 'Saved revision '+(project.cursor+1);
+                } else {
+                    message.textContent = 'Running pipeline…';
+                    const result = await runWorkspaceJob('/api/jobs/studio-project',{action:'run',table:doc.table,actions});
+                    message.textContent = count+' steps completed';
+                    const out = find('.flow-result');
+                    out.replaceChildren();
+                    find('dialog').showModal();
+                    renderStudioResult(out,doc.name || 'Pipeline output',{...result,run:null,code:null,steps:null});
+                    out.querySelector('.workflow-link')?.remove();
+                    out.append(studioTable({columns:['Step','Rows in','Rows out'],data:result.lineage.map(r=>[label(r.operation),r.rows_before,r.rows_after])}));
+                }
+            });
+        }
+        function changeProject(id) {
+            open.value = doc.id;
+            if (snapshot()!==saved && !window.confirm('Discard unsaved pipeline changes?')) return;
+            guard(async()=>start(id ? await api('POST',endpoint,{action:'open',id}) : null,doc.table));
+        }
+        open.onchange = ()=>changeProject(open.value);
+        title.oninput = ()=>{doc.name=title.value; draw();};
+        title.onchange = ()=>{ if (!doc.name.trim()) title.value = doc.name = ''; };
+        find('#flow-new').onclick = ()=>changeProject('');
+        find('#flow-save').onclick = ()=>execute(true);
+        find('#flow-run').onclick = ()=>execute(false);
+        find('#flow-close').onclick = ()=>find('dialog').close();
+        find('#flow-classic').onclick = ()=>{ root.hidden=true; classic.hidden=false; };
+        back.onclick = ()=>{ classic.hidden=true; root.hidden=false; };
+        find('#flow-library').onclick = ()=>library(true);
+        find('#flow-settings').onclick = inspect;
+        find('input[type=search]').oninput = palette;
+        find('.flow-list').onclick = e=>add(e.target.closest('[data-tool-op]')?.dataset.toolOp);
+        find('.flow-list').ondragstart = e=>e.dataTransfer.setData('application/x-cipher-step',e.target.dataset.toolOp);
+        stage.ondragover = e=>e.preventDefault();
+        stage.ondrop = e=>{
+            e.preventDefault();
+            const rect=stage.getBoundingClientRect();
+            add(e.dataTransfer.getData('application/x-cipher-step'),[(e.clientX-rect.left-offset[0])/scale-95,(e.clientY-rect.top-offset[1])/scale-44]);
+        };
+        find('.flow-tools').onclick = e=>{
+            const cmd=e.target.closest('button')?.dataset.cmd;
+            if (cmd==='fit') fit();
+            if (cmd==='arrange') { checkpoint(); arrange(); draw(); fit(); }
+            if (cmd==='undo') restore(past,future);
+            if (cmd==='redo') restore(future,past);
+            if (['in','out','reset'].includes(cmd)) zoom(cmd==='reset'?1:scale*(cmd==='in'?1.2:1/1.2));
+        };
+        stage.onwheel = e=>{
+            e.preventDefault();
+            const r=stage.getBoundingClientRect();
+            zoom(scale*Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top);
+        };
+        stage.onpointerdown = e=>{
+            if (!doc || e.button!==0 || e.target.closest('.flow-tools')) return;
+            const plus=e.target.closest('[data-after]');
+            if (plus) { selected=Number(plus.dataset.after); library(true); draw(); return; }
+            const node=e.target.closest('.flow-node');
+            const index=node ? Number(node.dataset.index) : null;
+            drag={index,x:e.clientX,y:e.clientY,origin:[...(node?doc.layout[index]:offset)]};
+            stage.setPointerCapture(e.pointerId);
+        };
+        stage.onpointermove = e=>{
+            if (!drag || !stage.hasPointerCapture(e.pointerId)) return;
+            const {x,y,index,origin}=drag, dx=e.clientX-x, dy=e.clientY-y;
+            if (!drag.moved && Math.hypot(dx,dy)<4) return;
+            if (index===null) { offset=[origin[0]+dx,origin[1]+dy]; transform(); }
+            else {
+                if (!drag.moved) checkpoint();
+                doc.layout[index]=[origin[0]+dx/scale,origin[1]+dy/scale];
+                draw();
+            }
+            drag.moved=true;
+        };
+        stage.onpointerup = ()=>{
+            if (drag && !drag.moved) {
+                if (drag.index===null) library(true);
+                else {selected=drag.index; draw(); inspect();}
+            }
+            drag=null;
+        };
+        stage.onpointercancel = ()=>{drag=null;};
+        world.onclick = e=>{
+            if (e.detail) return;
+            const node=e.target.closest('[data-index],[data-after]');
+            if (!node) return;
+            selected=Number(node.dataset.index ?? node.dataset.after);
+            draw(); node.dataset.index ? inspect() : library(true);
+        };
+        palette();
+        return {sync(overview) {
+            tables=overview.tables;
+            if (!doc) { start(null,overview.table); root.inert=false; }
+            else if (!doc.id && !doc.actions.length && !tables.includes(doc.table)) start(null,overview.table);
+            else if (!fields.hidden) inspect();
+            refresh().catch(error=>{message.textContent=error.message;});
+        }};
+    }
+    const pipelineDesigner = createPipelineDesigner();
     const pipelineView = { runs: [], revision: 0, profileRevision: 0, page: 1 };
     const stageCanvas = $('.stage-canvas');
     let panOrigin;
@@ -1753,7 +2151,7 @@ document.addEventListener('DOMContentLoaded', () => {
         explore: {preview: 'Preview columns', action: 'Explore data', output: 'Exploration reports',
             prompt: 'What would you like to investigate?', presets: ['Call describe_dataset and summarize the descriptive statistics.', 'Show the pattern of missing values.']},
         data: {preview: 'Preview source', action: 'Run analysis', output: 'Analysis results',
-            prompt: 'Describe a calculation, transformation, or chart', presets: ['Count the rows and return the count in a table.', 'Summarize the numeric columns in a table.']},
+            prompt: 'Describe an analysis or enter automl followed by a target column', presets: ['Count the rows and return the count in a table.', 'Summarize the numeric columns in a table.', 'mlflow runs', 'mlflow models']},
         sql: {preview: 'View database schema', action: 'Query database', output: 'Query results',
             prompt: 'Ask a question about these tables', presets: ['Count the rows in the first table and return the count.', 'Return five rows from the first table.']},
     };
@@ -1793,6 +2191,23 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
         if (result.text) add('p', result.text);
+        if (result.run?.run_id) {
+            const runId = result.run.run_id;
+            add('p', 'Run ' + runId);
+            const register = add('button', 'Register this run');
+            register.type = 'button';
+            register.className = 'workflow-link';
+            register.onclick = () => {
+                const editor = output.closest('.studio-dashboard').querySelector('.studio-prompt textarea');
+                editor.value = 'mlflow register ' + runId + ' ';
+                editor.focus();
+                editor.setSelectionRange(editor.value.length, editor.value.length);
+            };
+        }
+        if (result.metrics && Object.keys(result.metrics).length) {
+            add('h4', 'Scoring metrics');
+            article.append(studioTable({columns:['Metric','Value'],data:Object.entries(result.metrics)}));
+        }
         if (result.code) {
             add('h4', output.closest('#native-studio-sql') ? 'Generated SQL' : 'Transformation code');
             add('pre', result.code);
@@ -1831,6 +2246,79 @@ document.addEventListener('DOMContentLoaded', () => {
             editor.focus();
         };
         article.append(reuse);
+    }
+
+    function studioProjects(panel, showResult) {
+        const details = document.createElement('details');
+        details.innerHTML = `<summary>Saved workflows</summary>
+            <label>Workflow <select class="saved-workflow"><option value="">New workflow</option></select></label>
+            <label>Name <input class="workflow-title" maxlength="100"></label>
+            <label>Workflow steps <textarea class="workflow-actions" rows="5" maxlength="32768" spellcheck="false"></textarea></label>
+            <div class="studio-shortcuts">
+                <button type="button" data-workflow="save">Save revision</button>
+                <button type="button" data-workflow="undo">Undo</button>
+                <button type="button" data-workflow="redo">Redo</button>
+                <button type="button" data-workflow="run">Run revision</button>
+            </div>
+            <p class="workflow-state" role="status"></p>`;
+        panel.querySelector('.studio-request').append(details);
+        const select = details.querySelector('.saved-workflow');
+        const title = details.querySelector('.workflow-title');
+        const steps = details.querySelector('.workflow-actions');
+        const status = details.querySelector('.workflow-state');
+        const endpoint = '/api/studio/projects';
+        let table = '';
+        let busy = false;
+        async function refresh(id) {
+            const {projects} = await api('GET', endpoint);
+            select.replaceChildren(new Option('New workflow', ''));
+            for (const project of projects) select.add(new Option(project.name, project.id));
+            select.value = id ?? '';
+        }
+        function display(project) {
+            const revision = project.revisions[project.cursor];
+            title.value = project.name;
+            table = revision.table;
+            steps.value = JSON.stringify(revision.actions, null, 2);
+            status.textContent = `Revision ${project.cursor + 1} of ${project.revisions.length} · ${table}`;
+        }
+        details.ontoggle = () => {
+            if (details.open) refresh(select.value).catch(error => { status.textContent = error.message; });
+        };
+        select.onchange = async () => {
+            if (!select.value) { title.value = steps.value = status.textContent = table = ''; return; }
+            try { display(await api('POST', endpoint, {action:'open', id:select.value})); }
+            catch (error) { status.textContent = error.message; }
+        };
+        details.onclick = async event => {
+            const action = event.target.closest('[data-workflow]')?.dataset.workflow;
+            if (!action || busy) return;
+            busy = true;
+            try {
+                const id = select.value;
+                if (action === 'run') {
+                    const result = await runWorkspaceJob('/api/jobs/studio-project', {action,id});
+                    showResult(title.value, result);
+                    status.textContent = 'Workflow completed';
+                } else {
+                    const body = action === 'save'
+                        ? {action,id,table,name:title.value,actions:JSON.parse(steps.value)}
+                        : {action,id};
+                    const project = await api('POST', endpoint, body);
+                    await refresh(project.id);
+                    display(project);
+                }
+            } catch (error) { status.textContent = error.message; }
+            finally { busy = false; }
+        };
+        return result => {
+            if (!result.actions || !result.input_table) return;
+            select.value = '';
+            title.value = '';
+            table = result.input_table;
+            steps.value = JSON.stringify(result.actions, null, 2);
+            status.textContent = 'Name this workflow to save its steps';
+        };
     }
 
     function createStudioDashboard(view, runtime) {
@@ -1874,6 +2362,34 @@ document.addEventListener('DOMContentLoaded', () => {
             </section>`;
         $('#studio-dashboards').append(panel);
         const find = selector => panel.querySelector(selector);
+        const stageWorkflow = view.id === 'pipelines' ? studioProjects(panel, (name, result) => {
+            renderStudioResult(find('.results'), name, result);
+            find('.studio-empty').hidden = true;
+        }) : null;
+        if (view.id === 'pipelines') {
+            const legacy = document.createElement('details');
+            legacy.innerHTML = `<summary>Import legacy project data</summary>
+                <label>Manifest in the open folder <input class="legacy-manifest" placeholder="project/manifest.json"></label>
+                <button class="button" type="button">Import manifest</button>
+                <p role="status"></p>`;
+            find('.studio-request').append(legacy);
+            const button = legacy.querySelector('button');
+            const status = legacy.querySelector('[role=status]');
+            button.onclick = async () => {
+                const path = legacy.querySelector('input').value.trim().replaceAll('\\', '/').replace(/^folder\//, '');
+                if (!path) { status.textContent = 'Enter the manifest path'; return; }
+                button.disabled = true;
+                try {
+                    const result = await runWorkspaceJob('/api/jobs/studio-legacy', {path:'folder/'+path});
+                    renderStudioResult(find('.results'), 'Legacy project import', result);
+                    find('.studio-empty').hidden = true;
+                    find('.source').value = 'active';
+                    await preview();
+                    status.textContent = result.text;
+                } catch (error) { status.textContent = error.message; }
+                finally { button.disabled = false; }
+            };
+        }
         const inputInfo = find('.input-info');
         const disclosure = find('.source-preview');
         disclosure.open = true;
@@ -1987,7 +2503,7 @@ document.addEventListener('DOMContentLoaded', () => {
             chip.className = 'workflow-link';
             chip.type = 'button';
             chip.textContent = prompt;
-            chip.onclick = () => { find('textarea').value = prompt; find('textarea').focus(); };
+            chip.onclick = () => { find('.studio-prompt textarea').value = prompt; find('.studio-prompt textarea').focus(); };
             find('.studio-presets').append(chip);
         }
         find('form').onsubmit = async event => {
@@ -2004,6 +2520,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     key: find('.provider').value !== 'Ollama' ? find('.key').value || null : null,
                     charts: Boolean(find('.with-chart')?.checked), use_active: find('.source').value === 'active'});
                 renderStudioResult(find('.results'), question, result);
+                if (find('.source').value === 'active') stageWorkflow?.(result);
                 find('.studio-empty').hidden = true;
                 status.textContent = 'Complete';
             } catch (error) { status.textContent = error.message; }
@@ -2165,6 +2682,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const overview = await api('GET', '/api/pipeline/workbench');
             if (request !== pipelineView.revision) return;
+            pipelineDesigner.sync(overview);
             const dataset = $('#pipeline-dataset');
             dataset.textContent = overview.table ? 'Active table · ' + overview.table : '';
             $('#pipeline-run').disabled = !overview.sources.length;
@@ -3056,7 +3574,15 @@ document.addEventListener('DOMContentLoaded', () => {
         const summary = $('#pipeline-outcome');
         const checks = $('#pipeline-checks');
         try {
-            const result = await runWorkspaceJob('/api/jobs/pipeline', typeof stage === 'string' ? {stop_after: stage} : {});
+            const options = typeof stage === 'string' ? {stop_after: stage} : {};
+            for (const kind of ['cleaning', 'validation']) {
+                const file = $(`#pipeline-${kind}-rules`).files[0];
+                if (file) {
+                    if (file.size > 256 * 1024) throw new Error('YAML rules must be 256 KiB or smaller.');
+                    options[`${kind}_yaml`] = await file.text();
+                }
+            }
+            const result = await runWorkspaceJob('/api/jobs/pipeline', options);
             if (result.version_id) resetStage();
             $('#pipeline-run-select').value = '';
             await refreshStatus();
@@ -3265,7 +3791,7 @@ document.addEventListener('DOMContentLoaded', () => {
         for (const file of files) {
             const path = fromFolder ? file.webkitRelativePath || file.name : file.name;
             if (fromFolder && path.split('/').some(part => part.startsWith('.'))) continue;
-            const dataset = /\.(csv|tsv|xlsx)$/i.test(file.name);
+            const dataset = /\.(csv|tsv|xlsx|parquet)$/i.test(file.name);
             if (!dataset && !/\.(txt|md|json|ya?ml|toml|py|sql|log)$/i.test(file.name)) continue;
             items.push({
                 key: JSON.stringify([path, file.size, file.lastModified]), kind: dataset ? 'dataset' : 'file',
@@ -3306,7 +3832,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const mention = question.match(/(?:\bdataset\s+|\b(?:in|from)\s+@?|@)["']?([\w.-]+)["']?[?.!]*$/i);
         if (!mention) return;
         const target = mention[1].replace(/[.]+$/, '').toLowerCase();
-        const explicit = /^(?:dataset\s|@)/i.test(mention[0]) || /_|\.(csv|tsv|xlsx)$/i.test(target);
+        const explicit = /^(?:dataset\s|@)/i.test(mention[0]) || /_|\.(csv|tsv|xlsx|parquet)$/i.test(target);
         if (!explicit) return;
         const matches = (await workspaceChoices()).filter(item => {
             const name = item.name.toLowerCase();
@@ -4122,7 +4648,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const files = [...selected];
         if (!workspaceReady || workInProgress || !files.length || activeJob) return;
         if (files.length > 10 || files.reduce((bytes, file) => bytes + file.size, 0) > 50 * 1024 * 1024 ||
-            files.some(file => !/\.(csv|tsv|xlsx)$/i.test(file.name))) {
+            files.some(file => !/\.(csv|tsv|xlsx|parquet)$/i.test(file.name))) {
             showNotice('Choose up to 10 CSV, TSV, or XLSX files totaling 50 MB or less.');
             return;
         }

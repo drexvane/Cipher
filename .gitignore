@@ -48,6 +48,7 @@ desktop.ini
 # Distribution / packaging
 dist/
 build/
+/target/
 *.egg
 .eggs/
 

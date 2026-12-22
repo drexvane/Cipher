@@ -81,6 +81,9 @@ def folder_nodes(root: Path, directory: Path) -> list[dict]:
 
 
 def datasets_in_folder(root: Path, extensions: set[str]) -> list[str]:
+    from .. import native
+    if native.core is not None:
+        return native.scan(root, extensions)
     datasets = []
     for directory, names, files in os.walk(root, followlinks=False):
         parent = Path(directory)

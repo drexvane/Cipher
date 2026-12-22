@@ -11,6 +11,8 @@ $ErrorActionPreference = "Stop"
 $project = Split-Path -Parent $PSScriptRoot
 Push-Location -LiteralPath $project
 try {
+    & cargo build --locked --release --target-dir target
+    if ($LASTEXITCODE -ne 0) { throw "Could not build the Cipher Rust runtime." }
     $studioRoot = Join-Path $project 'studio'
     $studioModules = foreach ($module in (Get-ChildItem (Join-Path $studioRoot 'cipher_studio') -Recurse -File -Filter '*.py')) {
         $relativeDir = $module.DirectoryName.Substring($studioRoot.Length + 1).Replace('\', '/')
@@ -27,6 +29,9 @@ try {
         --add-data "$studioRoot/data:studio/data" --add-data "$studioRoot/examples:studio/examples" `
         @studioModules "$project/desktop.py"
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller could not build Cipher." }
+    Rename-Item -LiteralPath "dist/Cipher/Cipher.exe" -NewName "CipherRuntime.exe"
+    Copy-Item -LiteralPath "target/release/cipher.exe" -Destination "dist/Cipher/Cipher.exe"
+    Copy-Item -LiteralPath "target/release/cipher_core.dll" -Destination "dist/Cipher/cipher_core.dll"
     Copy-Item -LiteralPath "scripts/install-studio.ps1" -Destination "dist/Cipher/Install-Studio.ps1"
     if ($Zip) {
         $archive = if ($Version) { "dist/Cipher-$Version-Windows.zip" } else { "dist/Cipher-Windows.zip" }

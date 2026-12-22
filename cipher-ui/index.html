@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#0F0E0E">
     <title>Cipher</title>
+    <link rel="icon" type="image/svg+xml" href="cipher-logo.svg?v=2">
     <script defer src="plotly.min.js"></script>
     <link rel="stylesheet" href="style.css?v=36">
 </head>
@@ -279,7 +280,7 @@
         </dialog>
 
         <main class="workbench">
-            <input id="file-upload-input" type="file" multiple accept=".csv,.tsv,.xlsx" hidden>
+            <input id="file-upload-input" type="file" multiple accept=".csv,.tsv,.xlsx,.parquet" hidden>
             <div class="loading-rule hidden" id="loading-line"><span></span></div>
             <div class="workspace-notifications">
                 <p role="status" id="workspace-notice" class="workspace-notice" hidden></p>
@@ -495,7 +496,7 @@
                             <details class="view-tools"><summary aria-label="Dataset tools" data-hover-label="Dataset tools">···</summary>
                                 <div class="tool-popover">
                                     <button type="button" class="button" id="review-import-trigger">Review import</button>
-                                    <input id="review-import-input" type="file" multiple accept=".csv,.tsv,.xlsx" hidden>
+                                    <input id="review-import-input" type="file" multiple accept=".csv,.tsv,.xlsx,.parquet" hidden>
                                     <button type="button" class="button" data-tool="join">Join tables</button>
                                     <button type="button" class="button" id="validate-data-button">Validate dataset</button>
                                     <details><summary>Column dictionary</summary><div id="data-dictionary" class="table-scroll"></div></details>
@@ -577,6 +578,11 @@
                         <div><h1>Pipelines</h1><p id="pipeline-dataset"></p></div>
                         <button class="button primary" type="button" id="pipeline-run" disabled>Run pipeline</button>
                     </header>
+                    <details id="pipeline-custom-rules">
+                        <summary>Custom YAML rules</summary>
+                        <label>Cleaning rules <input id="pipeline-cleaning-rules" type="file" accept=".yml,.yaml"></label>
+                        <label>Validation rules <input id="pipeline-validation-rules" type="file" accept=".yml,.yaml"></label>
+                    </details>
                     <p class="workflow-status" id="pipeline-workbench-status" role="status">Loading pipeline…</p>
                     <div class="pipeline-layout">
                         <section class="pipeline-sources" aria-labelledby="pipeline-inputs-heading">
@@ -673,6 +679,7 @@
         </div>
     <main class="account-sign-in" id="account-sign-in" aria-labelledby="account-sign-in-heading" hidden>
         <div class="account-sign-in-content">
+            <img src="cipher-logo.svg?v=2" width="52" height="52" alt="" style="display:block;margin:0 auto 16px">
             <h1 id="account-sign-in-heading">Sign in to Cipher</h1>
             <form id="account-email-form" class="account-email-form" method="post">
                 <label for="account-email">Email address</label>
@@ -745,6 +752,7 @@
         <p class="account-status" role="status"></p>
     </dialog>
     <dialog class="workspace-welcome" id="workspace-welcome" aria-labelledby="workspace-welcome-title">
+        <img src="cipher-logo.svg?v=2" width="48" height="48" alt="" style="display:block;margin-bottom:14px">
         <h1 id="workspace-welcome-title">Cipher</h1>
         <p>Open your local workspace to continue.</p>
         <button class="button primary" id="reopen-workspace" type="button" autofocus>Open workspace</button>
@@ -757,7 +765,7 @@
         <button type="button" data-attachment-action="datasets"><svg class="nav-icon" aria-hidden="true"><use href="#icon-datasets"/></svg>Workspace datasets</button>
         <button type="button" data-attachment-action="workspace"><svg class="nav-icon" aria-hidden="true"><use href="#icon-workspace"/></svg>Workspace files</button>
     </div>
-    <input type="file" id="attachment-files" multiple hidden accept=".csv,.tsv,.xlsx,.txt,.md,.json,.yml,.yaml,.toml,.py,.sql,.log">
+    <input type="file" id="attachment-files" multiple hidden accept=".csv,.tsv,.xlsx,.parquet,.txt,.md,.json,.yml,.yaml,.toml,.py,.sql,.log">
     <input type="file" id="attachment-folder" webkitdirectory multiple hidden>
     <dialog class="chat-dialog attachment-dialog" id="attachment-dialog" aria-labelledby="attachment-dialog-title" aria-describedby="attachment-dialog-description">
         <form id="attachment-dialog-form">

@@ -61,10 +61,12 @@ def main() -> None:
             raise RuntimeError("Cipher could not read auth.json. Check its project URL, publishable key, and origin.") from exc
         for name, value in settings.items():
             os.environ.setdefault(name, value)
-    os.environ.setdefault("CIPHER_WORKSPACE_DIR", str(app_data / "workspaces"))
-    os.environ.pop("CIPHER_WORKSPACE_USERS", None)
-    os.environ.setdefault("DTP_AGENT_PROVIDER", "local")
-    os.environ.setdefault("CIPHER_ENABLE_STUDIO", "1")
+    from dtp import native
+    if native.core is None:
+        os.environ.setdefault("CIPHER_WORKSPACE_DIR", str(app_data / "workspaces"))
+        os.environ.pop("CIPHER_WORKSPACE_USERS", None)
+        os.environ.setdefault("DTP_AGENT_PROVIDER", "local")
+        os.environ.setdefault("CIPHER_ENABLE_STUDIO", "1")
     import uvicorn
     import webview
 
@@ -170,6 +172,10 @@ def main() -> None:
 
         def keep_resize_border() -> None:
             hwnd = window.native.Handle.ToInt64()
+            if native.core is not None:
+                native.core.install_frame.argtypes = [wintypes.HWND]
+                if native.core.install_frame(hwnd):
+                    return
             # Keep the native frame styles so Windows maximizes to the monitor's work area.
             style_index = -16  # GWL_STYLE
             overlapped_window = 0x00CF0000  # WS_OVERLAPPEDWINDOW
@@ -203,6 +209,11 @@ def main() -> None:
                 from System import Action
 
                 def begin_move() -> None:
+                    if native.core is not None:
+                        native.core.begin_move.argtypes = [wintypes.HWND]
+                        native.core.begin_move.restype = None
+                        native.core.begin_move(hwnd)
+                        return
                     point = wintypes.POINT()
                     primary_button = 0x02 if user32.GetSystemMetrics(23) else 0x01  # SM_SWAPBUTTON
                     if user32.GetAsyncKeyState(primary_button) & 0x8000 and user32.GetCursorPos(ctypes.byref(point)):
