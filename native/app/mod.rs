@@ -7,22 +7,32 @@ use std::{
 };
 use table::Table;
 mod analysis;
+mod analyst;
 mod api;
 mod auth;
+mod chart_history;
+mod chat_options;
 pub mod cli;
 mod http;
 mod jobs;
 mod legacy_studio;
 mod ml;
 mod onnx;
+mod profile;
+mod profile_activity;
 mod projects;
+mod provider_keys;
 mod providers;
+mod quota;
 mod registry;
 mod remote_artifacts;
 mod rules;
+mod settings;
+mod settings_connections;
 #[cfg(windows)]
 mod shell;
 mod studio;
+mod studio_history;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -96,7 +106,7 @@ pub fn run() -> Res<()> {
     let url = format!("{origin}/?start={secret}");
     let engine = http::Engine::new(
         home.clone(),
-        assets,
+        assets.clone(),
         grants.clone(),
         origin,
         secret,
@@ -113,7 +123,7 @@ pub fn run() -> Res<()> {
         return Ok(());
     }
     #[cfg(windows)]
-    return shell::open(url, home, grants, claim);
+    return shell::open(url, home, assets.join("licenses"), grants, claim);
     #[cfg(not(windows))]
     Err("Use --serve on this platform".into())
 }

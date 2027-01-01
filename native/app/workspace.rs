@@ -251,7 +251,6 @@ impl Workspace {
         if let Some(saved) = data["analyses"].as_object() {
             next.state["analyses"] = V::Array(saved.values().cloned().collect());
         }
-        next.state["quota"] = load(&old.join("token-quota.json"), V::Null)?;
         next.save()?;
         Self::open(temp.clone(), assets.to_owned())?;
         fs::rename(temp, root)?;
@@ -371,7 +370,16 @@ impl Workspace {
         )
     }
     pub fn context(&self, folder_only: bool) -> Res<Vec<V>> {
+        self.workspace_files(folder_only, false).map(|(files, _)| files)
+    }
+    pub(super) fn search_index(&self) -> Res<V> {
+        let (files, limited) = self.workspace_files(false, true)?;
+        Ok(json!({"files": files, "limited": limited}))
+    }
+    fn workspace_files(&self, folder_only: bool, index: bool) -> Res<(Vec<V>, bool)> {
         let mut files = vec![];
+        let mut scanned = 0;
+        let mut limited = false;
         let mut stack = Vec::new();
         if let Some(dir) = &self.folder {
             stack.push((dir.clone(), "folder".to_string()))
@@ -381,8 +389,13 @@ impl Workspace {
                 stack.push((dir, prefix.to_string()));
             }
         }
-        while let Some((dir, prefix)) = stack.pop() {
+        'folders: while let Some((dir, prefix)) = stack.pop() {
             for entry in self.nodes(&dir, &prefix)? {
+                scanned += 1;
+                if index && (scanned > 20_000 || files.len() >= 10_000) {
+                    limited = true;
+                    break 'folders;
+                }
                 let path = string(&entry["path"]);
                 if entry["type"] == "directory" {
                     if path.starts_with("folder/") {
@@ -394,9 +407,12 @@ impl Workspace {
                 if folder_only && !data {
                     continue;
                 }
+                let extension = string(&entry["extension"]);
+                let media = index && matches!(extension, ".pdf" | ".png" | ".jpg" | ".jpeg" | ".webp" | ".gif");
                 if !data
+                    && !media
                     && !matches!(
-                        string(&entry["extension"]),
+                        extension,
                         ".md"
                             | ".txt"
                             | ".docx"
@@ -415,7 +431,7 @@ impl Workspace {
                 files.push(json!({"name":entry["name"],"path":path,"directory":prefix.trim_start_matches("folder/"),"kind":if data{"dataset"}else{"file"}}))
             }
         }
-        Ok(files)
+        Ok((files, limited))
     }
     pub fn upload(&self, name: &str, bytes: &[u8], document: bool) -> Res<String> {
         let root = self.staging.as_ref().unwrap_or(&self.root);

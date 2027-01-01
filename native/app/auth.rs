@@ -8,7 +8,14 @@ pub struct Accounts {
     claim: String,
     pub current: Option<(String, String)>,
     file: PathBuf,
+    remembered: Option<RememberedSession>,
 }
+
+struct RememberedSession {
+    token_hash: String,
+    expires_at: i64,
+}
+
 fn hash(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
@@ -31,6 +38,7 @@ impl Accounts {
             claim: id(),
             current: None,
             file: home.join("remember"),
+            remembered: None,
         };
         if auth.enabled() {
             #[cfg(windows)]
@@ -62,8 +70,19 @@ impl Accounts {
             let token = fs::read_to_string(&auth.file).unwrap_or_default();
             if !token.is_empty() {
                 if let Ok(mut db) = auth.db() {
-                    if let Some(row)=db.query_opt("SELECT a.email,a.workspace_id FROM cipher_sessions s JOIN cipher_accounts a ON a.id=s.account_id WHERE s.token_hash=$1 AND expires_at>now()",&[&hash(&token)])?{
-                        auth.current=Some((row.get(0),row.get(1)));
+                    let token_hash = hash(&token);
+                    let row = db.query_opt(
+                        "SELECT a.email, a.workspace_id, (EXTRACT(EPOCH FROM s.expires_at) * 1000)::bigint
+                         FROM cipher_sessions s JOIN cipher_accounts a ON a.id = s.account_id
+                         WHERE s.token_hash = $1 AND s.expires_at > now()",
+                        &[&token_hash],
+                    )?;
+                    if let Some(row) = row {
+                        auth.current = Some((row.get(0), row.get(1)));
+                        auth.remembered = Some(RememberedSession {
+                            token_hash,
+                            expires_at: row.get(2),
+                        });
                     }
                 }
             }
@@ -101,6 +120,35 @@ impl Accounts {
     pub fn enabled(&self) -> bool {
         !self.config.is_null()
     }
+    pub(super) fn settings_connection(&self, test: bool) -> V {
+        let configured = self.enabled();
+        let (status, detail) = if !configured {
+            (
+                "disconnected",
+                "This installation uses local workspace mode.",
+            )
+        } else if !test {
+            ("untested", "Managed by the installation.")
+        } else if self
+            .db()
+            .and_then(|mut db| Ok(db.simple_query("SELECT 1")?))
+            .is_ok()
+        {
+            ("connected", "The local account database responded.")
+        } else {
+            (
+                "unavailable",
+                "The local account database did not respond or rejected authentication.",
+            )
+        };
+        let endpoint = configured.then(|| string(&self.config["dsn"]).parse::<postgres::Config>().ok())
+            .flatten().and_then(|config| {
+                matches!(config.get_hosts(), [postgres::config::Host::Tcp(host)] if host == "127.0.0.1")
+                    .then(|| format!("127.0.0.1:{}", config.get_ports().first().copied().unwrap_or(5432)))
+            });
+        json!({"id":"postgresql","label":"PostgreSQL","url":endpoint,"configurable":false,
+            "authentication":"Installation-managed account credentials","status":status,"detail":detail})
+    }
     pub fn desktop_claim(&self) -> Option<(String, String)> {
         let email = string(&self.config["workspace_email"]);
         if email.is_empty() || string(&self.config["workspace_key"]).is_empty() {
@@ -118,10 +166,85 @@ impl Accounts {
         }
         Ok(key)
     }
+    fn remembered_until(&self) -> Option<i64> {
+        self.current.as_ref()?;
+        let session = self.remembered.as_ref()?;
+        let token = fs::read_to_string(&self.file).ok()?;
+        (session.expires_at > chrono::Utc::now().timestamp_millis()
+            && hash(&token) == session.token_hash)
+            .then_some(session.expires_at)
+    }
+
+    fn clear_remembered(&mut self) {
+        if let Some(session) = self.remembered.take() {
+            if fs::read_to_string(&self.file).is_ok_and(|token| hash(&token) == session.token_hash)
+            {
+                let _ = fs::remove_file(&self.file);
+            }
+        }
+    }
+
+    fn forget_session(&mut self) -> Res<()> {
+        let (email, _) = self.current.as_ref().ok_or("Sign in first.")?;
+        if let Some(session) = self.remembered.as_ref() {
+            self.db()?.execute(
+                "DELETE FROM cipher_sessions s USING cipher_accounts a
+                 WHERE s.account_id = a.id AND a.email = $1 AND s.token_hash = $2",
+                &[email, &session.token_hash],
+            )?;
+            self.clear_remembered();
+        }
+        Ok(())
+    }
+
+    fn change_password(&mut self, body: &V) -> Res<()> {
+        let (email, _) = self.current.as_ref().ok_or("Sign in first.")?;
+        let current = string(&body["current_password"]);
+        let replacement = string(&body["new_password"]);
+        if current.is_empty() || current.len() > 1024 {
+            return Err("Enter your current password.".into());
+        }
+        if replacement.chars().count() < 8 || replacement.len() > 1024 {
+            return Err("Use at least eight characters and no more than 1024 bytes.".into());
+        }
+        if current == replacement {
+            return Err("Choose a different password.".into());
+        }
+
+        let mut db = self.db()?;
+        let mut transaction = db.transaction()?;
+        let account = transaction
+            .query_opt(
+                "SELECT id::text, password_salt, password_hash FROM cipher_accounts
+                 WHERE email = $1 FOR UPDATE",
+                &[email],
+            )?
+            .ok_or("Sign in first.")?;
+        let actual = password(current, account.get(1))?;
+        if !bool::from(actual.as_slice().ct_eq(account.get::<_, &[u8]>(2))) {
+            return Err("The current password is incorrect.".into());
+        }
+        let account_id: &str = account.get(0);
+        let salt = id().into_bytes();
+        let digest = password(replacement, &salt)?;
+        transaction.execute(
+            "UPDATE cipher_accounts SET password_salt = $1, password_hash = $2 WHERE id = $3::text::uuid",
+            &[&salt, &&digest[..], &account_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM cipher_sessions WHERE account_id = $1::text::uuid",
+            &[&account_id],
+        )?;
+        transaction.commit()?;
+        self.clear_remembered();
+        Ok(())
+    }
+
     pub fn handle(&mut self, method: &str, path: &str, body: &V) -> Res<V> {
         if method == "POST" && self.enabled() {
             if path == "logout" {
                 self.current = None;
+                self.remembered = None;
                 if let Ok(token) = fs::read_to_string(&self.file) {
                     fs::remove_file(&self.file)?;
                     self.db()?.execute(
@@ -129,6 +252,10 @@ impl Accounts {
                         &[&hash(&token)],
                     )?;
                 }
+            } else if path == "change-password" {
+                self.change_password(body)?;
+            } else if path == "forget-session" {
+                self.forget_session()?;
             } else if matches!(path, "signup" | "password") {
                 let email = string(&body["email"]).trim().to_lowercase();
                 let pass = string(&body["password"]);
@@ -178,11 +305,30 @@ impl Accounts {
                 }
                 if body["remember"] == true {
                     let token = format!("{}{}", id(), id());
+                    let token_hash = hash(&token);
                     let user: String = row.get(0);
-                    db.execute("INSERT INTO cipher_sessions VALUES($1,$2::text::uuid,now()+interval '30 days')",&[&hash(&token),&user])?;
-                    atomic(&self.file, token.as_bytes())?;
-                } else if self.file.exists() {
-                    fs::remove_file(&self.file)?
+                    let session = db.query_one(
+                        "INSERT INTO cipher_sessions (token_hash, account_id, expires_at)
+                         VALUES($1, $2::text::uuid, now() + interval '30 days')
+                         RETURNING (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint",
+                        &[&token_hash, &user],
+                    )?;
+                    if let Err(error) = atomic(&self.file, token.as_bytes()) {
+                        let _ = db.execute(
+                            "DELETE FROM cipher_sessions WHERE token_hash = $1",
+                            &[&token_hash],
+                        );
+                        return Err(error);
+                    }
+                    self.remembered = Some(RememberedSession {
+                        token_hash,
+                        expires_at: session.get(0),
+                    });
+                } else {
+                    if self.file.exists() {
+                        fs::remove_file(&self.file)?;
+                    }
+                    self.remembered = None;
                 }
                 self.current = Some((email, row.get(1)));
             } else {
@@ -194,6 +340,10 @@ impl Accounts {
         let account = self.current.as_ref().map(
             |(email, _)| json!({"name":email.split('@').next(),"email":email,"identities":[]}),
         );
-        Ok(json!({"enabled":self.enabled(),"method":"password","account":account}))
+        let remembered_until = self.remembered_until();
+        Ok(
+            json!({"enabled":self.enabled(),"method":"password","account":account,
+            "remembered":remembered_until.is_some(),"remembered_until":remembered_until}),
+        )
     }
 }

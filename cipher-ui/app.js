@@ -17,9 +17,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }, true);
     const state = { status: null, sessions: [], chats: {}, selectedSession: null, answer: null, workspace: null, openFolders: new Set(['.']), openFiles: [], loadingFiles: new Set(), activeFile: null, view: 'home', chartId: null };
 
-    const viewTabs = $('.sidebar-tabs');
-    const sidebarTabButtons = $$('.sidebar-tab');
-    const sidebarHighlight = $('.sidebar-highlight');
+    const viewTabs = $('#workspace-tabs');
+    const settingsNavigation = $('#settings-navigation');
+    const settingsTabList = $('#settings-tabs');
+    const sidebarTabButtons = [...viewTabs.querySelectorAll('.sidebar-tab')];
     const appViews = $$('.app-view');
     const desktopHistory = ['home'];
     let desktopHistoryIndex = 0;
@@ -31,12 +32,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const chatDialogInput = $('#chat-dialog-input');
     const contextSidebar = $('#context-sidebar');
     const chatPanel = $('#chats-panel');
-    const datasetsPanel = $('#datasets-panel');
-    const filesPanel = $('#files-panel');
+    const workspaceExplorer = $('#files-panel');
+    const workspaceExplorerToggle = $('#workspace-explorer-toggle');
     const contextPanels = {
-        home: chatPanel,
-        datasets: datasetsPanel,
-        workspace: filesPanel,
+        home: {panel: chatPanel, label: 'Recent chats'},
+        datasets: {panel: $('#datasets-panel'), label: 'Dataset explorer'},
+        charts: {panel: $('#chart-library'), label: 'Chart library'},
+        workspace: {panel: workspaceExplorer, label: 'Workspace explorer'},
     };
     const sidebarStorageKey = 'cipher-navigation-minimized';
     let sidebarCollapsed = null;
@@ -59,6 +61,10 @@ document.addEventListener('DOMContentLoaded', () => {
     let readingAnswer = null;
     const chatMessages = $('#chat-messages');
     const sessionContext = $('#session-context');
+    const sessionContextText = $('#session-context-text');
+    const thinkingIndicator = $('#thinking-indicator');
+    const thinkingLabel = $('#thinking-label');
+    const thinkingElapsed = $('#thinking-elapsed');
     const analysisGrid = $('#analysis-grid');
     const metricStrip = $('#metric-strip');
     const mainPlot = $('#main-plot');
@@ -74,22 +80,24 @@ document.addEventListener('DOMContentLoaded', () => {
     const newChatButton = $('#new-session-button');
     const attachButton = $('#prompt-attach');
     const webButton = $('#prompt-web');
+    const promptModelButton = $('#prompt-model-button');
+    const promptModelPicker = $('#prompt-model-picker');
+    const promptModelList = $('#prompt-model-list');
+    const promptEffortToggle = $('#prompt-effort-toggle');
+    const promptEffortList = $('#prompt-effort-list');
     const attachmentMenu = $('#attachment-menu');
     let attachmentTrigger = null;
     const attachmentDialog = $('#attachment-dialog');
     const draftAttachments = [];
     const profileButton = $('#profile-button');
     const profileMenu = $('#profile-menu');
-    const profilePages = [...profileMenu.querySelectorAll('[data-profile-page]')];
-    const profileNameForm = $('#profile-name-form');
-    const profileNameInput = $('#profile-display-name');
-    const profileNameSave = $('#save-profile-name');
     const workspaceWelcome = $('#workspace-welcome');
     const fileUploadInput = $('#file-upload-input');
     const editorTabstrip = $('#editor-tabstrip');
     const editorPanel = $('#editor-panel');
     const sidebarResizer = $('.sidebar-resizer');
     const sidebar = $('#app-sidebar');
+    const sidebarTop = sidebar.querySelector('.sidecar-top');
     const sidebarToggle = $('#sidebar-toggle');
     const sidebarToggleLabel = sidebarToggle.querySelector('.sidebar-label');
     let toggleHintShown = false;
@@ -100,6 +108,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const narrowLayout = window.matchMedia('(max-width: 680px)');
     const compactDesktop = window.matchMedia('(max-width: 960px)');
     const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const workspaceSettings = {};
+    let settingsAvailable = false;
+    function motionReduced() { return reduceMotion.matches || workspaceSettings.motion === 'reduced'; }
     let preferredTheme = 'dark';
     const folderChildren = new Map();
     const loadingFolders = new Set();
@@ -120,7 +131,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function homePhrases() {
         const name = greetingName ? ', ' + greetingName : '';
+        const hour = new Date().getHours();
+        const period = hour < 5 || hour >= 17 ? 'evening' : hour < 12 ? 'morning' : 'afternoon';
         return [
+            `Good ${period}${name}.`,
             'What are you curious about today?',
             'What should we compare' + name + '?',
             'Which number caught your eye?',
@@ -158,12 +172,158 @@ document.addEventListener('DOMContentLoaded', () => {
         showHeadline(phrases[next]);
     }
 
+    function revealText(element, duration = 340) {
+        if (motionReduced()) return;
+        element.getAnimations().filter(animation => animation.id === 'cipher-text-reveal')
+            .forEach(animation => animation.cancel());
+        const reveal = element.animate([
+            { clipPath: 'inset(0 100% 0 0)', opacity: 0.55 },
+            { clipPath: 'inset(0)', opacity: 1 },
+        ], { duration, easing: 'steps(16, end)' });
+        reveal.id = 'cipher-text-reveal';
+    }
+
+    function renderReply(element, content, reveal = false, delay = 0) {
+        element.classList.remove('reply-revealing');
+        element.replaceChildren(content);
+        if (!reveal || !element.firstChild || motionReduced()) return;
+
+        const first = element.firstChild;
+        requestAnimationFrame(() => {
+            if (first.parentNode === element && element.isConnected) animateReplyText(element, delay);
+        });
+    }
+
+    const pendingReplyText = globalThis.CSS?.highlights && typeof Highlight === 'function' &&
+        typeof StaticRange === 'function' ? new Highlight() : null;
+    if (pendingReplyText) CSS.highlights.set('cipher-reply-pending', pendingReplyText);
+
+    function animateReplyText(element, delay) {
+        const forcedColors = matchMedia('(forced-colors: active)');
+        if (!pendingReplyText || motionReduced() || forcedColors.matches || !element.getClientRects().length) return;
+
+        // Rmoon uses an 81 ms glyph refresh, a short stagger, and a 160 ms glow decay.
+        const charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#%&*+=<>/\\';
+        const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
+        const fade = 160;
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        const textNodes = [];
+        while (walker.nextNode()) {
+            const node = walker.currentNode;
+            // Tables and code blocks stay readable while the surrounding prose resolves.
+            if (!node.parentElement.closest('.markdown-table, pre')) textNodes.push(node);
+        }
+        // Measure the final text in place so the overlay shares its exact line breaks.
+        const bounds = element.getBoundingClientRect();
+        const range = document.createRange();
+        const overlay = document.createElement('span');
+        overlay.className = 'reply-reveal-overlay';
+        overlay.setAttribute('aria-hidden', 'true');
+        const groups = [];
+        let glyphCount = 0;
+        let remaining = 2000;
+        for (const node of textNodes) {
+            if (!remaining) break;
+            const style = getComputedStyle(node.parentElement);
+            for (const {0: word, index} of node.data.matchAll(/\S+/gu)) {
+                if (word.length > remaining) break;
+                remaining -= word.length;
+                const layer = document.createElement('span');
+                layer.style.fontFamily = style.fontFamily;
+                layer.style.fontSize = style.fontSize;
+                layer.style.fontWeight = style.fontWeight;
+                layer.style.fontStyle = style.fontStyle;
+                const glyphs = [];
+                const segments = segmenter?.segment(word) ?? Array.from(word, segment => ({segment}));
+                let offset = index;
+                for (const {segment} of segments) {
+                    range.setStart(node, offset);
+                    offset += segment.length;
+                    range.setEnd(node, offset);
+                    const rect = range.getClientRects()[0];
+                    if (!rect?.width || !rect.height) continue;
+                    const glyph = document.createElement('span');
+                    glyph.className = 'reply-reveal-glyph';
+                    glyph.style.left = `${rect.left - bounds.left}px`;
+                    glyph.style.top = `${rect.top - bounds.top}px`;
+                    glyph.style.lineHeight = `${rect.height}px`;
+                    glyph.style.width = `${rect.width}px`;
+                    layer.append(glyph);
+                    glyphs.push({glyph, segment, index: glyphCount++, duration: 130 * (.7 + Math.random() * .6), tick: -1});
+                }
+                if (!glyphs.length) continue;
+                const hiddenRange = new StaticRange({
+                    startContainer: node, startOffset: index,
+                    endContainer: node, endOffset: offset,
+                });
+                overlay.append(layer);
+                groups.push({hiddenRange, layer, glyphs, land: 0, revealed: false});
+            }
+        }
+        if (!glyphCount) return;
+        const stagger = Math.min(8, 260 / Math.max(1, glyphCount - 1));
+        let end = 0;
+        for (const group of groups) {
+            pendingReplyText.add(group.hiddenRange);
+            for (const entry of group.glyphs) {
+                entry.start = delay + entry.index * stagger;
+                entry.land = entry.start + entry.duration;
+                group.land = Math.max(group.land, entry.land);
+            }
+            end = Math.max(end, group.land + fade);
+        }
+        element.classList.add('reply-revealing');
+        element.append(overlay);
+        const width = element.clientWidth;
+        const height = element.clientHeight;
+        const start = performance.now();
+        function draw(now) {
+            const attached = overlay.parentElement === element;
+            const elapsed = now - start;
+            if (!attached || elapsed >= end || motionReduced() || forcedColors.matches || !element.isConnected ||
+                element.clientWidth !== width || element.clientHeight !== height) {
+                for (const {hiddenRange} of groups) pendingReplyText.delete(hiddenRange);
+                if (attached) {
+                    element.classList.remove('reply-revealing');
+                    overlay.remove();
+                }
+                return;
+            }
+            for (const group of groups) {
+                if (!group.revealed && elapsed >= group.land) {
+                    group.revealed = true;
+                    pendingReplyText.delete(group.hiddenRange);
+                    group.layer.classList.add('is-landed');
+                }
+                if (elapsed >= group.land + fade) continue;
+                for (const entry of group.glyphs) {
+                    if (elapsed < entry.start) continue;
+                    const {glyph, segment} = entry;
+                    const age = elapsed - entry.land;
+                    if (age >= 0) {
+                        if (entry.tick !== Infinity) {
+                            entry.tick = Infinity;
+                            glyph.textContent = segment;
+                            glyph.classList.add('is-settled');
+                        }
+                        glyph.style.setProperty('--reply-glow', Math.max(0, 1 - age / fade) ** 5);
+                    } else {
+                        const tick = Math.floor(elapsed / 81);
+                        if (entry.tick !== tick) {
+                            entry.tick = tick;
+                            glyph.textContent = charset[Math.floor(Math.random() * charset.length)];
+                        }
+                    }
+                }
+            }
+            requestAnimationFrame(draw);
+        }
+        draw(start);
+    }
+
     function showHeadline(text) {
         tagline.textContent = text;
-        if (!reduceMotion.matches) {
-            tagline.animate([{ opacity: 0, translate: '0 4px' }, { opacity: 1, translate: '0 0' }],
-                { duration: 200, easing: 'ease-out' });
-        }
+        revealText(tagline, 420);
     }
 
     function setLaunchHeadline() {
@@ -173,14 +333,12 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
         launchHeadlinePending = false;
-        const hour = new Date().getHours();
-        const period = hour < 5 || hour >= 17 ? 'evening' : hour < 12 ? 'morning' : 'afternoon';
-        showHeadline('Good ' + period + (greetingName ? ', ' + greetingName : '') + '.');
+        advanceHomeHeadline();
     }
 
     function initHoverLabels() {
         const pill = $('#app-hover-label');
-        const selector = '.chat-header-button, .session-options, .prompt-attach, .prompt-voice, .prompt-send, .view-tools > summary[aria-label]';
+        const selector = '.chat-header-button, .session-options, .prompt-attach, .prompt-voice, .view-tools > summary[aria-label]';
         const hoverCapable = matchMedia('(any-hover: hover)');
         const gap = 6;
         const edge = 8;
@@ -337,6 +495,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function toggleContextSidebar() {
+        if (sidebarToggle.hidden) return;
         const expanded = sidebarToggle.getAttribute('aria-expanded') === 'true';
         if (desktopLayout() && compactDesktop.matches) {
             compactSidebarOpen = !expanded;
@@ -347,27 +506,124 @@ document.addEventListener('DOMContentLoaded', () => {
         updateContextSidebar();
     }
 
+    const sidebarFrameProperties = ['inset-inline-start', 'left', 'right'];
+    let sidebarMotion = 0;
+    let sidebarNavigationAnimation;
+    let sidebarControlAnimations = [];
+
+    function captureSidebarControls(animate) {
+        const positions = animate ? [profileButton, quotaMeter].filter(button => !button.hidden).map(button => {
+            const icon = button.firstElementChild;
+            return { button, icon, previous: icon.getBoundingClientRect() };
+        }) : [];
+        sidebarControlAnimations.forEach(animation => animation.cancel());
+        sidebarControlAnimations = [];
+        return positions;
+    }
+
+    function animateSidebarControls(positions) {
+        if (!positions.length) return;
+        const frameTransition = appShell.getAnimations({ subtree: true }).find(animation =>
+            animation.effect?.target === appShell && sidebarFrameProperties.includes(animation.transitionProperty));
+        if (!frameTransition) return;
+
+        // A reversed CSS transition can finish sooner than its configured duration.
+        const timing = { ...frameTransition.effect.getTiming(), fill: 'backwards' };
+        const easing = frameTransition.effect.getKeyframes()[0]?.easing ?? 'linear';
+        for (const { button, icon, previous } of positions) {
+            const next = icon.getBoundingClientRect();
+            if (!previous.width || !next.width) continue;
+            const dx = previous.left + previous.width / 2 - next.left - next.width / 2;
+            const dy = previous.top + previous.height / 2 - next.top - next.height / 2;
+            if (Math.hypot(dx, dy) >= .5) {
+                sidebarControlAnimations.push(button.animate([
+                    { translate: `${dx}px ${dy}px`, easing },
+                    { translate: '0px 0px' },
+                ], timing));
+            }
+            const scale = previous.width / next.width;
+            if (Math.abs(scale - 1) >= .01) {
+                sidebarControlAnimations.push(icon.animate([
+                    { transform: `scale(${scale})`, easing },
+                    { transform: 'none' },
+                ], timing));
+            }
+        }
+
+        const animations = sidebarControlAnimations;
+        frameTransition.ready.then(() => {
+            if (animations !== sidebarControlAnimations || frameTransition.startTime === null) return;
+            animations.forEach(animation => { animation.startTime = frameTransition.startTime; });
+        }, () => {});
+    }
+
+    function suspendSidebarLabels() {
+        const revision = ++sidebarMotion;
+        const root = document.documentElement;
+        root.setAttribute('data-sidebar-in-motion', '');
+        root.setAttribute('data-sidebar-await-pointer', '');
+        requestAnimationFrame(async () => {
+            if (revision !== sidebarMotion) return;
+            const transitions = appShell.getAnimations({ subtree: true }).filter(animation =>
+                animation.transitionProperty === 'grid-template-columns' || sidebarFrameProperties.includes(animation.transitionProperty));
+            await Promise.allSettled([...transitions, ...sidebarControlAnimations].map(animation => animation.finished));
+            if (revision === sidebarMotion) root.removeAttribute('data-sidebar-in-motion');
+        });
+    }
+
     function updateContextSidebar() {
         const desktop = desktopLayout();
         const stacked = !desktop && narrowLayout.matches;
+        const settings = state.view === 'settings';
+        const navigationChanged = viewTabs.hidden !== settings;
         const compact = desktop && compactDesktop.matches;
-        const collapsed = compact ? !compactSidebarOpen : (sidebarCollapsed ?? stacked);
-        const panel = collapsed ? null : contextPanels[state.view];
+        const collapsed = !settings && (compact ? !compactSidebarOpen : (sidebarCollapsed ?? stacked));
+        const overlay = !settings && compact && compactSidebarOpen;
+        const context = collapsed ? undefined : contextPanels[state.view];
+        const panel = context?.panel;
         const focused = document.activeElement;
+        const wasStacked = document.documentElement.hasAttribute('data-sidebar-stacked');
+        const sidebarChanged = collapsed !== appShell.classList.contains('sidebar-collapsed') ||
+            overlay !== appShell.classList.contains('sidebar-overlay') || stacked !== wasStacked;
+        const readyForMotion = sidebarChanged && appShell.classList.contains('motion-ready');
+        const controlPositions = readyForMotion
+            ? captureSidebarControls(!motionReduced() && !stacked && !wasStacked) : [];
+        if (readyForMotion) suspendSidebarLabels();
         if (collapsed && !appShell.classList.contains('sidebar-collapsed')) closeChatMenu();
-        if (contextSidebar.contains(focused) && !panel?.contains(focused)) {
-            sidebarToggle.focus({ preventScroll: true });
-        }
+        const orientation = stacked ? 'horizontal' : 'vertical';
         document.documentElement.toggleAttribute('data-sidebar-stacked', stacked);
-        viewTabs.setAttribute('aria-orientation', stacked ? 'horizontal' : 'vertical');
-        for (const section of [chatPanel, datasetsPanel, filesPanel]) section.hidden = section !== panel;
-        appShell.classList.toggle('sidebar-overlay', compact && compactSidebarOpen);
+        viewTabs.setAttribute('aria-orientation', orientation);
+        settingsTabList.setAttribute('aria-orientation', orientation);
+        sidebar.setAttribute('aria-label', settings ? 'Settings navigation' : 'Cipher workspace navigation');
+        viewTabs.hidden = sidebarToggle.hidden = sidebarTop.hidden = sidebarResizer.hidden = settings;
+        settingsNavigation.hidden = !settings;
+        if (contextSidebar.contains(focused) && !panel?.contains(focused)) {
+            const nextFocus = settings ? settingsTabList.querySelector('[aria-selected="true"]') : sidebarToggle;
+            nextFocus.focus({ preventScroll: true });
+        }
+        for (const {panel: entry} of Object.values(contextPanels)) {
+            entry.hidden = entry !== panel || (entry === workspaceExplorer && workspaceExplorerCollapsed);
+        }
+        workspaceExplorerToggle.hidden = workspaceExplorer !== panel;
+        contextSidebar.toggleAttribute('data-tool-sidebar', Boolean(panel && panel !== chatPanel));
+        appShell.classList.toggle('sidebar-overlay', overlay);
         appShell.classList.toggle('sidebar-collapsed', collapsed);
-        contextSidebar.hidden = !panel;
-        contextSidebar.setAttribute('aria-label', panel === datasetsPanel ? 'Datasets' :
-            panel === filesPanel ? 'Workspace files' : 'Recent chats');
+        contextSidebar.hidden = !panel || panel.hidden;
+        contextSidebar.setAttribute('aria-label', context?.label || 'Recent chats');
         sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
         sidebarToggle.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Minimize sidebar');
+        animateSidebarControls(controlPositions);
+        if (navigationChanged) {
+            sidebarNavigationAnimation?.cancel();
+            if (appShell.classList.contains('motion-ready') && !motionReduced()) {
+                const navigation = settings ? settingsNavigation : viewTabs;
+                const easing = getComputedStyle(appShell).getPropertyValue('--motion-ease').trim();
+                sidebarNavigationAnimation = navigation.animate({
+                    opacity: [0.15, 1],
+                    translate: [settings ? '0 7px' : '0 -7px', '0 0'],
+                }, {duration: 240, easing});
+            }
+        }
     }
 
     function storedTheme() {
@@ -377,7 +633,17 @@ document.addEventListener('DOMContentLoaded', () => {
     function applyTheme(theme) {
         preferredTheme = ['light', 'dark', 'system'].includes(theme) ? theme : 'system';
         const resolved = preferredTheme === 'system' ? (systemTheme.matches ? 'dark' : 'light') : preferredTheme;
-        document.documentElement.dataset.theme = resolved;
+        const root = document.documentElement;
+        root.dataset.theme = resolved;
+        const accents = {blue: ['#245eba', '#9bc9ff'], violet: ['#6649ac', '#c6acff'], mint: ['#16745c', '#a8ebd0']};
+        const tones = accents[workspaceSettings.accent];
+        if (tones) {
+            root.style.setProperty('--accent', tones[resolved === 'dark' ? 1 : 0]);
+            root.style.setProperty('--accent-soft', 'color-mix(in srgb, var(--accent) 15%, var(--panel))');
+        } else {
+            root.style.removeProperty('--accent');
+            root.style.removeProperty('--accent-soft');
+        }
         $('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim();
         themeOptions.forEach(option => option.setAttribute('aria-pressed', String(option.dataset.themeOption === preferredTheme)));
         if (state.view === 'home' && chartFor(state.answer)) plot(chartFor(state.answer));
@@ -388,8 +654,250 @@ document.addEventListener('DOMContentLoaded', () => {
         applyTheme(theme);
     }
 
-    function showLoading() { loadingLine.classList.remove('hidden'); }
-    function hideLoading() { loadingLine.classList.add('hidden'); }
+    let pendingLoads = 0;
+    function showLoading() {
+        pendingLoads += 1;
+        loadingLine.classList.remove('hidden');
+    }
+    function hideLoading() {
+        pendingLoads = Math.max(0, pendingLoads - 1);
+        if (!pendingLoads) loadingLine.classList.add('hidden');
+    }
+
+    function addMoonLoader(host) {
+        // Rmoon's 49-dot crescent, with the original twinkle ranges.
+        const dots = [
+            [124,10], [48,48], [48,86], [10,86], [162,48], [162,86], [162,124],
+            [200,162], [238,200], [238,238], [238,276], [238,314], [200,352], [162,390],
+            [162,10], [86,48], [86,86], [200,48], [200,124], [200,86], [238,162],
+            [276,238], [276,276], [276,200], [276,314], [238,352], [200,390], [200,10],
+            [124,48], [124,86], [238,48], [238,124], [238,86], [276,124], [314,238],
+            [314,276], [276,162], [314,200], [314,314], [276,352], [238,390], [314,124],
+            [276,48], [276,86], [314,162], [352,200], [352,238], [314,86], [352,162],
+        ];
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.classList.add('moon-loader');
+        svg.setAttribute('viewBox', '0 0 362 400');
+        svg.setAttribute('aria-hidden', 'true');
+        for (const [x, y] of dots) {
+            const dot = document.createElementNS(ns, 'circle');
+            dot.setAttribute('cx', x);
+            dot.setAttribute('cy', y);
+            dot.setAttribute('r', 10);
+            dot.style.animationDuration = `${700 + Math.random() * 1900}ms`;
+            dot.style.animationDelay = `${-Math.random() * 3200}ms`;
+            svg.append(dot);
+        }
+        host.prepend(svg);
+    }
+
+    const clampPhosphorProgress = value => Math.max(0, Math.min(1, value));
+
+    function createPhosphorSurface() {
+        const canvas = document.createElement('canvas');
+        const buffer = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        const pixels = buffer.getContext('2d');
+        return ctx && pixels ? {canvas, buffer, ctx, pixels, progress: 0, frame: 0} : null;
+    }
+
+    function phosphorPixelNoise(column, row) {
+        const position = .06711056 * column + .00583715 * row;
+        const threshold = 52.9829189 * (position - Math.floor(position));
+        return threshold - Math.floor(threshold);
+    }
+
+    function paintPhosphor({canvas, buffer, ctx, pixels, progress, x, y}, width, height) {
+        const ratio = Math.min(window.devicePixelRatio || 1, 2);
+        const pixelWidth = Math.round(width * ratio);
+        const pixelHeight = Math.round(height * ratio);
+        if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+        if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.globalAlpha = 1;
+        ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+        if (!progress || !width || !height) return;
+
+        const columns = Math.max(1, Math.round(width / 2.2));
+        const rows = Math.max(1, Math.round(height / 2.2));
+        if (buffer.width !== columns) buffer.width = columns;
+        if (buffer.height !== rows) buffer.height = rows;
+        const image = pixels.createImageData(columns, rows);
+        const radius = (1 - (1 - progress) ** 3) * (Math.hypot(
+            Math.max(Math.abs(x), Math.abs(width - x)),
+            Math.max(Math.abs(y), Math.abs(height - y)),
+        ) + 28);
+        for (let row = 0; row < rows; row++) {
+            for (let column = 0; column < columns; column++) {
+                const distance = Math.hypot((column + .5) * width / columns - x, (row + .5) * height / rows - y);
+                const threshold = phosphorPixelNoise(column, row);
+                if (clampPhosphorProgress((radius - distance) / 28) <= threshold) continue;
+                image.data.set([207, 234, 255, 255], (row * columns + column) * 4);
+            }
+        }
+        pixels.putImageData(image, 0, 0);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(buffer, 0, 0, pixelWidth, pixelHeight);
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.globalAlpha = .4;
+        ctx.fillStyle = '#000';
+        ctx.beginPath();
+        for (let row = 0; row < pixelHeight; row += 3 * ratio) {
+            ctx.rect(0, Math.round(row), pixelWidth, Math.max(1, ratio));
+        }
+        ctx.fill();
+    }
+
+    function initTokenCoreTexture() {
+        const texture = $('#token-core-texture');
+        const icon = texture.ownerSVGElement;
+        const size = icon.viewBox.baseVal.width;
+        const center = size / 2;
+        const surface = createPhosphorSurface();
+        if (surface) {
+            Object.assign(surface, {progress: 1, x: center, y: center});
+            paintPhosphor(surface, size, size);
+            texture.setAttribute('href', surface.canvas.toDataURL());
+        }
+
+        // Rank the cells once so charge changes never reshuffle the surviving pixels.
+        const mask = icon.querySelector('#token-core-pixels');
+        const radius = icon.querySelector('#token-core-disc').r.baseVal.value;
+        const bands = [[], [], []];
+        const step = 2;
+        const halfStep = step / 2;
+        for (let y = 0; y < size; y += step) {
+            for (let x = 0; x < size; x += step) {
+                const dx = Math.abs(x + halfStep - center);
+                const dy = Math.abs(y + halfStep - center);
+                const nearest = Math.hypot(Math.max(0, dx - halfStep), Math.max(0, dy - halfStep));
+                if (nearest >= radius) continue;
+                const band = Math.min(bands.length - 1, Math.floor(Math.hypot(dx, dy) * bands.length / radius));
+                const rank = phosphorPixelNoise(x / step + band * 5, y / step + band * 7);
+                bands[band].push({x, y, rank});
+            }
+        }
+        bands.forEach((cells, band) => {
+            const pixels = document.createElementNS(icon.namespaceURI, 'g');
+            pixels.style.setProperty('--token-core-pixel-count', cells.length);
+            pixels.style.setProperty('--token-core-layer-offset', band);
+            cells.sort((a, b) => a.rank - b.rank).forEach(({x, y}, order) => {
+                const pixel = document.createElementNS(icon.namespaceURI, 'rect');
+                pixel.setAttribute('x', x);
+                pixel.setAttribute('y', y);
+                pixel.setAttribute('width', step);
+                pixel.setAttribute('height', step);
+                pixel.classList.add('token-core-pixel');
+                pixel.style.setProperty('--token-core-pixel-order', order);
+                pixels.append(pixel);
+            });
+            mask.append(pixels);
+        });
+    }
+
+    function initPhosphorButtons() {
+        const selector = '.button.primary, .prompt-send, #flow-run';
+        const effects = new WeakMap();
+        const forcedColors = window.matchMedia('(forced-colors: active)');
+
+        function setLit(button, lit, pointer) {
+            let effect = effects.get(button);
+            if (!effect && !lit) return;
+            if (lit && !effect?.canvas.isConnected) {
+                if (effect) cancelAnimationFrame(effect.frame);
+                effect = createPhosphorSurface();
+                if (!effect) return;
+                const {canvas} = effect;
+                canvas.className = 'phosphor-fill';
+                canvas.setAttribute('aria-hidden', 'true');
+                for (const child of [...button.childNodes]) {
+                    if (child.nodeType !== Node.TEXT_NODE || !child.textContent.trim()) continue;
+                    const label = document.createElement('span');
+                    child.replaceWith(label);
+                    label.append(child);
+                }
+                button.prepend(canvas);
+                effects.set(button, effect);
+            }
+            const rect = button.getBoundingClientRect();
+            effect.x = pointer ? pointer.clientX - rect.left : button.clientWidth / 2;
+            effect.y = pointer ? pointer.clientY - rect.top : button.clientHeight / 2;
+            effect.target = Number(lit);
+            button.classList.toggle('phosphor-lit', lit);
+            cancelAnimationFrame(effect.frame);
+            if (motionReduced()) {
+                effect.progress = effect.target;
+                paintPhosphor(effect, button.clientWidth, button.clientHeight);
+                return;
+            }
+            let lastFrame = performance.now();
+            function tick(now) {
+                const elapsed = now - lastFrame;
+                lastFrame = now;
+                effect.progress = clampPhosphorProgress(effect.progress + (effect.target ? elapsed / 380 : -elapsed / 280));
+                paintPhosphor(effect, button.clientWidth, button.clientHeight);
+                if (effect.progress !== effect.target && effect.canvas.isConnected) effect.frame = requestAnimationFrame(tick);
+            }
+            effect.frame = requestAnimationFrame(tick);
+        }
+
+        function handle(event) {
+            if (forcedColors.matches) return;
+            const button = event.target instanceof Element && event.target.closest(selector);
+            if (!button || button.matches(':disabled, [aria-disabled="true"]')) return;
+            if (event.type === 'focusin' || event.type === 'focusout') {
+                if (event.type === 'focusin' && button.matches(':focus-visible')) setLit(button, true);
+                if (event.type === 'focusout' && !button.matches(':hover')) setLit(button, false);
+                return;
+            }
+            if (event.target !== button || event.pointerType === 'touch') return;
+            if (event.type === 'pointerenter') setLit(button, true, event);
+            else if (!button.matches(':focus-visible')) setLit(button, false, event);
+        }
+        for (const event of ['pointerenter', 'pointerleave', 'focusin', 'focusout']) {
+            document.addEventListener(event, handle, true);
+        }
+    }
+
+    function initSecondaryKeys() {
+        const selector = '#new-session-button, #context-sidebar .context-folder-button';
+
+        function mountKey(key) {
+            if (key.parentElement?.classList.contains('secondary-key-wrap')) return;
+            const wrapper = document.createElement('span');
+            wrapper.className = 'secondary-key-wrap';
+            const halo = document.createElement('span');
+            halo.className = 'secondary-key-halo';
+            halo.setAttribute('aria-hidden', 'true');
+            key.classList.add('secondary-key');
+            key.before(wrapper);
+            wrapper.append(key, halo);
+        }
+
+        document.querySelectorAll(selector).forEach(mountKey);
+        const observer = new MutationObserver(records => {
+            for (const record of records) {
+                for (const node of record.addedNodes) {
+                    if (!(node instanceof Element) || !node.isConnected ||
+                        node.matches('.secondary-key-wrap, .secondary-key-halo')) continue;
+                    if (node.matches(selector)) mountKey(node);
+                    node.querySelectorAll(selector).forEach(mountKey);
+                }
+            }
+        });
+        observer.observe(document.body, {childList: true, subtree: true});
+
+        document.addEventListener('pointermove', event => {
+            if (event.pointerType === 'touch') return;
+            const key = event.target instanceof Element && event.target.closest('.secondary-key');
+            if (!key || key.matches(':disabled, [aria-disabled="true"]')) return;
+            const {left, top} = key.getBoundingClientRect();
+            const wrapper = key.parentElement;
+            wrapper.style.setProperty('--secondary-key-mx', `${event.clientX - left}px`);
+            wrapper.style.setProperty('--secondary-key-my', `${event.clientY - top}px`);
+        }, {passive: true});
+    }
     function esc(value) {
         const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
         return String(value ?? '').replace(/[&<>"']/g, character => entities[character]);
@@ -438,7 +946,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Keep the meaning of each source color when recoloring older and saved charts.
     const chartColors = {
-        '#0072b2': ['#FE2E4B', '#FE2E4B'],
+        '#0072b2': ['#336E67', '#85C3B8'],
         '#e69f00': ['#4B4A4B', '#CCCCCC'],
         '#009e73': ['#777777', '#999999'],
         '#d55e00': ['#161316', '#FFFFFF'],
@@ -469,7 +977,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const spec = answer?.primary_chart || answer?.figure;
         return spec?.data?.length ? spec : null;
     }
-    function plot(spec, target = mainPlot, expanded = false) {
+    function plot(spec, target = mainPlot, expanded = false, gallery = false) {
         if (!spec?.data?.length || !window.Plotly) {
             target.textContent = spec ? 'Chart rendering is unavailable.' : 'No chart was returned for this question.';
             return;
@@ -479,81 +987,128 @@ document.addEventListener('DOMContentLoaded', () => {
         const style = getComputedStyle(document.documentElement);
         const token = name => style.getPropertyValue(name).trim();
         const theme = plotTheme(dark, token);
-        const muted = dark ? chartColors['#e69f00'][1] : token('--grey');
+        if (gallery) {
+            theme.font.family = 'Public Sans, Segoe UI, sans-serif';
+            theme.colorway = dark ? ['#5898d4', '#82c6b7', '#d6ac74', '#a9a9e3', '#d687a1'] :
+                ['#3475b6', '#258674', '#a56932', '#6e63aa', '#aa4c6c'];
+        }
+        const muted = gallery ? token('--muted') : dark ? chartColors['#e69f00'][1] : token('--grey');
         const layout = { ...storedLayout, ...theme, margin: { ...theme.margin, ...storedLayout?.margin }, autosize: true };
         delete layout.width;
         delete layout.height;
         if (layout.title?.font) layout.title.font.color = theme.font.color;
         for (const [key, axis] of Object.entries(layout)) {
             if (!/^[xy]axis\d*$/.test(key)) continue;
-            axis.gridcolor = dark ? token('--grey') : chartColors['#c9d1d9'][0];
+            axis.gridcolor = gallery ? (dark ? '#30343a' : '#d0d4d9') : dark ? token('--grey') : chartColors['#c9d1d9'][0];
             axis.linecolor = muted;
-            axis.tickfont = { ...axis.tickfont, family: 'Consolas, monospace', color: muted, size: 11 };
+            axis.tickfont = { ...axis.tickfont, family: gallery ? theme.font.family : 'Consolas, monospace', color: muted, size: 11 };
             if (axis.title?.font) axis.title.font.color = muted;
             axis.automargin = true;
         }
         for (const trace of data) {
             for (const part of [trace.marker, trace.marker?.line, trace.line, trace.textfont]) {
-                if (part?.color != null) part.color = chartColor(part.color, Number(dark));
+                if (!gallery && part?.color != null) part.color = chartColor(part.color, Number(dark));
             }
-            if (Array.isArray(trace.colorscale)) {
+            if (!gallery && Array.isArray(trace.colorscale)) {
                 trace.colorscale = trace.colorscale.map(([stop, color]) => [stop, chartColor(color, Number(dark))]);
             }
         }
         const isHomeChart = target === mainPlot;
-        const draw = () => Plotly.react(target, data, layout, { responsive: !isHomeChart, displayModeBar: expanded, displaylogo: false });
+        const draw = () => Plotly.react(target, data, layout, { responsive: !isHomeChart && !gallery, displayModeBar: expanded, displaylogo: false });
         if (isHomeChart) {
             const answer = state.answer;
             queueHomeChart(() => {
                 if (state.answer === answer && target.offsetWidth) return draw();
             });
-        } else draw();
+        } else return draw();
     }
 
     function positionSidebarHighlight(animate = false) {
-        const tab = viewTabs.querySelector('[aria-selected="true"]');
-        const previous = animate && !reduceMotion.matches && !sidebarHighlight.hidden
-            ? sidebarHighlight.getBoundingClientRect() : null;
-        sidebarHighlight.getAnimations().forEach(animation => animation.cancel());
-
-        const bounds = viewTabs.getBoundingClientRect();
-        const target = tab.getBoundingClientRect();
-        sidebarHighlight.style.left = (target.left - bounds.left) + 'px';
-        sidebarHighlight.style.top = (target.top - bounds.top) + 'px';
-        sidebarHighlight.style.width = target.width + 'px';
-        sidebarHighlight.style.height = target.height + 'px';
-        sidebarHighlight.hidden = false;
-        viewTabs.setAttribute('data-highlight-ready', '');
-
-        if (previous) {
-            sidebarHighlight.animate([
-                { transform: `translate(${previous.left - target.left}px, ${previous.top - target.top}px)` },
-                { transform: 'translate(0, 0)' },
-            ], { duration: 240, easing: 'cubic-bezier(.2, .75, .25, 1)' });
+        const tabList = state.view === 'settings' ? settingsTabList : viewTabs;
+        const highlight = tabList.querySelector('.sidebar-highlight');
+        const tab = tabList.querySelector('[aria-selected="true"]');
+        if (!tab) {
+            highlight.getAnimations().forEach(animation => animation.cancel());
+            highlight.hidden = true;
+            return;
         }
+        const previous = animate && !motionReduced() && !highlight.hidden
+            ? highlight.getBoundingClientRect() : null;
+        highlight.getAnimations().forEach(animation => animation.cancel());
+
+        const bounds = tabList.getBoundingClientRect();
+        const target = tab.getBoundingClientRect();
+        const round = appShell.classList.contains('sidebar-collapsed') &&
+            !document.documentElement.hasAttribute('data-sidebar-stacked');
+        const diameter = Math.min(target.width, target.height);
+        const width = round ? diameter : target.width;
+        const height = round ? diameter : target.height;
+        const left = target.left + (target.width - width) / 2;
+        const top = target.top + (target.height - height) / 2;
+        highlight.style.left = (left - bounds.left + tabList.scrollLeft) + 'px';
+        highlight.style.top = (top - bounds.top + tabList.scrollTop) + 'px';
+        highlight.style.width = width + 'px';
+        highlight.style.height = height + 'px';
+        highlight.hidden = false;
+        tabList.setAttribute('data-highlight-ready', '');
+
+        if (!previous || !width || !height) return;
+        const dx = previous.left + previous.width / 2 - left - width / 2;
+        const dy = previous.top + previous.height / 2 - top - height / 2;
+        if (Math.hypot(dx, dy) < .5) return;
+        const translate = fraction => `translate(${dx * fraction}px, ${dy * fraction}px)`;
+        if (!round) {
+            highlight.animate([
+                { transform: translate(1) },
+                { transform: translate(0) },
+            ], { duration: 240, easing: 'cubic-bezier(.2, .75, .25, 1)' });
+            return;
+        }
+        const vertical = Math.abs(dy) >= Math.abs(dx);
+        const stretch = (fraction, along, across) =>
+            `${translate(fraction)} scale(${vertical ? across : along}, ${vertical ? along : across})`;
+        highlight.animate([
+            { transform: `${translate(1)} scale(${previous.width / width}, ${previous.height / height})` },
+            { offset: .3, transform: stretch(.78, 1.24, .95) },
+            { offset: .72, transform: stretch(.16, 1.11, .98) },
+            { transform: stretch(0, 1, 1) },
+        ], { duration: 330, easing: 'cubic-bezier(.25, .55, .3, 1)' });
     }
 
     function switchView(view, focus = false, recordHistory = true) {
         const activeTab = sidebarTabButtons.find(button => button.dataset.view === view);
-        const changed = view !== state.view;
+        const panel = view === 'settings' ? $('#settings-view') : view === 'profile' ? $('#profile-view') :
+            activeTab && $('#' + activeTab.getAttribute('aria-controls'));
+        if (!panel) return;
+        const previousView = state.view;
+        const changed = view !== previousView;
         if (changed && recordHistory) {
-            desktopHistory.splice(desktopHistoryIndex + 1);
-            desktopHistory.push(view);
-            desktopHistoryIndex++;
+            if (desktopLayout()) {
+                desktopHistory[desktopHistoryIndex] = previousView;
+                desktopHistory.splice(desktopHistoryIndex + 1);
+                desktopHistory.push(view);
+                desktopHistoryIndex++;
+            } else {
+                if (window.history.state?.cipherView !== previousView) {
+                    window.history.replaceState({cipherView: previousView}, '');
+                }
+                window.history.pushState({cipherView: view}, '');
+            }
         }
         state.view = view;
+        if (view !== 'settings' && settingsSearchPopover.matches(':popover-open')) settingsSearchPopover.hidePopover();
         updateDesktopNavigation();
         closeMenus();
         closeChatMenu();
         if (attachmentMenu.matches(':popover-open')) attachmentMenu.hidePopover();
+        closePromptModelPicker();
         sidebarTabButtons.forEach(button => {
             const selected = button === activeTab;
             button.setAttribute('aria-selected', String(selected));
-            button.tabIndex = selected ? 0 : -1;
+            button.tabIndex = selected || (!activeTab && button === sidebarTabButtons[0]) ? 0 : -1;
         });
         updateContextSidebar();
-        if (changed) positionSidebarHighlight(true);
-        const panel = $('#' + activeTab.getAttribute('aria-controls'));
+        if (changed && view !== 'settings') positionSidebarHighlight(previousView !== 'settings');
         appViews.forEach(section => { section.hidden = section !== panel; });
         $$('.view-tools[open]').forEach(menu => { menu.open = false; });
         if (view === 'datasets') {
@@ -562,78 +1117,606 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (view === 'pipelines') loadPipeline();
         if (view === 'studio') loadStudio();
+        if (view === 'settings' && changed) {
+            activateSettingsTab(activeSettingsTab);
+            refreshQuota();
+            loadSettingsConnections();
+            loadSettingsApiKeys();
+        }
+        if (view === 'profile' && changed) loadProfileView();
+        if (changed && previousView === 'settings' && workspaceReady) refreshPromptModels();
+        if (changed && recordHistory && activeTab && workspaceSettings.restore_view) {
+            saveWorkspaceSettings({last_view: view}, false);
+        }
         if (view === 'workspace' && workspaceReady) {
             if (state.workspace) renderWorkspaceSidebar();
             else loadWorkspace();
         }
-        if (view === 'charts') renderCharts();
+        if (view === 'charts') {
+            loadChartSources();
+            renderCharts();
+        }
+        if (previousView === 'charts' && changed) {
+            for (const menu of $$('.chart-menu[open]')) menu.open = false;
+            if (chartControls.full.open) chartControls.full.close();
+        }
         if (view === 'home' && chartFor(state.answer)) plot(chartFor(state.answer));
         if (focus) panel.focus();
     }
 
     const chartEdits = new Map();
-    function showChartInspector(open) {
-        $('#chart-inspector').hidden = !open;
-        $('#chart-properties').setAttribute('aria-expanded', String(open));
-        const graph = $('#gallery-plot');
-        if (graph.data && window.Plotly) Plotly.Plots.resize(graph);
+    const chartStudioDetails = new Map();
+    const chartSources = {saved: [], studio: []};
+    const chartGraph = $('#gallery-plot');
+    const chartControls = {
+        search: $('#chart-search'), dataset: $('#chart-dataset'), sort: $('#chart-sort'),
+        type: $('#chart-type'), rows: $('#chart-data-table'), panel: $('#charts-panel'),
+        stage: $('#chart-stage'), fullStage: $('#chart-fullscreen-stage'), full: $('#chart-fullscreen-dialog'),
+        library: $('#chart-documents'), exports: $('#chart-export'), open: $('#open-chart-analysis'),
+    };
+    const chartExportButtons = $$('#chart-export [data-chart-export]');
+    const chartTabs = $$('.chart-inspector-tabs [role="tab"]');
+    const chartPageSize = 100;
+    const chartTypeLabels = {bar: 'Bar', horizontal: 'Horizontal bar', line: 'Line', scatter: 'Scatter',
+        pie: 'Pie', heatmap: 'Heatmap', histogram: 'Histogram', box: 'Box plot', other: 'Original'};
+    const chartTypePaths = {
+        bar: 'M3 20h18M7 17v-5m5 5V8m5 9V4', horizontal: 'M4 4v16m3-13h12M7 12h7m-7 5h11',
+        line: 'm3 18 5-6 4 2 7-8', scatter: 'M6 15h.1m4-6h.1m4 5h.1M18 6h.1',
+        pie: 'M12 3v9h9A9 9 0 1 1 12 3Zm3 0v6h6a9 9 0 0 0-6-6Z',
+        heatmap: 'M4 4h16v16H4zM4 9h16M4 15h16M9 4v16m6-16v16',
+        histogram: 'M3 20h18M5 19v-6h4v6m0 0V6h4v13m0 0v-9h4v9m0 0v-4h4v4',
+        box: 'M4 12h4m8 0h4M8 8h8v8H8zm4 0v8M4 9v6m16-6v6',
+        other: 'M4 4v16h16m-12-5 4-4 3 3 5-6',
+    };
+    let currentChart;
+    let chartRows = [];
+    let chartHeaders = [];
+    let chartPage = 0;
+    let galleryRender = 0;
+    let chartLoadingSources;
+    let chartReady = false;
+    let chartGraphReady = false;
+
+    function downloadFile(href, name) {
+        const link = document.createElement('a');
+        link.href = href;
+        link.download = name;
+        document.body.append(link);
+        link.click();
+        link.remove();
     }
-    $('#chart-properties').onclick = () => showChartInspector($('#chart-inspector').hidden);
-    $('#gallery-plot').addEventListener('click', event => {
-        const axis = event.target.closest('.xtitle, .ytitle, .xtick, .ytick, .legend');
-        if (!axis) return;
-        showChartInspector(true);
-        $(axis.closest('.legend') ? '#chart-legend' : axis.matches('.xtitle, .xtick') ? '#chart-x-title' : '#chart-y-title').focus();
-    });
-    function renderCharts() {
-        const choices = [...state.sessions].reverse().filter(entry => chartFor(entry.result));
-        const select = $('#chart-select');
-        select.replaceChildren(...choices.map(entry => new Option(entry.subject || entry.question, entry.id)));
-        $('#charts-panel').hidden = !choices.length;
-        $('#charts-empty').hidden = Boolean(choices.length);
-        if (!choices.length) {
-            state.chartId = null;
+
+    function chartKind(traces, plan) {
+        if (traces.length > 1 && traces.some(trace => trace.type !== traces[0].type)) return 'other';
+        const trace = traces[0] || {};
+        if (trace.type === 'scatter' || trace.type === 'scattergl' || !trace.type) {
+            return trace.mode?.includes('lines') || (!trace.mode && plan?.grain) ? 'line' : 'scatter';
+        }
+        if (trace.type === 'bar' && trace.orientation === 'h') return 'horizontal';
+        return Object.hasOwn(chartTypeLabels, trace.type) ? trace.type : 'other';
+    }
+
+    function chartAxisTitle(title) {
+        return (typeof title === 'string' ? title : title?.text) || '';
+    }
+
+    function localChartEntry(turn, saved) {
+        const result = turn?.result || saved?.baseline || {};
+        const spec = chartFor(result) || saved?.chart;
+        if (!spec?.data?.length) return null;
+        return {
+            id: turn?.id || saved.answer_id || 'saved-' + saved.id,
+            name: saved?.name || turn?.subject || turn?.question || chartAxisTitle(spec.layout?.title) || saved?.question || 'Untitled chart',
+            dataset: result.dataset_name || turn?.run_sources?.dataset_name || result.table_name || saved?.table || '',
+            created_at: turn?.time || saved?.created_at,
+            spec, result, plan: result.plan || saved?.plan,
+            types: spec.data,
+            turn: turn?.id, saved: saved?.id,
+        };
+    }
+
+    function chartCatalog() {
+        const savedByAnswer = new Map(chartSources.saved.map(item => [item.answer_id || item.id, item]));
+        const library = new Map();
+        for (const turn of state.sessions) {
+            const entry = localChartEntry(turn, savedByAnswer.get(turn.id));
+            if (entry) library.set(entry.id, entry);
+        }
+        for (const item of savedByAnswer.values()) {
+            const entry = localChartEntry(null, item);
+            if (entry && !library.has(entry.id)) library.set(entry.id, entry);
+        }
+        for (const item of chartSources.studio) library.set(item.id, {...item, studio: item.view});
+        return [...library.values()];
+    }
+
+    function loadChartSources() {
+        if (!workspaceReady || chartLoadingSources) return;
+        chartLoadingSources = Promise.allSettled([api('GET', '/api/analyses'), api('GET', '/api/studio/charts')])
+            .then(([saved, studio]) => {
+                if (saved.status === 'fulfilled') chartSources.saved = saved.value.analyses || [];
+                if (studio.status === 'fulfilled') chartSources.studio = studio.value.charts || [];
+                chartReady = true;
+                if (state.view === 'charts') renderCharts();
+            }).finally(() => { chartLoadingSources = null; });
+    }
+
+    function openChartFromTurn(id) {
+        chartControls.search.value = '';
+        chartControls.dataset.value = '';
+        state.chartId = id;
+        switchView('charts', true);
+        chartControls.library.querySelector('[aria-pressed="true"]')?.scrollIntoView({block: 'nearest'});
+    }
+
+    function renderChartLibrary(entries) {
+        const selectedDataset = chartControls.dataset.value;
+        const datasets = [...new Set(entries.map(item => item.dataset).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+        const values = ['', ...datasets];
+        if (values.length !== chartControls.dataset.options.length ||
+            values.some((value, index) => chartControls.dataset.options[index]?.value !== value)) {
+            chartControls.dataset.replaceChildren(new Option('All datasets', ''), ...datasets.map(dataset => new Option(dataset, dataset)));
+            chartControls.dataset.value = datasets.includes(selectedDataset) ? selectedDataset : '';
+        }
+        const dataset = chartControls.dataset.value;
+        const query = chartControls.search.value.trim().toLocaleLowerCase();
+        const oldest = chartControls.sort.getAttribute('aria-pressed') === 'true';
+        const date = item => Date.parse(item.created_at) || 0;
+        const visible = entries.filter(item => (!dataset || item.dataset === dataset) &&
+            item.name.toLocaleLowerCase().includes(query))
+            .sort((a, b) => (oldest ? date(a) - date(b) : date(b) - date(a)) || a.name.localeCompare(b.name));
+        const choice = visible.find(item => item.id === state.chartId) || visible[0];
+        $('#chart-count').value = String(visible.length);
+        const focused = document.activeElement?.closest('.chart-library-item')?.dataset.chartId;
+        const copy = visible.map(item => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'chart-library-item';
+            button.dataset.chartId = item.id;
+            button.setAttribute('aria-pressed', String(item.id === choice?.id));
+            button.title = item.name;
+            const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            svg.setAttribute('viewBox', '0 0 24 24');
+            svg.setAttribute('aria-hidden', 'true');
+            const path = document.createElementNS(svg.namespaceURI, 'path');
+            path.setAttribute('d', chartTypePaths[chartKind(item.types, item.plan)]);
+            svg.append(path);
+            const label = document.createElement('span');
+            const name = document.createElement('strong');
+            name.textContent = item.name;
+            const source = document.createElement('small');
+            source.textContent = item.dataset || 'Source unavailable';
+            label.append(name, source);
+            button.append(svg, label);
+            return button;
+        });
+        chartControls.library.replaceChildren(...copy);
+        if (focused) copy.find(button => button.dataset.chartId === focused)?.focus({preventScroll: true});
+        const status = $('#chart-library-status');
+        status.hidden = visible.length > 0 || !chartReady;
+        status.textContent = entries.length ? 'No matching charts' : 'No charts in this workspace';
+        return choice;
+    }
+
+    function chartFieldLabels(entry) {
+        const axes = entry.spec.layout || {};
+        const trace = entry.spec.data[0];
+        const horizontal = trace.orientation === 'h';
+        const category = (entry.plan?.grain ? 'Period' : entry.plan?.by?.[0]) ||
+            entry.result?.columns?.[0] || entry.result?.table?.columns?.[0];
+        const metric = entry.plan?.metrics?.[0] || entry.result?.columns?.[1] || entry.result?.table?.columns?.[1];
+        const label = value => typeof value === 'object' ? value?.alias || value?.column || value?.operation : value;
+        return [
+            chartAxisTitle(axes.xaxis?.title) || label(horizontal ? metric : category) || 'X',
+            chartAxisTitle(axes.yaxis?.title) || label(horizontal ? category : metric) || 'Y',
+        ];
+    }
+
+    function chartData(entry) {
+        const [xLabel, yLabel] = chartFieldLabels(entry);
+        const traces = entry.spec.data;
+        const rows = [];
+        const multiple = traces.length > 1;
+        const headers = multiple ? ['Series', xLabel, yLabel] : [xLabel, yLabel];
+        for (const [index, trace] of traces.entries()) {
+            const add = values => rows.push(multiple ? [trace.name || 'Series ' + (index + 1), ...values] : values);
+            if (Array.isArray(trace.z) && trace.z.every(Array.isArray)) {
+                if (!headers.includes('Value')) headers.push('Value');
+                trace.z.forEach((line, y) => line.forEach((value, x) =>
+                    add([trace.x?.[x] ?? x + 1, trace.y?.[y] ?? y + 1, value])));
+            } else {
+                const x = trace.x || trace.labels || [];
+                const y = trace.y || trace.values || [];
+                for (let i = 0; i < Math.max(x.length, y.length); i++) {
+                    add([x[i] ?? (y.length && !x.length ? i + 1 : null), y[i] ?? null]);
+                }
+            }
+        }
+        if (rows.length) return {headers, rows};
+        const table = entry.result?.table;
+        if (table?.columns?.length) return {headers: table.columns, rows: table.data || []};
+        const columns = entry.result?.columns || [];
+        return {headers: columns, rows: (entry.result?.records || []).map(row => columns.map(column => row[column]))};
+    }
+
+    function renderChartTable() {
+        const count = chartRows.length;
+        const start = chartPage * chartPageSize;
+        const slice = chartRows.slice(start, start + chartPageSize);
+        const footer = $('#chart-data-count');
+        footer.textContent = count > chartPageSize ? (start + 1) + '–' + (start + slice.length) + ' of ' + fmt(count) + ' rows' :
+            fmt(count) + (count === 1 ? ' row' : ' rows');
+        $('#chart-pagination').hidden = count <= chartPageSize;
+        $('#chart-page-prev').disabled = chartPage === 0;
+        $('#chart-page-next').disabled = start + slice.length >= count;
+        if (!chartHeaders.length || !count) {
+            chartControls.rows.textContent = 'No tabular chart values are available.';
             return;
         }
-        const choice = choices.find(entry => entry.id === state.chartId) || choices[0];
-        state.chartId = select.value = choice.id;
-        const result = choice.result;
-        $('#chart-source').textContent = [result.dataset_name, result.table_name, result.snapshot_id].filter(Boolean).join(' · ');
-        const spec = structuredClone(chartFor(result));
-        spec.layout ||= {};
-        const edits = chartEdits.get(choice.id) || {};
-        chartEdits.set(choice.id, edits);
-        const docs = $('#chart-documents');
-        docs.replaceChildren(...choices.map(entry => {
-            const tab = document.createElement('button');
-            tab.textContent = entry.subject || entry.question;
-            tab.setAttribute('aria-pressed', String(entry.id === choice.id));
-            tab.onclick = () => { state.chartId = entry.id; renderCharts(); };
-            return tab;
+        const table = document.createElement('table');
+        const row = table.createTHead().insertRow();
+        for (const value of chartHeaders) {
+            const cell = document.createElement('th');
+            cell.scope = 'col';
+            cell.textContent = value;
+            row.append(cell);
+        }
+        const body = table.createTBody();
+        for (const values of slice) {
+            const line = body.insertRow();
+            for (let index = 0; index < chartHeaders.length; index++) {
+                const value = values[index];
+                line.insertCell().textContent = value == null ? '—' : String(value);
+            }
+        }
+        chartControls.rows.replaceChildren(table);
+        chartControls.rows.scrollTop = 0;
+    }
+
+    function chartDetails(entry) {
+        const list = $('#chart-details-list');
+        const plan = entry.plan || {};
+        const available = value => value || 'Unavailable';
+        const format = value => Array.isArray(value) ? value.map(format).join(', ') :
+            value && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '');
+        const fields = entry.result?.actions || [];
+        const filters = [
+            ...Object.entries(plan.where || {}).map(([label, value]) => label + ' = ' + format(value)),
+            ...fields.filter(field => field.op === 'filter').map(field => field.column + ' = ' + format(field.value)),
+        ];
+        if (plan.date_from) filters.push('From ' + plan.date_from);
+        if (plan.date_to) filters.push('Through ' + plan.date_to);
+        const generated = entry.created_at && Date.parse(entry.created_at) ? new Date(entry.created_at).toLocaleString() : '';
+        const items = [
+            ['Source dataset', available(entry.dataset)],
+            ['Aggregation', (plan.metrics || []).map(metric => typeof metric === 'string' ? metric : metric.alias || format(metric)).join(', ') ||
+                entry.result?.aggregation || (plan.metrics ? 'None' : 'Unavailable')],
+            ['Grouped by', [...(plan.by || []), plan.grain].filter(Boolean).join(', ') || 'None recorded'],
+            ['Applied filters', filters.join(' · ') || (entry.result?.code && entry.studio === 'sql' ? 'See original SQL query' : 'None recorded')],
+            ['Generated', available(generated)],
+        ];
+        list.replaceChildren(...items.flatMap(([label, value]) => {
+            const name = document.createElement('dt');
+            const text = document.createElement('dd');
+            name.textContent = label;
+            text.textContent = value;
+            return [name, text];
         }));
-        for (const axis of ['x', 'y']) {
-            const config = spec.layout[axis + 'axis'] ||= {};
-            const input = $('#chart-' + axis + '-title');
-            if (axis in edits) config.title = { ...(typeof config.title === 'object' ? config.title : {}), text: edits[axis] };
-            input.value = config.title?.text || (typeof config.title === 'string' ? config.title : '');
-            input.onchange = () => { edits[axis] = input.value; renderCharts(); };
+    }
+
+    function chartCanConvert(spec) {
+        return spec.data.length === 1 && spec.data.every(trace => ['bar', 'scatter', 'scattergl', undefined].includes(trace.type) &&
+            Array.isArray(trace.x) && Array.isArray(trace.y) && !trace.xaxis && !trace.yaxis &&
+            (trace.orientation === 'h' ? trace.x : trace.y).every(value => value == null || Number.isFinite(value)));
+    }
+
+    function chartDisplaySpec(entry, edits) {
+        const spec = structuredClone(entry.spec);
+        spec.layout ||= {};
+        delete spec.layout.title;
+        spec.layout.margin = {...spec.layout.margin, t: 12, r: 20};
+        const kind = chartKind(spec.data, entry.plan);
+        const type = edits.type || kind;
+        let labels = chartFieldLabels(entry);
+        if (type !== kind && chartCanConvert(spec)) {
+            const trace = spec.data[0];
+            const fromHorizontal = trace.orientation === 'h';
+            const toHorizontal = type === 'horizontal';
+            if (fromHorizontal !== toHorizontal) {
+                [trace.x, trace.y] = [trace.y, trace.x];
+                [spec.layout.xaxis, spec.layout.yaxis] = [spec.layout.yaxis, spec.layout.xaxis];
+                labels = [labels[1], labels[0]];
+                delete trace.hovertemplate;
+            }
+            trace.type = type === 'bar' || toHorizontal ? 'bar' : 'scatter';
+            if (trace.type === 'bar') {
+                trace.orientation = toHorizontal ? 'h' : 'v';
+                delete trace.mode;
+            } else {
+                trace.mode = type === 'line' ? 'lines+markers' : 'markers';
+                delete trace.orientation;
+            }
+        } else if (kind === 'line' && spec.data.length === 1 && !spec.data[0].mode) {
+            spec.data[0].mode = 'lines+markers';
+        }
+        if (['bar', 'horizontal', 'line', 'scatter'].includes(type)) {
+            for (const [index, axis] of ['x', 'y'].entries()) {
+                const axisLayout = spec.layout[axis + 'axis'] ||= {};
+                const name = labels[index];
+                const defaultTitle = name === axis.toUpperCase() ? '' : name;
+                axisLayout.title = {...(typeof axisLayout.title === 'object' ? axisLayout.title : {}), text: edits[axis] ?? defaultTitle};
+            }
+            if (entry.plan?.by?.length && !entry.plan.grain) {
+                const categories = spec.layout[type === 'horizontal' ? 'yaxis' : 'xaxis'];
+                categories.type ||= 'category';
+                categories.showgrid ??= false;
+            }
         }
         if ('legend' in edits) spec.layout.showlegend = edits.legend;
+        spec.layout.uirevision = entry.id + ':' + type;
+        spec.data.forEach((trace, index) => {
+            if (index in edits) trace.visible = edits[index] ? true : 'legendonly';
+        });
+        return spec;
+    }
+
+    function renderChartProperties(spec, edits) {
+        for (const axis of ['x', 'y']) {
+            const input = $('#chart-' + axis + '-title');
+            input.value = chartAxisTitle(spec.layout[axis + 'axis']?.title);
+            input.onchange = () => { edits[axis] = input.value; drawGalleryChart(); };
+        }
         const legend = $('#chart-legend');
         legend.checked = spec.layout.showlegend ?? (spec.data.length > 1 || spec.data.some(trace => trace.type === 'pie'));
-        legend.onchange = () => { edits.legend = legend.checked; renderCharts(); };
-        $('#chart-series').replaceChildren(...spec.data.map((trace, i) => {
+        legend.onchange = () => { edits.legend = legend.checked; drawGalleryChart(); };
+        const series = $('#chart-series');
+        series.replaceChildren(...spec.data.map((trace, index) => {
             const label = document.createElement('label');
             const check = document.createElement('input');
             check.type = 'checkbox';
-            if (i in edits) trace.visible = edits[i] ? true : 'legendonly';
+            check.setAttribute('role', 'switch');
             check.checked = trace.visible !== false && trace.visible !== 'legendonly';
-            check.onchange = () => { edits[i] = check.checked; renderCharts(); };
-            label.append(check, trace.name || 'Series ' + (i + 1));
+            check.onchange = () => { edits[index] = check.checked; drawGalleryChart(); };
+            label.append(check, trace.name || 'Series ' + (index + 1));
             return label;
         }));
-        plot(spec, $('#gallery-plot'), true);
     }
+
+    function updateChartExports() {
+        for (const button of chartExportButtons) {
+            button.disabled = button.dataset.chartExport === 'csv' ? !chartRows.length : !chartGraphReady;
+        }
+    }
+
+    function drawGalleryChart() {
+        const entry = currentChart;
+        const rendering = ++galleryRender;
+        chartGraphReady = false;
+        updateChartExports();
+        if (!entry) return;
+        const kind = chartKind(entry.spec.data, entry.plan);
+        const edits = chartEdits.get(entry.id) || {};
+        chartEdits.set(entry.id, edits);
+        const options = chartCanConvert(entry.spec) ? ['bar', 'horizontal', 'line', 'scatter'] : [kind];
+        chartControls.type.replaceChildren(...options.map(type => new Option(chartTypeLabels[type], type)));
+        chartControls.type.value = edits.type || kind;
+        chartControls.type.disabled = options.length === 1;
+        const spec = chartDisplaySpec(entry, edits);
+        renderChartProperties(spec, edits);
+        Promise.resolve(plot(spec, chartGraph, false, true)).then(() => {
+            if (galleryRender !== rendering) return;
+            chartGraphReady = Boolean(window.Plotly && chartGraph.data?.length);
+            updateChartExports();
+        }).catch(error => {
+            if (galleryRender === rendering) $('#chart-source').textContent = 'Could not render chart: ' + error.message;
+        });
+    }
+
+    async function renderCharts() {
+        const choice = renderChartLibrary(chartCatalog());
+        state.chartId = choice?.id ?? null;
+        const panel = chartControls.panel;
+        const empty = $('#charts-empty');
+        const loading = !chartReady && Boolean(chartLoadingSources);
+        const filtered = Boolean(chartControls.search.value.trim() || chartControls.dataset.value);
+        const setEmpty = (title, description, ask = false) => {
+            currentChart = null;
+            chartRows = [];
+            galleryRender++;
+            chartGraphReady = false;
+            chartControls.open.disabled = true;
+            panel.hidden = true;
+            empty.hidden = false;
+            $('#chart-empty-title').textContent = title;
+            $('#chart-empty-description').textContent = description;
+            $('#chart-empty-action').hidden = !ask;
+            $('#chart-crumb-source').hidden = true;
+            updateChartExports();
+        };
+        if (!choice) {
+            if (loading) setEmpty('Loading charts…', '');
+            else if (filtered) setEmpty('No charts match', 'Try a different search or dataset.');
+            else setEmpty('No charts yet', 'Group an analysis by a field to generate a chart.', true);
+            return;
+        }
+        if (choice.studio) {
+            let result = chartStudioDetails.get(choice.id);
+            if (!result) {
+                setEmpty('Loading chart…', '');
+                try {
+                    const details = await api('GET', '/api/studio/charts/' + encodeURIComponent(choice.id));
+                    result = details.result;
+                    chartStudioDetails.set(choice.id, result);
+                } catch (error) {
+                    if (state.chartId === choice.id) setEmpty('Could not open chart', error.message);
+                    return;
+                }
+                if (state.chartId !== choice.id || state.view !== 'charts') return;
+            }
+            choice.result = result;
+            choice.spec = result.chart;
+            choice.plan = result.plan;
+        }
+        if (currentChart?.id !== choice.id) chartPage = 0;
+        currentChart = choice;
+        panel.hidden = false;
+        empty.hidden = true;
+        chartControls.open.disabled = false;
+        $('#chart-title').textContent = choice.name;
+        $('#chart-fullscreen-title').textContent = choice.name;
+        const crumb = $('#chart-crumb-source');
+        crumb.hidden = !choice.dataset;
+        crumb.textContent = choice.dataset;
+        const metric = chartFieldLabels(choice)[choice.spec.data[0].orientation === 'h' ? 0 : 1];
+        const count = choice.result?.evidence?.matched_rows ?? choice.result?.row_count ?? choice.result?.total;
+        $('#chart-source').textContent = [metric === 'Y' || metric === 'X' ? '' : metric, count != null ? fmt(count) + ' records' : '']
+            .filter(Boolean).join(' · ');
+        $('#chart-data-source').textContent = choice.dataset ? 'Source: ' + choice.dataset : '';
+        ({headers: chartHeaders, rows: chartRows} = chartData(choice));
+        renderChartTable();
+        chartDetails(choice);
+        drawGalleryChart();
+    }
+
+    chartControls.library.addEventListener('click', event => {
+        const button = event.target.closest('[data-chart-id]');
+        if (!button) return;
+        state.chartId = button.dataset.chartId;
+        renderCharts();
+    });
+    chartControls.search.addEventListener('input', renderCharts);
+    chartControls.dataset.addEventListener('change', renderCharts);
+    chartControls.sort.addEventListener('click', () => {
+        const oldest = chartControls.sort.getAttribute('aria-pressed') !== 'true';
+        chartControls.sort.setAttribute('aria-pressed', String(oldest));
+        chartControls.sort.title = oldest ? 'Oldest first' : 'Newest first';
+        renderCharts();
+    });
+    chartControls.type.addEventListener('change', () => {
+        if (!currentChart) return;
+        chartEdits.get(currentChart.id).type = chartControls.type.value;
+        drawGalleryChart();
+    });
+    for (const [id, direction] of [['chart-page-prev', -1], ['chart-page-next', 1]]) {
+        $('#' + id).addEventListener('click', () => { chartPage += direction; renderChartTable(); });
+    }
+
+    const chartInspectorToggle = $('#chart-inspector-toggle');
+    function setChartInspector(open) {
+        $('#chart-inspector-content').hidden = !open;
+        chartInspectorToggle.setAttribute('aria-expanded', String(open));
+        chartInspectorToggle.setAttribute('aria-label', (open ? 'Collapse' : 'Expand') + ' chart information');
+        chartInspectorToggle.title = open ? 'Collapse panel' : 'Expand panel';
+    }
+    function selectChartTab(tab, focus = false) {
+        for (const button of chartTabs) {
+            button.setAttribute('aria-selected', String(button === tab));
+            button.tabIndex = button === tab ? 0 : -1;
+            $('#' + button.getAttribute('aria-controls')).hidden = button !== tab;
+        }
+        setChartInspector(true);
+        if (focus) tab.focus();
+    }
+    chartInspectorToggle.addEventListener('click', () => setChartInspector(chartInspectorToggle.getAttribute('aria-expanded') !== 'true'));
+    for (const tab of chartTabs) {
+        tab.addEventListener('click', () => selectChartTab(tab));
+        tab.addEventListener('keydown', event => {
+            if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            const next = event.key === 'Home' ? chartTabs[0] : event.key === 'End' ? chartTabs.at(-1) :
+                chartTabs.find(button => button !== tab);
+            selectChartTab(next, true);
+        });
+    }
+
+    let chartResizeFrame;
+    function resizeGalleryChart() {
+        cancelAnimationFrame(chartResizeFrame);
+        chartResizeFrame = requestAnimationFrame(() => {
+            if (chartGraph.clientWidth && chartGraph.clientHeight && chartGraph.data?.length && window.Plotly) {
+                Plotly.Plots.resize(chartGraph).catch(() => {});
+            }
+        });
+    }
+    const galleryResizeObserver = new ResizeObserver(resizeGalleryChart);
+    galleryResizeObserver.observe(chartControls.stage);
+    galleryResizeObserver.observe(chartControls.fullStage);
+    $('#chart-fullscreen').addEventListener('click', () => {
+        chartControls.fullStage.append(chartGraph);
+        chartControls.full.showModal();
+        resizeGalleryChart();
+    });
+    chartControls.full.addEventListener('close', () => {
+        chartControls.stage.append(chartGraph);
+        resizeGalleryChart();
+        if (state.view === 'charts') $('#chart-fullscreen').focus({preventScroll: true});
+    });
+
+    chartControls.exports.addEventListener('click', async event => {
+        const button = event.target.closest('[data-chart-export]');
+        if (!button || !currentChart) return;
+        const format = button.dataset.chartExport;
+        const title = currentChart.name;
+        const stem = title.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').slice(0, 90).trim().replace(/[. ]+$/, '') || 'cipher-chart';
+        chartControls.exports.open = false;
+        if (format === 'csv') {
+            const rows = [chartHeaders, ...chartRows].map(row => row.map(value =>
+                typeof value === 'string' && /^\s*[=+@-]|^[\t\r\n]/.test(value) && !/^-\d+(?:\.\d+)?$/.test(value) ? "'" + value : value));
+            const href = URL.createObjectURL(new Blob([CipherDelimited.csvFormatRows(rows)], {type: 'text/csv;charset=utf-8'}));
+            downloadFile(href, stem + '.csv');
+            setTimeout(() => URL.revokeObjectURL(href), 30000);
+            return;
+        }
+        const rendering = galleryRender;
+        button.disabled = true;
+        try {
+            const canvas = getComputedStyle(chartGraph).getPropertyValue('--canvas').trim();
+            const layout = {...chartGraph.layout, paper_bgcolor: canvas, plot_bgcolor: canvas,
+                title: {text: esc(title)}, margin: {...chartGraph.layout.margin, t: 56}};
+            const figure = {data: chartGraph.data, layout};
+            const href = await Plotly.toImage(figure, {
+                format, width: chartGraph.clientWidth, height: chartGraph.clientHeight,
+            });
+            downloadFile(href, stem + '.' + format);
+        } catch (error) {
+            showNotice('Could not export chart: ' + error.message);
+        } finally {
+            if (galleryRender === rendering) updateChartExports();
+        }
+    });
+
+    document.addEventListener('click', event => {
+        for (const menu of $$('.chart-menu[open]')) {
+            if (!menu.contains(event.target) || event.target.closest('[data-tool]')) menu.open = false;
+        }
+    });
+
+    chartControls.open.addEventListener('click', async () => {
+        const entry = currentChart;
+        if (!entry) return;
+        if (entry.turn) {
+            selectSession(entry.turn);
+        } else if (entry.saved) {
+            openAnalysisTool('saved', entry.saved);
+        } else if (entry.studio) {
+            await loadStudio();
+            const dashboard = studioDashboards.get(entry.studio);
+            const tab = [...studioChooser.children].find(button => button.dataset.studio === entry.studio);
+            if (!dashboard || !tab) {
+                showNotice('The original Studio view is unavailable.');
+                return;
+            }
+            switchView('studio');
+            selectStudioTab(tab);
+            const output = dashboard.panel.querySelector('.results');
+            let result = [...output.children].find(article => article.dataset.chartOrigin === entry.id);
+            if (!result) result = renderStudioResult(output, entry.question || entry.name, entry.result);
+            dashboard.panel.querySelector('.studio-empty').hidden = true;
+            result.tabIndex = -1;
+            result.focus({preventScroll: true});
+            result.scrollIntoView({block: 'start'});
+        }
+    });
 
     const chatId = turn => turn.conversation_id || turn.id;
 
@@ -673,6 +1756,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const open = preferred && !chatHeader.hidden;
         runDetails.hidden = !open;
         headerRunDetails.setAttribute('aria-expanded', String(open));
+        thinkingIndicator.setAttribute('aria-expanded', String(open));
         headerRunDetails.dataset.hoverLabel = open ? 'Hide run details' : 'Show run details';
     }
 
@@ -722,10 +1806,7 @@ document.addEventListener('DOMContentLoaded', () => {
             add(changes, 'Active dataset changed', source.dataset_name || source.table_name);
         }
         if (chartFor(result)) {
-            add(changes, '', 'Available in Charts', detailButton('Chart generated', () => {
-                state.chartId = turn.id;
-                switchView('charts', true);
-            }));
+            add(changes, '', 'Available in Charts', detailButton('Chart generated', () => openChartFromTurn(turn.id)));
         }
         for (const analysis of turn.saved_analyses || []) {
             add(changes, '', analysis.name, detailButton('Analysis saved', () => openAnalysisTool('saved')));
@@ -965,7 +2046,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return sources;
     }
 
-    function webContext(turn) {
+    function webContext(turn, reveal = false) {
         const reply = document.createElement('section');
         reply.className = 'web-reply';
         const provider = document.createElement('p');
@@ -975,9 +2056,9 @@ document.addEventListener('DOMContentLoaded', () => {
         reply.append(provider);
         const context = turn.web.context || turn.web.error || (!sources.length && 'No matching sources found.');
         if (context) {
-            const summary = document.createElement('p');
-            summary.className = 'chat-reply';
-            summary.textContent = context;
+            const summary = document.createElement('div');
+            summary.className = 'chat-reply reply-markdown';
+            renderReply(summary, buildMarkdown(context), reveal && Boolean(turn.web.context), 35);
             reply.append(summary);
         }
         if (!sources.length) return reply;
@@ -1234,11 +2315,11 @@ document.addEventListener('DOMContentLoaded', () => {
         showRating();
         const retry = answerAction('Retry answer', 'icon-answer-retry', () => submitQuestion(turn.question, turn));
         if (turn.question) retry.dataset.retryAnswer = '';
-        retry.disabled = workInProgress || !turn.question;
+        retry.disabled = workInProgress || quotaExhausted() || !turn.question;
         return [copy, read, helpful, unhelpful, retry];
     }
 
-    function renderChat(scroll = false) {
+    function renderChat(scroll = false, revealLatest = false) {
         const current = conversationId || state.selectedSession;
         const turns = current ? state.sessions.filter(turn => chatId(turn) === current) : [];
         const visible = Boolean(turns.length || pendingQuestion || !sessionContext.hidden);
@@ -1271,14 +2352,15 @@ document.addEventListener('DOMContentLoaded', () => {
             if (selected) anchor = row;
             if (selected && turn.result) {
                 row.append(analysisGrid);
-                renderAnswer(turn.result);
+                renderAnswer(turn.result, revealLatest);
             } else {
-                const summary = document.createElement('p');
-                summary.className = 'chat-reply';
-                summary.textContent = turn.summary || turn.result?.summary || 'Cipher could not answer this question.';
+                const summary = document.createElement('div');
+                summary.className = 'chat-reply reply-markdown';
                 row.append(summary);
+                const text = turn.summary || turn.result?.summary || 'Cipher could not answer this question.';
+                renderReply(summary, buildMarkdown(text), selected && revealLatest);
             }
-            if (turn.web) row.append(webContext(turn));
+            if (turn.web) row.append(webContext(turn, selected && revealLatest));
             const actions = document.createElement('div');
             actions.className = 'chat-turn-actions';
             actions.append(...answerActions(turn));
@@ -1318,7 +2400,7 @@ document.addEventListener('DOMContentLoaded', () => {
         conversationId = null;
         pendingQuestion = '';
         pendingRetry = null;
-        sessionContext.textContent = '';
+        sessionContextText.textContent = '';
         sessionContext.hidden = true;
         renderChat();
         renderSessions();
@@ -1327,14 +2409,14 @@ document.addEventListener('DOMContentLoaded', () => {
     let noticeTimer;
     let noticeFade;
     function showNotice(message) {
-        if (!message) return;
+        if (!message || workspaceSettings.notifications === false) return;
         const notice = $('#workspace-notice');
         clearTimeout(noticeTimer);
         noticeFade?.cancel();
         notice.textContent = message;
         notice.hidden = false;
         noticeTimer = setTimeout(() => {
-            if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            if (motionReduced()) {
                 notice.hidden = true;
                 return;
             }
@@ -1343,7 +2425,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }, 4500);
     }
 
-    function selectSession(id, navigate = true) {
+    function selectSession(id, navigate = true, revealLatest = false) {
         if (navigate && workInProgress) return;
         const selected = state.sessions.find(turn => turn.id === id);
         if (!selected) return;
@@ -1355,10 +2437,13 @@ document.addEventListener('DOMContentLoaded', () => {
         conversationId = selected.conversation_id || null;
         pendingQuestion = '';
         pendingRetry = null;
+        const returnThinkingFocus = document.activeElement === thinkingIndicator;
         sessionContext.hidden = true;
         if (navigate) switchView('home');
-        renderChat(true);
+        renderChat(true, revealLatest);
+        if (returnThinkingFocus && !headerRunDetails.hidden) headerRunDetails.focus({preventScroll: true});
         renderSessions();
+        if (workspaceSettings.restore_chat) saveWorkspaceSettings({last_chat: chatId(selected)}, false);
         if (navigate) {
             homeThread.focus({ preventScroll: true });
             const chat = chatId(selected);
@@ -1366,12 +2451,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function renderAnswer(result) {
+    function renderAnswer(result, reveal = false) {
         state.answer = result;
         analysisGrid.classList.remove('hidden');
         metricStrip.innerHTML = (result.tiles || []).slice(0, 5).map(tile => `<article class="metric"><span class="metric-label">${esc(tile.label)}</span><strong class="metric-value">${esc(tile.value)}</strong><span class="metric-note">${esc(tile.note || tile.about || '')}</span></article>`).join('');
         if (!metricStrip.children.length) metricStrip.innerHTML = '<article class="metric"><span class="metric-label">RESULT</span><strong class="metric-value">READY</strong></article>';
-        answerSummary.textContent = result.summary || 'Cipher completed this analysis.';
+        renderReply(answerSummary, buildMarkdown(result.summary || 'Cipher completed this analysis.'), reveal);
         answerModel.textContent = `${result.model || 'Cipher engine'} / ${result.snapshot_id || 'current workspace'}`;
         plotCaption.textContent = result.caption || 'Computed from the active dataset';
         $('#view-answer-chart').hidden = !chartFor(result);
@@ -1379,7 +2464,18 @@ document.addEventListener('DOMContentLoaded', () => {
         planOutput.textContent = JSON.stringify(result.plan || {}, null, 2);
         planOutput.hidden = true; togglePlan.textContent = 'Query plan'; togglePlan.setAttribute('aria-expanded', 'false');
         const takeaways = result.takeaways || [];
-        takeawaysCard.innerHTML = takeaways.length ? `<h2>What to notice</h2><ul>${takeaways.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : '';
+        takeawaysCard.replaceChildren();
+        if (takeaways.length) {
+            const heading = document.createElement('h2');
+            heading.textContent = 'What to notice';
+            const list = document.createElement('ul');
+            for (const [index, text] of takeaways.entries()) {
+                const item = list.appendChild(document.createElement('li'));
+                item.className = 'reply-markdown';
+                renderReply(item, buildMarkdown(text), reveal, 35 * (index + 1));
+            }
+            takeawaysCard.append(heading, list);
+        }
         const chart = chartFor(result);
         $('#plot-wrap').hidden = !chart;
         if (state.view === 'home' && chart) plot(chart);
@@ -1473,6 +2569,38 @@ document.addEventListener('DOMContentLoaded', () => {
         renderSessions();
     }
 
+    const workspaceTypes = {
+        md: ['Markdown', 'text'], txt: ['Plain text', 'text'], docx: ['Word document', 'text'],
+        csv: ['CSV', 'table'], tsv: ['TSV', 'table'], xlsx: ['Excel workbook', 'table'], parquet: ['Parquet', 'table'],
+        json: ['JSON', 'code'], yaml: ['YAML', 'code'], yml: ['YAML', 'code'], toml: ['TOML', 'code'],
+        py: ['Python', 'code'], rs: ['Rust', 'code'], sql: ['SQL', 'code'], log: ['Log', 'code'],
+        png: ['PNG image', 'image'], jpg: ['JPEG image', 'image'], jpeg: ['JPEG image', 'image'],
+        gif: ['GIF image', 'image'], webp: ['WebP image', 'image'], pdf: ['PDF', 'pdf'],
+    };
+    const workspaceIcons = {
+        folder: '<use href="#icon-workspace"/>',
+        table: '<use href="#icon-datasets"/>',
+        text: '<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>',
+        code: '<path d="M9 4H8a2 2 0 0 0-2 2v3a3 3 0 0 1-2 3 3 3 0 0 1 2 3v3a2 2 0 0 0 2 2h1m6-16h1a2 2 0 0 1 2 2v3a3 3 0 0 0 2 3 3 3 0 0 0-2 3v3a2 2 0 0 1-2 2h-1"/>',
+        image: '<rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m5 17 5-5 3 3 2-2 4 4"/>',
+        pdf: '<path d="M6 3h8l4 4v14H6zM14 3v5h4M8.5 16c1.5-1 2.5-3.5 2.5-5 0 2 2 3 4.5 3-2.5 0-5 1-7 2z"/>',
+    };
+
+    function workspaceFileType(file) {
+        const suffix = file.name?.match(/\.([^.]+)$/)?.[1];
+        const extension = String(file.extension || suffix || '').replace(/^\./, '').toLowerCase();
+        if (Object.hasOwn(workspaceTypes, extension)) {
+            const [label, kind] = workspaceTypes[extension];
+            return {extension, label, kind};
+        }
+        return {extension, label: 'File', kind: 'other'};
+    }
+
+    function workspaceFileIcon(file, extra = '') {
+        const kind = file.type === 'directory' ? 'folder' : workspaceFileType(file).kind;
+        return `<svg class="nav-icon workspace-file-icon ${extra}" data-icon-kind="${kind}" viewBox="0 0 24 24" aria-hidden="true">${workspaceIcons[kind] || workspaceIcons.text}</svg>`;
+    }
+
     function directoryIsOpen(path) {
         return state.openFolders.has(path);
     }
@@ -1487,12 +2615,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const disclosure = isDirectory
                 ? '<svg class="tree-disclosure nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>'
                 : '';
-            const icon = isDirectory ? '<use href="#icon-workspace"/>' :
-                '<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>';
+
             const itemState = isDirectory ? `aria-expanded="${isOpen}"` : node.path === state.activeFile ? 'aria-current="true"' : '';
             return `<div class="workspace-tree-node" style="${depthStyle}">
                 <button type="button" class="workspace-tree-item ${isDirectory ? 'workspace-tree-folder' : 'workspace-tree-file'}" role="treeitem" ${itemState} data-path="${esc(node.path)}" data-kind="${esc(node.type)}">
-                    ${disclosure}<svg class="tree-icon nav-icon" viewBox="0 0 24 24" aria-hidden="true">${icon}</svg><span class="workspace-tree-label">${esc(node.name)}</span>
+                    ${disclosure}${workspaceFileIcon(node, 'tree-icon')}<span class="workspace-tree-label">${esc(node.name)}</span>
                 </button>${isOpen ? `<div class="workspace-tree-children" role="group">${children ? renderWorkspaceTree(children, depth + 1) : '<p class="session-list-empty">Loading folder…</p>'}</div>` : ''}
             </div>`;
         }).join('');
@@ -1519,6 +2646,27 @@ document.addEventListener('DOMContentLoaded', () => {
         if (focused) sidebarTree.querySelector(`[data-path="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
     }
 
+    $('#workspace-tree-sidebar').addEventListener('keydown', event => {
+        const item = event.target.closest('[role="treeitem"]');
+        if (!item || !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        const items = [...$('#workspace-tree-sidebar').querySelectorAll('[role="treeitem"]')];
+        const position = items.indexOf(item);
+        if (position < 0) return;
+        event.preventDefault();
+        if (event.key === 'Home') items[0]?.focus();
+        if (event.key === 'End') items.at(-1)?.focus();
+        if (event.key === 'ArrowUp') items[position - 1]?.focus();
+        if (event.key === 'ArrowDown') items[position + 1]?.focus();
+        if (event.key === 'ArrowRight' && item.dataset.kind === 'directory') {
+            if (item.getAttribute('aria-expanded') === 'false') item.click();
+            else item.parentElement.querySelector('.workspace-tree-children [role="treeitem"]')?.focus();
+        }
+        if (event.key === 'ArrowLeft') {
+            if (item.getAttribute('aria-expanded') === 'true') item.click();
+            else item.parentElement.parentElement.closest('.workspace-tree-node')?.firstElementChild.focus();
+        }
+    });
+
     async function loadFolderDirectory(path) {
         if (loadingFolders.has(path) || !path.startsWith('folder')) return;
         const revision = folderRevision;
@@ -1538,13 +2686,144 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    let cipherMatcher;
+    function loadCipherMatcher() {
+        return cipherMatcher ??= import('./cipher-match.mjs?v=1').then(module => module.default).catch(error => {
+            cipherMatcher = null;
+            throw error;
+        });
+    }
+
+    const workspaceQuickQuery = $('#workspace-quick-query');
+    const workspaceQuickResults = $('#workspace-quick-results');
+    const workspaceQuickStatus = $('#workspace-quick-status');
+    const workspaceTree = $('#workspace-tree-sidebar');
+    const workspaceExplorerStorageKey = 'cipher-workspace-explorer';
+    let workspaceQuickRequest = 0;
+    let workspaceIndexOwner;
+    let workspaceIndexData;
+    let workspaceExplorerCollapsed = false;
+
+    try {
+        const savedExplorer = JSON.parse(localStorage.getItem(workspaceExplorerStorageKey));
+        workspaceExplorerCollapsed = savedExplorer?.collapsed === true;
+    } catch {}
+
+    function saveWorkspaceExplorerLayout() {
+        try {
+            localStorage.setItem(workspaceExplorerStorageKey, JSON.stringify({collapsed: workspaceExplorerCollapsed}));
+        } catch {}
+    }
+
+    function setWorkspaceExplorerCollapsed(collapsed) {
+        workspaceExplorerCollapsed = collapsed;
+        if (!workspaceExplorerToggle.hidden) {
+            workspaceExplorer.hidden = collapsed;
+            contextSidebar.hidden = collapsed;
+        }
+        workspaceExplorerToggle.setAttribute('aria-expanded', String(!collapsed));
+        const label = (collapsed ? 'Expand' : 'Collapse') + ' workspace explorer';
+        workspaceExplorerToggle.setAttribute('aria-label', label);
+        workspaceExplorerToggle.title = label;
+    }
+
+    setWorkspaceExplorerCollapsed(workspaceExplorerCollapsed);
+    workspaceExplorerToggle.addEventListener('click', () => {
+        setWorkspaceExplorerCollapsed(!workspaceExplorerCollapsed);
+        saveWorkspaceExplorerLayout();
+    });
+
+    function indexedWorkspaceFiles(nodes, files = new Map()) {
+        for (const node of nodes) {
+            if (node.type === 'directory') indexedWorkspaceFiles(node.children || folderChildren.get(node.path) || [], files);
+            else if (typeof node.path === 'string') files.set(node.path, node);
+        }
+        return files;
+    }
+
+    function workspaceIndex() {
+        if (!workspaceIndexData || workspaceIndexOwner !== state.workspace) {
+            workspaceIndexOwner = state.workspace;
+            const tree = state.workspace?.tree || [];
+            const metadata = api('GET', '/api/workspace/index').catch(() => api('GET', '/api/workspace/context'));
+            const entry = Promise.all([loadCipherMatcher(), metadata]).then(([Match, {files, limited}]) => {
+                const known = indexedWorkspaceFiles(tree);
+                for (const file of files || []) if (!known.has(file.path)) known.set(file.path, file);
+                const index = new Match([...known.values()], {
+                    keys: [{name: 'name', weight: 2}, 'path'], ignoreLocation: true, threshold: .42,
+                });
+                return {index, limited};
+            });
+            workspaceIndexData = entry;
+            entry.catch(() => { if (workspaceIndexData === entry) workspaceIndexData = null; });
+        }
+        return workspaceIndexData;
+    }
+
+    async function findWorkspaceFiles() {
+        const request = ++workspaceQuickRequest;
+        const query = workspaceQuickQuery.value.trim();
+        workspaceQuickResults.replaceChildren();
+        workspaceQuickResults.hidden = true;
+        workspaceQuickStatus.hidden = !query;
+        workspaceTree.hidden = Boolean(query);
+        if (!query) return;
+        workspaceQuickStatus.textContent = 'Searching indexed files…';
+        try {
+            const {index, limited} = await workspaceIndex();
+            if (request !== workspaceQuickRequest) return;
+            const matches = index.search(query, {limit: 24});
+            for (const {item: file} of matches) {
+                const row = document.createElement('li');
+                const button = document.createElement('button');
+                button.className = 'workspace-search-result';
+                button.type = 'button';
+                button.innerHTML = workspaceFileIcon(file);
+                const labels = document.createElement('span');
+                const name = document.createElement('strong');
+                name.textContent = file.name;
+                const directory = document.createElement('small');
+                directory.textContent = workspaceBreadcrumbs(file).map(part => part.label).join(' / ');
+                labels.append(name, directory);
+                button.append(labels);
+                button.onclick = async () => {
+                    await openWorkspaceFile(file.path);
+                    editorPanel.focus();
+                };
+                row.append(button);
+                workspaceQuickResults.append(row);
+            }
+            workspaceQuickResults.hidden = !matches.length;
+            workspaceQuickStatus.textContent = !matches.length ? 'No matching files.' : '';
+            if (limited) workspaceQuickStatus.textContent += (matches.length ? '' : ' ') + 'File index limit reached.';
+            workspaceQuickStatus.hidden = !workspaceQuickStatus.textContent;
+        } catch (_) {
+            if (request === workspaceQuickRequest) workspaceQuickStatus.textContent = 'File search is unavailable.';
+        }
+    }
+
+    workspaceQuickQuery.addEventListener('input', findWorkspaceFiles);
+    workspaceQuickQuery.addEventListener('keydown', event => {
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        workspaceQuickResults.querySelector('button')?.click();
+    });
+
+    const datasetSearch = $('#dataset-explorer-search');
+
     function renderDatasetSidebar() {
         const list = $('#dataset-sidebar-list');
         const workspace = state.workspace;
         if (!workspace) return;
+        const query = datasetSearch.value.trim().toLocaleLowerCase();
+        const active = workspace.folder_source || workspace.active_file;
+        const focused = list.contains(document.activeElement) ? document.activeElement.dataset.datasetPath : null;
+        let restoreFocus;
         list.replaceChildren();
-        function group(title, files, empty = '') {
-            if (!files.length && !empty) return;
+        function group(title, entries, empty = '') {
+            const files = query ? entries.filter(file => [file.name, file.path, file.directory].some(value =>
+                value?.toLocaleLowerCase().includes(query))) : entries;
+            if (!files.length && (!empty || (query && folderDatasets))) return;
             const section = document.createElement('section');
             section.className = 'dataset-file-group';
             const heading = document.createElement('h3');
@@ -1554,7 +2833,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.className = 'session-item dataset-file';
-                if (file.path === (workspace.folder_source || workspace.active_file)) button.setAttribute('aria-current', 'true');
+                button.dataset.datasetPath = file.path;
+                button.title = file.name;
+                if (file.path === active) button.setAttribute('aria-current', 'true');
+                if (file.path === focused) restoreFocus = button;
                 const name = document.createElement('span');
                 name.className = 'session-item-subject';
                 name.textContent = file.name;
@@ -1581,9 +2863,18 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         const managed = workspace.tree.find(node => node.path === '.');
         for (const entry of managed?.children || []) {
-            if (entry.path !== 'documents') group(entry.name, entry.children);
+            if (entry.path !== 'documents') group(entry.name, entry.children || []);
         }
+        if (!list.childElementCount) {
+            const empty = document.createElement('p');
+            empty.className = 'session-list-empty';
+            empty.textContent = query ? 'No matching datasets.' : 'No datasets in this workspace.';
+            list.append(empty);
+        }
+        restoreFocus?.focus({preventScroll: true});
     }
+
+    datasetSearch.addEventListener('input', renderDatasetSidebar);
 
     async function refreshFolderDatasets() {
         if (!state.workspace?.working_folder || folderDatasets || folderDatasetRequest !== null) return;
@@ -1604,45 +2895,426 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+function buildWorkspaceMarkdown(text) {
+    const article = document.createElement('article');
+    article.className = 'editor-markdown';
+    article.append(buildMarkdown(text));
+    return article;
+}
+
+function buildMarkdown(text) {
+    const content = document.createDocumentFragment();
+    const lines = String(text ?? '').replace(/^\uFEFF/, '').split(/\r\n|\n|\r/);
+    const heading = /^ {0,3}(#{1,6})[ \t]+(.+)$/;
+    const fence = /^ {0,3}(```+|~~~+)/;
+    const rule = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+    const listItem = /^ {0,3}([-+*]|\d{1,9}[.)])(?:[ \t]+|(?=\*\*|__))(.*)$/;
+
+    function appendInline(element, source) {
+        const pattern = /(!?)\[([^\]\n]*)\]\([^\s)]*(?:[ \t]+"[^"\n]*")?\)|(`+)([^\n]+?)\3(?!`)|(\*\*|__|~~)([^\n]+?)\5|(?<!\w)(\*|_)([^\n]+?)\7(?!\w)/g;
+        let previous = 0;
+        for (const match of source.matchAll(pattern)) {
+            element.append(source.slice(previous, match.index));
+            if (match[2] !== undefined) {
+                element.append(match[2] || match[0]);
+            } else {
+                const leaf = document.createElement(match[3] ? 'code' : match[5] === '~~' ? 'del' : match[5] ? 'strong' : 'em');
+                leaf.textContent = match[4] ?? match[6] ?? match[8];
+                element.append(leaf);
+            }
+            previous = match.index + match[0].length;
+        }
+        element.append(source.slice(previous));
+    }
+
+    function cells(line) {
+        return line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '')
+            .split(/(?<!\\)\|/).map(value => value.trim().replaceAll('\\|', '|'));
+    }
+
+    function tableHeader(index) {
+        if (!lines[index]?.includes('|') || !lines[index + 1]?.includes('|')) return null;
+        const headers = cells(lines[index]);
+        const separators = cells(lines[index + 1]);
+        if (headers.length !== separators.length || !separators.every(cell => /^:?-+:?$/.test(cell))) return null;
+        const alignments = separators.map(cell => cell.endsWith(':') ? (cell.startsWith(':') ? 'center' : 'right') : '');
+        return {headers, alignments};
+    }
+
+    function writeTable({headers, alignments}, index) {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'markdown-table';
+        const table = wrapper.appendChild(document.createElement('table'));
+        const headingRow = table.createTHead().insertRow();
+        for (const [index, header] of headers.entries()) {
+            const column = document.createElement('th');
+            column.scope = 'col';
+            column.style.textAlign = alignments[index];
+            appendInline(column, header);
+            headingRow.append(column);
+        }
+        const body = table.createTBody();
+        for (; lines[index]?.includes('|') && !startsBlock(index); index++) {
+            const values = cells(lines[index]);
+            const row = body.insertRow();
+            for (let column = 0; column < headers.length; column++) {
+                const cell = row.insertCell();
+                cell.style.textAlign = alignments[column];
+                appendInline(cell, values[column] ?? '');
+            }
+        }
+        content.append(wrapper);
+        return index;
+    }
+
+    function startsBlock(index) {
+        const line = lines[index];
+        return !line?.trim() || heading.test(line) || fence.test(line) || rule.test(line) ||
+            listItem.test(line) || Boolean(tableHeader(index));
+    }
+
+    for (let index = 0; index < lines.length;) {
+        const line = lines[index];
+        const headingMatch = line.match(heading);
+        const fenceMatch = line.match(fence);
+        const itemMatch = line.match(listItem);
+        if (!line.trim()) {
+            index++;
+        } else if (fenceMatch) {
+            const delimiter = fenceMatch[1];
+            const closer = new RegExp('^ {0,3}' + delimiter[0] + '{' + delimiter.length + ',}[ \\t]*$');
+            const source = [];
+            while (++index < lines.length && !closer.test(lines[index])) source.push(lines[index]);
+            if (index < lines.length) index++;
+            const block = content.appendChild(document.createElement('pre'));
+            const code = block.appendChild(document.createElement('code'));
+            code.textContent = source.join('\n');
+        } else if (headingMatch) {
+            const title = document.createElement('h' + headingMatch[1].length);
+            appendInline(title, headingMatch[2].replace(/[ \t]+#+[ \t]*$/, '').trim());
+            content.append(title);
+            index++;
+        } else if (rule.test(line)) {
+            content.append(document.createElement('hr'));
+            index++;
+        } else if (itemMatch) {
+            const ordered = /^\d/.test(itemMatch[1]);
+            const list = document.createElement(ordered ? 'ol' : 'ul');
+            if (ordered) list.start = Number.parseInt(itemMatch[1], 10);
+            let item = itemMatch;
+            while (item && /^\d/.test(item[1]) === ordered && !rule.test(lines[index])) {
+                const entry = list.appendChild(document.createElement('li'));
+                appendInline(entry, item[2]);
+                item = lines[++index]?.match(listItem);
+            }
+            content.append(list);
+        } else {
+            const table = tableHeader(index);
+            if (table) {
+                index = writeTable(table, index + 2);
+                continue;
+            }
+            const paragraph = [line.trim()];
+            while (!startsBlock(++index)) paragraph.push(lines[index].trim());
+            const block = document.createElement('p');
+            appendInline(block, paragraph.join(' '));
+            content.append(block);
+        }
+    }
+    return content;
+}
+
+    const workspaceExternalTypes = new Set([
+        'md', 'txt', 'csv', 'tsv', 'xlsx', 'parquet', 'json', 'yml', 'yaml', 'toml', 'sql', 'log',
+        'pdf', 'docx', 'png', 'jpg', 'jpeg', 'webp',
+    ]);
+    const workspacePreviewScroll = new Map();
+    let renderedWorkspacePath;
+
+    function workspaceBreadcrumbs(file) {
+        const groups = [
+            ['data/sample_datasets', 'Sample datasets'], ['data/raw', 'Uploads'], ['documents', 'Documents'],
+        ];
+        if (!file.path.startsWith('folder/')) {
+            const group = groups.find(([path]) => file.path.startsWith(path + '/'));
+            return group ? [{path: '.', label: 'Cipher'}, {path: group[0], label: group[1]}] : [{path: '.', label: 'Cipher'}];
+        }
+        const parts = file.path.split('/').slice(0, -1);
+        return parts.map((part, index) => ({
+            path: parts.slice(0, index + 1).join('/'),
+            label: index === 0 ? state.workspace?.working_folder || 'Open folder' : part,
+        }));
+    }
+
+    async function revealWorkspacePath(path, file = false) {
+        if (sidebarToggle.getAttribute('aria-expanded') !== 'true') toggleContextSidebar();
+        setWorkspaceExplorerCollapsed(false);
+        saveWorkspaceExplorerLayout();
+        workspaceQuickQuery.value = '';
+        findWorkspaceFiles();
+        const folders = path.startsWith('folder') ? path.split('/').slice(0, file ? -1 : undefined) : [];
+        if (folders.length) {
+            for (const [index] of folders.entries()) {
+                const folder = folders.slice(0, index + 1).join('/');
+                state.openFolders.add(folder);
+                if (!folderChildren.has(folder)) await loadFolderDirectory(folder);
+            }
+        } else {
+            state.openFolders.add('.');
+            if (path !== '.') {
+                const parent = file ? path.slice(0, path.lastIndexOf('/')) : path;
+                if (parent) state.openFolders.add(parent);
+            }
+        }
+        renderWorkspaceSidebar();
+        const item = workspaceTree.querySelector('[data-path="' + CSS.escape(path) + '"]');
+        if (item) {
+            item.focus({preventScroll: true});
+            item.scrollIntoView({block: 'nearest'});
+        } else workspaceQuickQuery.focus();
+    }
+
+    function workspaceFileButton(name, action, className = '') {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'button ' + className;
+        button.textContent = name;
+        button.addEventListener('click', action);
+        return button;
+    }
+
+    function workspaceTabularPreview(file, type) {
+        const preview = document.createElement('div');
+        preview.className = 'editor-tabular';
+        const content = file.content || '';
+        if (content.startsWith('[File too large to preview') ||
+            (type.extension !== 'csv' && type.extension !== 'tsv' && !content.includes('\n'))) {
+            preview.textContent = 'Open this dataset in Datasets to preview its rows.';
+            return preview;
+        }
+        // Limit inline rendering to a small sample. The full dataset is available from Datasets.
+        const maxCharacters = 260000;
+        const sample = content.slice(0, maxCharacters);
+        const parse = type.extension === 'tsv' ? CipherDelimited.tsvParseRows : CipherDelimited.csvParseRows;
+        const rows = parse(sample);
+        if (sample.length < content.length) rows.pop();
+        const headers = rows.shift();
+        if (!headers?.length) {
+            preview.textContent = 'No table data is available for preview.';
+            return preview;
+        }
+        const shownColumns = headers.slice(0, 60);
+        const shownRows = rows.slice(0, 100);
+        if (shownRows.length < rows.length || shownColumns.length < headers.length ||
+            sample.length < content.length || Number(file.lines_count) > shownRows.length + 1) {
+            const note = document.createElement('p');
+            note.className = 'editor-preview-note';
+            note.textContent = 'Previewing the first ' + shownRows.length + ' rows' +
+                (shownColumns.length < headers.length ? ' and ' + shownColumns.length + ' columns.' : '.');
+            preview.append(note);
+        }
+        const wrap = document.createElement('div');
+        wrap.className = 'editor-tabular-scroll';
+        wrap.tabIndex = 0;
+        wrap.setAttribute('role', 'region');
+        wrap.setAttribute('aria-label', 'Dataset preview');
+        const table = document.createElement('table');
+        const header = table.createTHead().insertRow();
+        for (const name of shownColumns) {
+            const cell = document.createElement('th');
+            cell.scope = 'col';
+            cell.textContent = name;
+            header.append(cell);
+        }
+        const body = table.createTBody();
+        for (const values of shownRows) {
+            const row = body.insertRow();
+            shownColumns.forEach((_, index) => { row.insertCell().textContent = values[index] ?? ''; });
+        }
+        wrap.append(table);
+        preview.append(wrap);
+        return preview;
+    }
+
+    function workspaceFilePreview(file, type, media) {
+        if (type.extension === 'md') return buildWorkspaceMarkdown(file.content || '');
+        if (file.is_tabular) return workspaceTabularPreview(file, type);
+        if (type.kind === 'image') {
+            const image = document.createElement('img');
+            image.className = 'editor-image';
+            image.alt = file.name;
+            image.src = media;
+            return image;
+        }
+        if (type.kind === 'pdf') {
+            const frame = document.createElement('iframe');
+            frame.className = 'editor-document';
+            frame.title = 'PDF preview of ' + file.name;
+            frame.src = media;
+            return frame;
+        }
+        const content = document.createElement('pre');
+        content.className = 'editor-file-content';
+        if (type.extension === 'docx') content.classList.add('editor-word-content');
+        if (type.kind === 'other') {
+            content.textContent = 'Preview unavailable for this file type.';
+        } else if (type.extension === 'json') {
+            try { content.textContent = JSON.stringify(JSON.parse(file.content), null, 2); }
+            catch (_) { content.textContent = file.content || ''; }
+        } else content.textContent = file.content || '';
+        return content;
+    }
+
+    function attachWorkspaceFile(file) {
+        if (!workspaceReady || workInProgress) return;
+        const kind = file.is_tabular ? 'dataset' : 'file';
+        const added = stageAttachments([{
+            key: kind + ':' + file.path, kind, path: file.path, name: file.name,
+            size: file.size, revision: folderRevision,
+        }]);
+        if (added) {
+            switchView('home');
+            promptInput.focus();
+        }
+    }
+
+    async function openWorkspaceFileExternally(file, control) {
+        control.disabled = true;
+        try {
+            const {ticket} = await api('POST', '/api/workspace/open-external', {path: file.path});
+            if (!await window.pywebview.api.open_workspace_external(ticket)) {
+                throw new Error('Windows could not open this file. Check its default app.');
+            }
+        } catch (error) {
+            showNotice(error.message);
+        } finally {
+            control.disabled = false;
+        }
+    }
+
+    function buildWorkspaceFileHeader(file, type, media) {
+        const header = document.createElement('div');
+        header.className = 'editor-file-header';
+        const crumbs = document.createElement('nav');
+        crumbs.className = 'editor-crumbs';
+        crumbs.setAttribute('aria-label', 'File path');
+        for (const part of workspaceBreadcrumbs(file)) {
+            const button = workspaceFileButton(part.label, () => revealWorkspacePath(part.path), 'editor-crumb');
+            button.setAttribute('aria-label', part.label);
+            crumbs.append(button);
+        }
+        const name = document.createElement('span');
+        name.setAttribute('aria-current', 'page');
+        name.textContent = file.name;
+        name.title = file.name;
+        crumbs.append(name);
+        header.append(crumbs);
+        const actions = document.createElement('div');
+        actions.className = 'editor-file-actions';
+        const attach = workspaceFileButton('Attach to chat', () => attachWorkspaceFile(file), 'primary');
+        const attachable = file.is_tabular || ['text', 'code'].includes(type.kind);
+        attach.disabled = !attachable;
+        if (!attachable) attach.title = 'This preview has no text available for chat.';
+        else if (!file.is_tabular && file.size > 10 * 1024 * 1024) {
+            attach.disabled = true;
+            attach.title = 'Text files attached to chat must be 10 MB or less.';
+        }
+        actions.append(attach);
+        if (workspaceExternalTypes.has(type.extension) && typeof window.pywebview?.api?.open_workspace_external === 'function') {
+            actions.append(workspaceFileButton('Open externally', event => openWorkspaceFileExternally(file, event.currentTarget)));
+        }
+        const menu = document.createElement('details');
+        menu.className = 'view-tools workspace-file-tools';
+        const summary = document.createElement('summary');
+        summary.setAttribute('aria-label', 'File actions');
+        summary.textContent = '···';
+        const choices = document.createElement('div');
+        choices.className = 'tool-popover';
+        choices.append(workspaceFileButton('Show in explorer', () => revealWorkspacePath(file.path, true)));
+        if (type.kind !== 'other') {
+            const download = document.createElement('a');
+            download.className = 'button';
+            download.href = media;
+            download.download = file.name;
+            download.textContent = 'Download file';
+            choices.append(download);
+        }
+        if (file.is_tabular) {
+            choices.append(workspaceFileButton('Use as active dataset', () => loadWorkspaceDataset(file.path)));
+        }
+        menu.append(summary, choices);
+        actions.append(menu);
+        header.append(actions);
+        return header;
+    }
+
+    function rememberWorkspacePreviewScroll() {
+        const preview = editorPanel.querySelector('.editor-preview');
+        if (preview && renderedWorkspacePath) {
+            workspacePreviewScroll.set(renderedWorkspacePath, [preview.scrollLeft, preview.scrollTop]);
+        }
+    }
+
     function renderEditor() {
+        rememberWorkspacePreviewScroll();
         const activeFile = state.openFiles.find(file => file.path === state.activeFile);
-        editorTabstrip.innerHTML = state.openFiles.map((file, index) => {
+        editorTabstrip.replaceChildren(...state.openFiles.map((file, index) => {
             const active = file.path === state.activeFile;
-            const tabId = `editor-tab-${index}`;
-            return `<div class="editor-tab ${active ? 'active' : ''}">
-                <button type="button" class="editor-tab-button" id="${tabId}" role="tab" aria-selected="${active}" aria-controls="editor-panel" tabindex="${active ? '0' : '-1'}" data-path="${esc(file.path)}">${esc(file.name || file.path)}</button>
-                <button type="button" class="editor-tab-close" aria-label="Close ${esc(file.name || file.path)}" data-path="${esc(file.path)}">×</button>
-            </div>`;
-        }).join('');
+            const label = file.name || file.path;
+            const tab = document.createElement('div');
+            tab.className = active ? 'editor-tab active' : 'editor-tab';
+            const open = document.createElement('button');
+            open.type = 'button';
+            open.className = 'editor-tab-button';
+            open.id = 'editor-tab-' + index;
+            open.dataset.path = file.path;
+            open.title = file.path;
+            open.setAttribute('role', 'tab');
+            open.setAttribute('aria-selected', String(active));
+            open.setAttribute('aria-controls', 'editor-panel');
+            open.tabIndex = active ? 0 : -1;
+            open.innerHTML = workspaceFileIcon(file);
+            const name = document.createElement('span');
+            name.textContent = label;
+            open.append(name);
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.className = 'editor-tab-close';
+            close.dataset.path = file.path;
+            close.setAttribute('aria-label', 'Close ' + label);
+            close.textContent = '×';
+            tab.append(open, close);
+            return tab;
+        }));
         editorTabstrip.hidden = !state.openFiles.length;
 
         if (!activeFile) {
+            renderedWorkspacePath = null;
             editorPanel.removeAttribute('aria-labelledby');
             editorPanel.innerHTML = '<div class="editor-empty-state"><p>Select a file to open it in a tab.</p></div>';
             return;
         }
-
         const tabIndex = state.openFiles.indexOf(activeFile);
-        const loadable = activeFile.is_tabular;
+        editorPanel.setAttribute('aria-labelledby', 'editor-tab-' + tabIndex);
+        const type = workspaceFileType(activeFile);
         const media = apiBase + '/api/workspace/document-content?path=' + encodeURIComponent(activeFile.path);
-        const preview = activeFile.media_type === 'application/pdf'
-            ? `<iframe class="editor-document" src="${esc(media)}" title="${esc(activeFile.name)}"></iframe>`
-            : activeFile.media_type?.startsWith('image/')
-                ? `<img class="editor-image" src="${esc(media)}" alt="${esc(activeFile.name)}">`
-                : `<pre class="editor-file-content">${esc(activeFile.content)}</pre>`;
-        editorPanel.setAttribute('aria-labelledby', `editor-tab-${tabIndex}`);
-        editorPanel.innerHTML = `
-            <div class="editor-file-view">
-                <div class="editor-file-header">
-                    <p>${esc(activeFile.path)}</p>
-                    <div class="editor-file-meta"><span>${esc(activeFile.extension || 'FILE')}</span><span>${esc(activeFile.size_formatted)}</span>${activeFile.lines_count ? `<span>${esc(activeFile.lines_count)} lines</span>` : ''}</div>
-                </div>
-                ${preview}
-                ${loadable ? '<div class="file-actions"><button type="button" class="file-action-button" id="load-workspace-file">USE AS ACTIVE DATASET</button></div>' : ''}
-            </div>`;
-        const loadButton = $('#load-workspace-file');
-        if (loadButton) loadButton.addEventListener('click', () => loadWorkspaceDataset(activeFile.path));
-
+        const header = buildWorkspaceFileHeader(activeFile, type, media);
+        const preview = document.createElement('div');
+        preview.className = 'editor-preview';
+        preview.toggleAttribute('data-pdf', type.kind === 'pdf');
+        preview.append(workspaceFilePreview(activeFile, type, media));
+        const footer = document.createElement('footer');
+        footer.className = 'editor-file-meta';
+        const metadata = document.createElement('span');
+        const utf8 = type.extension !== 'docx' && ['text', 'code'].includes(type.kind);
+        metadata.textContent = [type.label, utf8 ? 'UTF-8' : '', activeFile.size_formatted].filter(Boolean).join(' · ');
+        const origin = document.createElement('span');
+        origin.textContent = 'Local file';
+        footer.append(metadata, origin);
+        editorPanel.replaceChildren(header, preview, footer);
+        renderedWorkspacePath = activeFile.path;
+        const scroll = workspacePreviewScroll.get(activeFile.path);
+        if (scroll) preview.scrollTo({left: scroll[0], top: scroll[1]});
     }
 
     function activateWorkspaceFile(path) {
@@ -1661,7 +3333,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (wasActive) state.activeFile = state.openFiles[Math.min(closingIndex, state.openFiles.length - 1)]?.path || null;
         renderWorkspaceSidebar();
         renderEditor();
-        (editorTabstrip.querySelector('[aria-selected="true"]') || $('#add-workspace-document')).focus();
+        workspacePreviewScroll.delete(path);
+        const focus = editorTabstrip.querySelector('[aria-selected="true"]') ||
+            (workspaceExplorerToggle.hidden ? editorPanel : workspaceExplorerToggle);
+        focus.focus();
     }
 
     async function openWorkspaceFile(path) {
@@ -1677,6 +3352,7 @@ document.addEventListener('DOMContentLoaded', () => {
         showLoading();
         state.activeFile = path;
         renderWorkspaceSidebar();
+        rememberWorkspacePreviewScroll();
         editorPanel.innerHTML = `<div class="editor-empty-state"><h2>Opening file</h2><p>${esc(path)}</p></div>`;
         try {
             const file = await api('GET', `/api/workspace/file?path=${encodeURIComponent(path)}`);
@@ -1720,10 +3396,6 @@ document.addEventListener('DOMContentLoaded', () => {
     async function refreshStatus() {
         const previousRecovery = state.status?.recovery_message;
         state.status = await api('GET', '/api/status?compact=true');
-        const score = state.status.quality_score;
-        const status = state.status.validation_status || 'unvalidated';
-        const scope = state.status.table_name ? state.status.table_name + ' · ' : '';
-        setStatus(scope + (score == null ? status : status + ' · ' + score + '% complete'));
         if (state.status.recovery_message !== previousRecovery) showNotice(state.status.recovery_message);
         if (state.view === 'datasets') openData();
         if (state.view === 'pipelines') loadPipeline();
@@ -1776,8 +3448,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 <button id="flow-new">+ New</button><button id="flow-classic">Data checks</button>
                 <button id="flow-save">Save</button><button id="flow-run">${icon('play')} Run pipeline</button>
             </header>
-            <div class="flow-stage" tabindex="0" aria-label="Pipeline canvas">
+            <div class="flow-stage" tabindex="0" aria-label="Pipeline canvas" aria-describedby="flow-shortcut-help">
+                <span id="flow-shortcut-help" class="sr-only">Arrow keys move a node. Shift moves farther. Enter configures it. Insert adds a step. Delete removes a step. Ctrl+D duplicates a step. Ctrl+Z and Ctrl+Y undo and redo. F fits the canvas.</span>
                 <div class="flow-world"></div>
+                <div class="flow-drop-preview" aria-hidden="true" hidden></div>
+                <svg class="flow-overview" aria-label="Canvas map. Use arrow keys to pan." role="group" tabindex="0" hidden>
+                    <g class="flow-overview-nodes"></g><rect class="flow-overview-viewport" vector-effect="non-scaling-stroke"></rect>
+                </svg>
                 <div class="flow-tools">
                     <button data-cmd="undo" aria-label="Undo">${icon('undo')}</button>
                     <button data-cmd="redo" aria-label="Redo">${icon('redo')}</button>
@@ -1785,9 +3462,19 @@ document.addEventListener('DOMContentLoaded', () => {
                     <button data-cmd="reset" aria-label="Reset zoom">100%</button>
                     <button data-cmd="in" aria-label="Zoom in">+</button>
                     <button data-cmd="fit" aria-label="Fit pipeline">${icon('fit')}</button>
+                    <button data-cmd="map" aria-label="Canvas map" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="6" height="5" rx="1"/></svg></button>
                     <button data-cmd="arrange" aria-label="Arrange steps">${icon('arrange')}</button>
                 </div>
                 <div class="flow-message" role="status"></div>
+                <div class="flow-node-menu" popover="auto" role="group" aria-label="Node actions">
+                    <button type="button" data-node-action="configure">Configure</button>
+                    <button type="button" data-node-action="insert" aria-keyshortcuts="Insert">Add after <kbd>Ins</kbd></button>
+                    <button type="button" data-node-action="duplicate" aria-keyshortcuts="Control+D Meta+D">Duplicate <kbd>Ctrl+D</kbd></button>
+                    <button type="button" data-node-action="earlier">Move earlier</button>
+                    <button type="button" data-node-action="later">Move later</button>
+                    <button type="button" data-node-action="preview">Run to here</button>
+                    <button type="button" data-node-action="remove" aria-keyshortcuts="Delete">Remove <kbd>Del</kbd></button>
+                </div>
             </div>
             <aside aria-label="Pipeline tools">
                 <div class="flow-tabs"><button id="flow-library">Tools</button><button id="flow-settings">Configure</button></div>
@@ -1798,6 +3485,10 @@ document.addEventListener('DOMContentLoaded', () => {
             <dialog aria-label="Pipeline output"><button id="flow-close">Close</button><div class="flow-result"></div></dialog>`;
         const find = s => root.querySelector(s);
         const stage = find('.flow-stage'), world = find('.flow-world'), fields = find('.flow-fields');
+        const nodeMenu = find('.flow-node-menu'), toolSearch = find('.flow-palette input');
+        const toolList = find('.flow-list'), dropPreview = find('.flow-drop-preview');
+        const overview = find('.flow-overview'), overviewNodes = find('.flow-overview-nodes');
+        const overviewViewport = find('.flow-overview-viewport');
         const title = find('#flow-title'), open = find('#flow-open'), message = find('.flow-message');
         const endpoint = '/api/studio/projects';
         const tools = Object.assign(Object.create(null), {
@@ -1827,6 +3518,11 @@ document.addEventListener('DOMContentLoaded', () => {
         const glyph = op => icon(Object.hasOwn(paths,op) ? op : terminal(op) ? 'profile' : 'transform');
         const label = op => tools[op]?.[0] || op;
         let tables = [], doc, selected = 0, offset = [0,0], scale = 1, drag, saved = '', busy = false;
+        let gridPointer, gridGlowFrame = 0, toolDrag;
+        let cards = [], addButtons = [], wires = [], linkPreview;
+        const defaultZoom = () => (workspaceSettings.canvas_zoom || 100) / 100;
+        const snapPosition = position => workspaceSettings.canvas_snap
+            ? position.map(value => Math.round(value / 20) * 20) : position;
         root.inert = true;
         const past = [], future = [];
         const snapshot = () => JSON.stringify(doc);
@@ -1846,16 +3542,65 @@ document.addEventListener('DOMContentLoaded', () => {
         function arrange() {
             doc.layout = Array.from({length:doc.actions.length+1}, (_,i)=>[i*244,0]);
         }
+        const nodeWidth = 168;
+        const nodeHeight = 76;
+        const nodeMidY = nodeHeight / 2;
+        root.style.setProperty('--flow-node-width', `${nodeWidth}px`);
+        root.style.setProperty('--flow-node-height', `${nodeHeight}px`);
+        const nodeRects = () => doc.layout.map(([x, y]) => ({ x, y, width: nodeWidth, height: nodeHeight }));
+
+        // Rectangle union and inverse viewport coordinates adapted from xyflow, MIT.
+        function unionCanvasRects(a, b) {
+            const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+            return {
+                x, y,
+                width: Math.max(a.x + a.width, b.x + b.width) - x,
+                height: Math.max(a.y + a.height, b.y + b.height) - y,
+            };
+        }
+        function worldPoint(x, y) {
+            return { x: (x - offset[0]) / scale, y: (y - offset[1]) / scale };
+        }
+        function setMapRect(element, rect) {
+            for (const key of ['x', 'y', 'width', 'height']) element.setAttribute(key, rect[key]);
+        }
+        function updateCanvasMap() {
+            if (overview.hasAttribute('hidden') || !doc || !stage.clientWidth || !stage.clientHeight) return;
+            const viewport = { ...worldPoint(0, 0), width: stage.clientWidth / scale, height: stage.clientHeight / scale };
+            const bounds = nodeRects().reduce(unionCanvasRects, viewport);
+            const padding = Math.max(bounds.width, bounds.height) * .06;
+            overview.setAttribute('viewBox', [bounds.x - padding, bounds.y - padding,
+                bounds.width + padding * 2, bounds.height + padding * 2].join(' '));
+            setMapRect(overviewViewport, viewport);
+        }
+        function drawCanvasMapNodes() {
+            if (overview.hasAttribute('hidden')) return;
+            overviewNodes.replaceChildren(...nodeRects().map((rect, index) => {
+                const node = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+                setMapRect(node, rect);
+                node.setAttribute('rx', '14');
+                node.classList.toggle('is-selected', index === selected);
+                return node;
+            }));
+            updateCanvasMap();
+        }
         function transform() {
             world.style.transform = 'translate('+offset[0]+'px,'+offset[1]+'px) scale('+scale+')';
-            stage.style.backgroundPosition = offset.map(n=>n+'px').join(' ');
-            stage.style.backgroundSize = 22*scale+'px '+22*scale+'px';
+            // Crossfade to every other grid line before the current dots get too dense.
+            const detail = 22 * scale * 2 ** Math.floor(-Math.log2(scale));
+            const coarse = detail * 2;
+            const fade = Math.max(0, Math.min(1, (20 - detail) / 7));
+            const blend = fade * fade * (3 - 2 * fade);
+            const position = spacing => offset.map(value => `${value % spacing - 1.5}px`).join(' ');
+            stage.style.backgroundPosition = `${position(detail)}, ${position(coarse)}`;
+            stage.style.backgroundSize = `${detail}px ${detail}px, ${coarse}px ${coarse}px`;
+            stage.style.setProperty('--flow-grid-fine', `${(1 - blend) * 100}%`);
+            stage.style.setProperty('--flow-grid-coarse', `${blend * 100}%`);
             find('[data-cmd=reset]').textContent = Math.round(scale*100)+'%';
+            updateCanvasMap();
         }
         function fit() {
-            const xs = doc.layout.map(p=>p[0]), ys = doc.layout.map(p=>p[1]);
-            const left = Math.min(...xs), top = Math.min(...ys);
-            const width = Math.max(...xs)-left+190, height = Math.max(...ys)-top+88;
+            const { x: left, y: top, width, height } = nodeRects().reduce(unionCanvasRects);
             scale = Math.max(.08,Math.min(1,(stage.clientWidth-64)/width,(stage.clientHeight-96)/height));
             offset = [(stage.clientWidth-width*scale)/2-left*scale,(stage.clientHeight-height*scale)/2-top*scale-12];
             transform();
@@ -1866,30 +3611,80 @@ document.addEventListener('DOMContentLoaded', () => {
             scale = next;
             transform();
         }
-        function draw() {
-            const nodes = [{op:'source'},...doc.actions];
-            const markup = [], wires = [];
-            nodes.forEach((a,i)=>{
-                const [x,y] = doc.layout[i];
-                const hint = i ? [a.column,a.other,a.name,a.table,a.x,a.y,a.value,a.uri,a.query,a.columns?.join?.(', ')].filter(v=>v!=null && v!=='').join(' · ') : doc.table;
-                markup.push('<button class="flow-node" data-index="'+i+'" aria-pressed="'+(selected===i)+'" style="left:'+x+'px;top:'+y+'px">'+
-                    '<span>'+glyph(a.op)+(i ? String(i).padStart(2,'0')+' / '+(tools[a.op]?.[1] || 'Studio') : 'Input')+'</span>'+
-                    '<b>'+esc(i ? label(a.op) : 'Dataset')+'</b><small>'+esc(hint || (i ? tools[a.op]?.[2].length ? 'Configure step' : 'All columns' : 'Choose table'))+'</small></button>');
-                const end = doc.layout[i+1];
-                if (end) {
-                    const dx = Math.max(50,Math.abs(end[0]-x-190)*.45);
-                    wires.push('<path d="M'+(x+190)+' '+(y+44)+' C'+(x+190+dx)+' '+(y+44)+' '+(end[0]-dx)+' '+(end[1]+44)+' '+end[0]+' '+(end[1]+44)+'"/>');
-                }
-                if (!terminal(a.op)) {
-                    const px = end ? (x+190+end[0])/2 : x+220;
-                    const py = end ? (y+end[1])/2+44 : y+44;
-                    markup.push('<button class="flow-add" aria-label="Insert after step '+i+'" data-after="'+i+'" style="left:'+px+'px;top:'+py+'px">+</button>');
-                }
-            });
-            world.innerHTML = '<svg class="flow-wires" aria-hidden="true">'+wires.join('')+'</svg>'+markup.join('');
+        function positionNode(index) {
+            const [x, y] = doc.layout[index];
+            cards[index].style.left = `${x}px`;
+            cards[index].style.top = `${y}px`;
+            const addButton = addButtons[index];
+            if (addButton) {
+                addButton.style.left = `${x + nodeWidth}px`;
+                addButton.style.top = `${y + nodeMidY}px`;
+            }
+        }
+        function wirePath(right, centerY, targetX, targetY) {
+            const bend = Math.max(50, Math.abs(targetX - right) * .45);
+            return `M${right} ${centerY} C${right + bend} ${centerY} ${targetX - bend} ${targetY} ${targetX} ${targetY}`;
+        }
+        function positionWire(index) {
+            const wire = wires[index];
+            if (!wire) return;
+            const [x, y] = doc.layout[index];
+            const [nextX, nextY] = doc.layout[index + 1];
+            wire.setAttribute('d', wirePath(x + nodeWidth, y + nodeMidY, nextX, nextY + nodeMidY));
+        }
+        function moveNode(index, position) {
+            doc.layout[index] = position;
+            positionNode(index);
+            positionWire(index - 1);
+            positionWire(index);
+            drawCanvasMapNodes();
+        }
+        function updateHistoryControls() {
             find('[data-cmd=undo]').disabled = !past.length;
             find('[data-cmd=redo]').disabled = !future.length;
             find('#flow-save').textContent = snapshot() === saved && doc.id ? 'Saved' : 'Save';
+        }
+        function draw() {
+            const hadCanvasFocus = world.contains(document.activeElement);
+            const nodes = [{op: 'source'}, ...doc.actions];
+            const markup = nodes.map((action, index) => {
+                const name = index ? label(action.op) : 'Dataset';
+                const caption = index ? String(index).padStart(2, '0') + ' / ' + (tools[action.op]?.[1] || 'Studio') : 'Input';
+                const hint = index ? [action.column, action.other, action.name, action.table, action.x, action.y,
+                    action.value, action.uri, action.query, action.columns?.join?.(', ')].filter(value => value != null && value !== '').join(' · ') : doc.table;
+                const description = hint || (index ? tools[action.op]?.[2].length ? 'Configure step' : 'All columns' : 'Choose table');
+                const canAdd = !terminal(action.op);
+                return `<button type="button" class="flow-node" data-index="${index}" ${canAdd ? 'data-addable' : ''} aria-pressed="${selected === index}">
+                    <span>${glyph(action.op)}${caption}</span><b>${esc(name)}</b><small>${esc(description)}</small></button>
+                    ${canAdd ? `<button type="button" class="flow-add" aria-label="Insert after step ${index}" title="Click to add after ${esc(name)}. Drag to another node to connect." data-after="${index}">+</button>` : ''}`;
+            });
+            world.innerHTML = `<svg class="flow-wires" aria-hidden="true">${'<path/>'.repeat(nodes.length - 1)}
+                <path class="flow-link-preview" hidden/></svg>${markup.join('')}`;
+            cards = [...world.querySelectorAll('.flow-node')];
+            wires = [...world.querySelectorAll('.flow-wires path:not(.flow-link-preview)')];
+            linkPreview = world.querySelector('.flow-link-preview');
+            addButtons = [];
+            for (const button of world.querySelectorAll('.flow-add')) addButtons[button.dataset.after] = button;
+            doc.layout.forEach((_, index) => {
+                positionNode(index);
+                positionWire(index);
+            });
+            drawCanvasMapNodes();
+            updateHistoryControls();
+            if (hadCanvasFocus) cards[selected].focus({preventScroll: true});
+        }
+        function selectNode(index) {
+            if (index === selected) return;
+            cards[selected]?.setAttribute('aria-pressed', 'false');
+            selected = index;
+            cards[index].setAttribute('aria-pressed', 'true');
+            drawCanvasMapNodes();
+        }
+        function openInsertion(index) {
+            if (!addButtons[index]) return;
+            selectNode(index);
+            library(true);
+            toolSearch.focus({preventScroll: true});
         }
         function library(show) {
             fields.hidden = show;
@@ -1898,16 +3693,16 @@ document.addEventListener('DOMContentLoaded', () => {
             find('#flow-settings').setAttribute('aria-pressed',!show);
         }
         function palette() {
-            const search = find('input[type=search]').value.trim().toLowerCase();
+            const search = toolSearch.value.trim().toLowerCase();
             let html = '', group;
             for (const [op,[name,section]] of Object.entries(tools)) {
                 if (!(name+' '+section+' '+op).toLowerCase().includes(search)) continue;
                 if (group !== section) html += '<h3>'+(group=section)+'</h3>';
-                html += '<button draggable="true" data-tool-op="'+op+'">'+glyph(op)+name+'<span>+</span></button>';
+                html += '<button type="button" data-tool-op="'+op+'">'+glyph(op)+name+'<span>+</span></button>';
             }
-            find('.flow-list').innerHTML = html || 'No matching tools';
+            toolList.innerHTML = html || 'No matching tools';
         }
-        function add(op,position) {
+        function add(op, position, template) {
             if (!Object.hasOwn(tools,op)) return;
             if (doc.actions.length>=24) return showNotice('A pipeline can contain up to 24 steps.');
             const last = doc.actions.length, output = terminal(doc.actions.at(-1)?.op);
@@ -1916,9 +3711,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const index = terminal(op) ? last : Math.min(selected,last-Number(output));
             const [x,y] = doc.layout[index];
             if (!position) for (const p of doc.layout.slice(index+1)) p[0]+=244;
-            doc.layout.splice(index+1,0,position || [x+244,y]);
-            const action = {op};
-            for (const key of tools[op][2]) action[key] = {strategy:'mean',descending:false,kind:'inner',columns:[],query:'SELECT * FROM active_table'}[key] ?? '';
+            doc.layout.splice(index+1,0,snapPosition(position || [x+244,y]));
+            const action = template ? structuredClone(template) : {op};
+            if (!template) {
+                for (const key of tools[op][2]) action[key] = {strategy:'mean',descending:false,kind:'inner',columns:[],query:'SELECT * FROM active_table'}[key] ?? '';
+            }
             doc.actions.splice(index,0,action);
             selected = index+1;
             draw(); inspect();
@@ -1964,26 +3761,82 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             if (!selected) return;
             const controls = document.createElement('div');
-            controls.innerHTML = '<button data-move="-1">Earlier</button><button data-move="1">Later</button><button data-remove>Remove</button><button id="flow-preview">Run to here</button>';
+            controls.className = 'flow-node-controls';
+            controls.innerHTML = `<button type="button" data-node-action="insert">Add after</button>
+                <button type="button" data-node-action="duplicate">Duplicate</button>
+                <button type="button" data-node-action="earlier">Earlier</button>
+                <button type="button" data-node-action="later">Later</button>
+                <button type="button" data-node-action="preview">Run to here</button>
+                <button type="button" data-node-action="remove">Remove</button>`;
             fields.append(controls);
-            for (const button of controls.querySelectorAll('[data-move]')) {
-                const target = selected-1+Number(button.dataset.move);
-                button.disabled = !doc.actions[target] || terminal(action.op) || terminal(doc.actions[target]?.op);
-                button.onclick = ()=>{
-                    checkpoint();
-                    doc.actions[selected-1] = doc.actions[target];
-                    doc.actions[target] = action;
-                    selected = target+1;
-                    draw(); inspect();
-                };
-            }
-            find('[data-remove]').onclick = ()=>{
-                checkpoint();
-                doc.actions.splice(selected-1,1);
-                doc.layout.splice(selected--,1);
-                draw(); library(true);
+            updateNodeActions(controls);
+        }
+        function canReorder(direction) {
+            const step = doc.actions[selected - 1];
+            const other = doc.actions[selected - 1 + direction];
+            return Boolean(step && other && !terminal(step.op) && !terminal(other.op));
+        }
+        function reorderNode(direction) {
+            if (!canReorder(direction)) return;
+            const index = selected - 1;
+            const target = index + direction;
+            checkpoint();
+            [doc.actions[index], doc.actions[target]] = [doc.actions[target], doc.actions[index]];
+            selected = target + 1;
+            draw(); inspect();
+        }
+        function duplicateNode() {
+            const action = doc.actions[selected - 1];
+            if (action && !terminal(action.op)) add(action.op, undefined, action);
+        }
+        function removeNode() {
+            if (!selected) return;
+            checkpoint();
+            doc.actions.splice(selected - 1, 1);
+            doc.layout.splice(selected, 1);
+            selected -= 1;
+            draw(); inspect();
+        }
+        function updateNodeActions(container) {
+            const step = doc.actions[selected - 1];
+            const atLimit = doc.actions.length >= 24;
+            const unavailable = {
+                insert: !addButtons[selected] || atLimit,
+                duplicate: !step || terminal(step.op) || atLimit,
+                earlier: !canReorder(-1),
+                later: !canReorder(1),
+                preview: !step,
+                remove: !step,
             };
-            find('#flow-preview').onclick = ()=>execute(false,selected);
+            for (const button of container.querySelectorAll('[data-node-action]')) {
+                button.disabled = Boolean(unavailable[button.dataset.nodeAction]);
+            }
+        }
+        const nodeActions = {
+            configure: inspect,
+            insert: () => openInsertion(selected),
+            duplicate: duplicateNode,
+            earlier: () => reorderNode(-1),
+            later: () => reorderNode(1),
+            preview: () => execute(false, selected),
+            remove: removeNode,
+        };
+        function runNodeAction(event) {
+            const button = event.target.closest('[data-node-action]');
+            if (!button || button.disabled) return;
+            if (event.currentTarget === nodeMenu) nodeMenu.hidePopover();
+            cards[selected].focus({preventScroll: true});
+            nodeActions[button.dataset.nodeAction]();
+        }
+        function showNodeMenu(index, x, y) {
+            if (nodeMenu.matches(':popover-open')) nodeMenu.hidePopover();
+            selectNode(index);
+            cards[index].focus({preventScroll: true});
+            updateNodeActions(nodeMenu);
+            nodeMenu.showPopover();
+            nodeMenu.style.left = `${Math.max(8, Math.min(x, innerWidth - nodeMenu.offsetWidth - 8))}px`;
+            nodeMenu.style.top = `${Math.max(8, Math.min(y, innerHeight - nodeMenu.offsetHeight - 8))}px`;
+            nodeMenu.querySelector('button:not(:disabled)').focus({preventScroll: true});
         }
         function start(project,table) {
             const revision = project?.revisions[project.cursor];
@@ -1996,9 +3849,10 @@ document.addEventListener('DOMContentLoaded', () => {
             past.length = future.length = 0;
             title.value = doc.name;
             open.value = doc.id;
-            find('input[type=search]').value=''; palette();
-            message.textContent = 'Drag to pan · Scroll to zoom · Add tools from the right';
+            toolSearch.value = ''; palette();
+            message.textContent = 'Drag nodes to move · Drag canvas to pan · Right-click a node for actions';
             library(true); draw(); fit();
+            if (defaultZoom() !== 1) zoom(defaultZoom());
         }
         async function refresh() {
             const {projects} = await api('GET',endpoint);
@@ -2032,7 +3886,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     message.textContent = 'Saved revision '+(project.cursor+1);
                 } else {
                     message.textContent = 'Running pipeline…';
-                    const result = await runWorkspaceJob('/api/jobs/studio-project',{action:'run',table:doc.table,actions});
+                    const result = await runWorkspaceJob('/api/jobs/studio-project',{action:'run',table:doc.table,actions,name:doc.name});
                     message.textContent = count+' steps completed';
                     const out = find('.flow-result');
                     out.replaceChildren();
@@ -2044,9 +3898,14 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         }
         function changeProject(id) {
-            open.value = doc.id;
-            if (snapshot()!==saved && !window.confirm('Discard unsaved pipeline changes?')) return;
-            guard(async()=>start(id ? await api('POST',endpoint,{action:'open',id}) : null,doc.table));
+            open.value = doc?.id || '';
+            if (doc && snapshot()!==saved && !window.confirm('Discard unsaved pipeline changes?')) return;
+            return guard(async () => {
+                const project = id ? await api('POST', endpoint, {action: 'open', id}) : null;
+                classic.hidden = true;
+                root.hidden = false;
+                start(project, doc?.table);
+            });
         }
         open.onchange = ()=>changeProject(open.value);
         title.oninput = ()=>{doc.name=title.value; draw();};
@@ -2059,68 +3918,341 @@ document.addEventListener('DOMContentLoaded', () => {
         back.onclick = ()=>{ classic.hidden=true; root.hidden=false; };
         find('#flow-library').onclick = ()=>library(true);
         find('#flow-settings').onclick = inspect;
-        find('input[type=search]').oninput = palette;
-        find('.flow-list').onclick = e=>add(e.target.closest('[data-tool-op]')?.dataset.toolOp);
-        find('.flow-list').ondragstart = e=>e.dataTransfer.setData('application/x-cipher-step',e.target.dataset.toolOp);
-        stage.ondragover = e=>e.preventDefault();
-        stage.ondrop = e=>{
-            e.preventDefault();
-            const rect=stage.getBoundingClientRect();
-            add(e.dataTransfer.getData('application/x-cipher-step'),[(e.clientX-rect.left-offset[0])/scale-95,(e.clientY-rect.top-offset[1])/scale-44]);
+        toolSearch.oninput = palette;
+        fields.onclick = runNodeAction;
+        nodeMenu.onclick = runNodeAction;
+        function addTool(op, position) {
+            add(op, position);
+            cards[selected].focus({preventScroll: true});
+        }
+        function canvasDrop(x, y) {
+            const target = document.elementFromPoint(x, y);
+            if (!target || !stage.contains(target) || target.closest('.flow-tools, .flow-overview, .flow-node-menu')) return null;
+            return target;
+        }
+        function dropIndex(target) {
+            const node = target.closest('[data-index], [data-after]');
+            return node ? Number(node.dataset.index ?? node.dataset.after) : null;
+        }
+        function highlightDropTarget(gesture, card) {
+            if (gesture.hoverCard === card) return;
+            gesture.hoverCard?.removeAttribute('data-drop-target');
+            card?.setAttribute('data-drop-target', '');
+            gesture.hoverCard = card;
+        }
+        function connectionTarget(source, event) {
+            const target = canvasDrop(event.clientX, event.clientY);
+            const index = target && dropIndex(target);
+            if (!index || index === source) return null;
+            const action = doc.actions[index - 1];
+            return action && (!terminal(action.op) || index === source + 1) ? index : null;
+        }
+        function previewConnection(gesture, event) {
+            const target = connectionTarget(gesture.index, event);
+            highlightDropTarget(gesture, target === null ? null : cards[target]);
+            const rect = stage.getBoundingClientRect();
+            const point = target === null ? worldPoint(event.clientX - rect.left, event.clientY - rect.top) :
+                {x: doc.layout[target][0], y: doc.layout[target][1] + nodeMidY};
+            const [x, y] = doc.layout[gesture.index];
+            linkPreview.setAttribute('d', wirePath(x + nodeWidth, y + nodeMidY, point.x, point.y));
+            linkPreview.removeAttribute('hidden');
+        }
+        function finishConnection(gesture, event) {
+            linkPreview.setAttribute('hidden', '');
+            highlightDropTarget(gesture, null);
+            if (event.type !== 'pointerup') return;
+            const source = gesture.index;
+            if (!gesture.moved) {
+                openInsertion(source);
+                return;
+            }
+            const target = connectionTarget(source, event);
+            if (target === null) {
+                cards[source].focus({preventScroll: true});
+                return;
+            }
+            if (target !== source + 1) {
+                checkpoint();
+                const [action] = doc.actions.splice(target - 1, 1);
+                const [position] = doc.layout.splice(target, 1);
+                const index = target > source ? source + 1 : source;
+                doc.actions.splice(index - 1, 0, action);
+                doc.layout.splice(index, 0, position);
+                selected = index;
+                draw();
+            } else {
+                selectNode(target);
+            }
+            if (!fields.hidden) inspect();
+            cards[selected].focus({preventScroll: true});
+            message.textContent = `Connected to ${label(doc.actions[selected - 1].op)}`;
+        }
+        toolList.onclick = event => {
+            const tool = event.target.closest('[data-tool-op]');
+            if (!event.detail && tool) addTool(tool.dataset.toolOp);
         };
+        toolList.onpointerdown = event => {
+            const tool = event.target.closest('[data-tool-op]');
+            if (!tool || event.button !== 0 || toolDrag || drag) return;
+            toolDrag = {pointerId: event.pointerId, op: tool.dataset.toolOp, x: event.clientX, y: event.clientY,
+                moved: false, hoverCard: null};
+            dropPreview.textContent = label(toolDrag.op);
+            toolList.setPointerCapture(event.pointerId);
+        };
+        toolList.onpointermove = event => {
+            if (toolDrag?.pointerId !== event.pointerId) return;
+            if (!toolDrag.moved && Math.hypot(event.clientX - toolDrag.x, event.clientY - toolDrag.y) < 5) return;
+            toolDrag.moved = true;
+            const target = canvasDrop(event.clientX, event.clientY);
+            const card = target && cards[dropIndex(target)];
+            highlightDropTarget(toolDrag, card);
+            dropPreview.hidden = !target || Boolean(card);
+            if (!dropPreview.hidden) {
+                const rect = stage.getBoundingClientRect();
+                dropPreview.style.width = `${nodeWidth * scale}px`;
+                dropPreview.style.height = `${nodeHeight * scale}px`;
+                dropPreview.style.left = `${event.clientX - rect.left}px`;
+                dropPreview.style.top = `${event.clientY - rect.top}px`;
+            }
+        };
+        function finishToolDrag(event) {
+            if (toolDrag?.pointerId !== event.pointerId) return;
+            const {op, moved} = toolDrag;
+            highlightDropTarget(toolDrag, null);
+            dropPreview.hidden = true;
+            toolDrag = null;
+            if (event.type !== 'pointerup') return;
+            if (!moved) {
+                const tool = document.elementFromPoint(event.clientX, event.clientY)?.closest('[data-tool-op]');
+                if (tool?.dataset.toolOp === op) addTool(op);
+                return;
+            }
+            const target = canvasDrop(event.clientX, event.clientY);
+            if (!target) return;
+            const index = dropIndex(target);
+            if (index !== null) {
+                selectNode(index);
+                addTool(op);
+                return;
+            }
+            const rect = stage.getBoundingClientRect();
+            const point = worldPoint(event.clientX - rect.left, event.clientY - rect.top);
+            addTool(op, [point.x - nodeWidth / 2, point.y - nodeMidY]);
+        }
+        toolList.onpointerup = finishToolDrag;
+        toolList.onpointercancel = finishToolDrag;
+        toolList.onlostpointercapture = finishToolDrag;
+        stage.oncontextmenu = event => {
+            const card = event.target.closest('.flow-node');
+            if (!card) return;
+            event.preventDefault();
+            const rect = card.getBoundingClientRect();
+            const [x, y] = event.button === 2 ? [event.clientX, event.clientY] : [rect.right, rect.top];
+            showNodeMenu(Number(card.dataset.index), x, y);
+        };
+        nodeMenu.onkeydown = event => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                nodeMenu.hidePopover();
+                cards[selected].focus({preventScroll: true});
+                return;
+            }
+            if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const buttons = [...nodeMenu.querySelectorAll('button:not(:disabled)')];
+            const current = buttons.indexOf(document.activeElement);
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 :
+                (current + (event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length;
+            buttons[next].focus();
+        };
+        new ResizeObserver(updateCanvasMap).observe(stage);
+        overview.addEventListener('click', event => {
+            const matrix = overview.getScreenCTM();
+            if (!matrix) return;
+            const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+            offset = [stage.clientWidth / 2 - point.x * scale, stage.clientHeight / 2 - point.y * scale];
+            transform();
+        });
+        overview.addEventListener('keydown', event => {
+            const shifts = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+            const shift = shifts[event.key];
+            if (!shift) return;
+            event.preventDefault();
+            offset = [offset[0] + shift[0] * stage.clientWidth / 4, offset[1] + shift[1] * stage.clientHeight / 4];
+            transform();
+        });
         find('.flow-tools').onclick = e=>{
-            const cmd=e.target.closest('button')?.dataset.cmd;
+            const button = e.target.closest('button');
+            const cmd=button?.dataset.cmd;
+            if (cmd==='map') {
+                const hidden = overview.toggleAttribute('hidden');
+                button.setAttribute('aria-pressed', String(!hidden));
+                drawCanvasMapNodes();
+            }
             if (cmd==='fit') fit();
             if (cmd==='arrange') { checkpoint(); arrange(); draw(); fit(); }
             if (cmd==='undo') restore(past,future);
             if (cmd==='redo') restore(future,past);
-            if (['in','out','reset'].includes(cmd)) zoom(cmd==='reset'?1:scale*(cmd==='in'?1.2:1/1.2));
+            if (['in','out','reset'].includes(cmd)) zoom(cmd==='reset'?defaultZoom():scale*(cmd==='in'?1.2:1/1.2));
         };
-        stage.onwheel = e=>{
-            e.preventDefault();
-            const r=stage.getBoundingClientRect();
-            zoom(scale*Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top);
+        stage.onwheel = event => {
+            if (nodeMenu.contains(event.target)) return;
+            event.preventDefault();
+            if (drag || toolDrag || nodeMenu.matches(':popover-open')) return;
+            const rect = stage.getBoundingClientRect();
+            zoom(scale * Math.exp(-event.deltaY * .0015), event.clientX - rect.left, event.clientY - rect.top);
         };
-        stage.onpointerdown = e=>{
-            if (!doc || e.button!==0 || e.target.closest('.flow-tools')) return;
-            const plus=e.target.closest('[data-after]');
-            if (plus) { selected=Number(plus.dataset.after); library(true); draw(); return; }
-            const node=e.target.closest('.flow-node');
-            const index=node ? Number(node.dataset.index) : null;
-            drag={index,x:e.clientX,y:e.clientY,origin:[...(node?doc.layout[index]:offset)]};
-            stage.setPointerCapture(e.pointerId);
+        stage.onpointerdown = event => {
+            if (!doc || drag || toolDrag || ![0, 1].includes(event.button) ||
+                event.target.closest('.flow-tools, .flow-overview, .flow-node-menu')) return;
+            if (event.button === 1) event.preventDefault();
+            const node = event.button === 0 ? event.target.closest('.flow-node, .flow-add') : null;
+            const index = node ? Number(node.dataset.index ?? node.dataset.after) : null;
+            drag = {index, pointerId: event.pointerId, button: event.button, x: event.clientX, y: event.clientY,
+                origin: [...(node ? doc.layout[index] : offset)], moved: false, connecting: node?.dataset.after != null};
+            stage.setPointerCapture(event.pointerId);
         };
-        stage.onpointermove = e=>{
-            if (!drag || !stage.hasPointerCapture(e.pointerId)) return;
-            const {x,y,index,origin}=drag, dx=e.clientX-x, dy=e.clientY-y;
-            if (!drag.moved && Math.hypot(dx,dy)<4) return;
-            if (index===null) { offset=[origin[0]+dx,origin[1]+dy]; transform(); }
-            else {
-                if (!drag.moved) checkpoint();
-                doc.layout[index]=[origin[0]+dx/scale,origin[1]+dy/scale];
-                draw();
+        function updateGridGlow(event) {
+            if (event.pointerType !== 'mouse') return;
+            gridPointer = event;
+            if (gridGlowFrame) return;
+            gridGlowFrame = requestAnimationFrame(() => {
+                gridGlowFrame = 0;
+                const rect = stage.getBoundingClientRect();
+                const x = gridPointer.clientX - rect.left;
+                const y = gridPointer.clientY - rect.top;
+                const inside = x >= 0 && x < rect.width && y >= 0 && y < rect.height;
+                if (inside) {
+                    stage.style.setProperty('--flow-pointer-x', `${x}px`);
+                    stage.style.setProperty('--flow-pointer-y', `${y}px`);
+                }
+                stage.toggleAttribute('data-grid-glow', inside);
+            });
+        }
+        function clearGridGlow() {
+            cancelAnimationFrame(gridGlowFrame);
+            gridGlowFrame = 0;
+            stage.removeAttribute('data-grid-glow');
+        }
+        stage.onpointerleave = clearGridGlow;
+        stage.onpointermove = event => {
+            updateGridGlow(event);
+            if (drag?.pointerId !== event.pointerId) return;
+            const {x, y, index, origin} = drag;
+            const dx = event.clientX - x;
+            const dy = event.clientY - y;
+            if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+            if (drag.connecting) {
+                previewConnection(drag, event);
+            } else if (index === null) {
+                offset = [origin[0] + dx, origin[1] + dy];
+                transform();
+            } else {
+                const position = snapPosition([origin[0] + dx / scale, origin[1] + dy / scale]);
+                const [left, top] = doc.layout[index];
+                if (position[0] === left && position[1] === top) return;
+                if (!drag.moved) {
+                    checkpoint();
+                    selectNode(index);
+                }
+                moveNode(index, position);
             }
-            drag.moved=true;
+            drag.moved = true;
+            stage.dataset.dragging = '';
         };
-        stage.onpointerup = ()=>{
-            if (drag && !drag.moved) {
-                if (drag.index===null) library(true);
-                else {selected=drag.index; draw(); inspect();}
+        function finishPointer(event) {
+            if (drag?.pointerId !== event.pointerId) return;
+            const gesture = drag;
+            const {index, button, moved} = gesture;
+            drag = null;
+            delete stage.dataset.dragging;
+            if (gesture.connecting) {
+                finishConnection(gesture, event);
+                return;
             }
-            drag=null;
+            if (moved && index !== null) {
+                updateHistoryControls();
+                if (!fields.hidden) inspect();
+            }
+            if (event.type !== 'pointerup' || button !== 0) return;
+            if (index !== null) {
+                selectNode(index);
+                cards[index].focus({preventScroll: true});
+                if (!moved) inspect();
+            } else if (!moved) {
+                stage.focus({preventScroll: true});
+                library(true);
+            }
+        }
+        stage.onpointerup = finishPointer;
+        stage.onpointercancel = event => { finishPointer(event); clearGridGlow(); };
+        stage.onlostpointercapture = finishPointer;
+        world.onclick = event => {
+            const plus = event.target.closest('[data-after]');
+            if (plus) {
+                if (!event.detail) openInsertion(Number(plus.dataset.after));
+                return;
+            }
+            const card = event.target.closest('.flow-node');
+            if (!event.detail && card) {
+                selectNode(Number(card.dataset.index));
+                inspect();
+            }
         };
-        stage.onpointercancel = ()=>{drag=null;};
-        world.onclick = e=>{
-            if (e.detail) return;
-            const node=e.target.closest('[data-index],[data-after]');
-            if (!node) return;
-            selected=Number(node.dataset.index ?? node.dataset.after);
-            draw(); node.dataset.index ? inspect() : library(true);
+        const nodeDirections = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]};
+        stage.onkeydown = event => {
+            if (event.key === 'Escape' && drag?.connecting && stage.hasPointerCapture(drag.pointerId)) {
+                event.preventDefault();
+                stage.releasePointerCapture(drag.pointerId);
+                return;
+            }
+            if (event.defaultPrevented || event.isComposing || event.altKey || drag ||
+                event.target.closest('.flow-tools, .flow-overview, .flow-node-menu')) return;
+            const key = event.key.toLowerCase();
+            const focused = event.target.closest('[data-index], [data-after]');
+            const index = focused ? Number(focused.dataset.index ?? focused.dataset.after) : selected;
+            if (event.ctrlKey || event.metaKey) {
+                if (!['z', 'y', 'd'].includes(key)) return;
+                event.preventDefault();
+                if (event.repeat) return;
+                selectNode(index);
+                if (key === 'd') duplicateNode();
+                else if (key === 'y' || event.shiftKey) restore(future, past);
+                else restore(past, future);
+                return;
+            }
+            const direction = nodeDirections[event.key];
+            if (direction) {
+                event.preventDefault();
+                const updateInspector = index !== selected && !fields.hidden;
+                selectNode(index);
+                if (updateInspector) inspect();
+                const step = workspaceSettings.canvas_snap ? (event.shiftKey ? 60 : 20) : (event.shiftKey ? 10 : 1);
+                const position = doc.layout[index].map((value, axis) => value + direction[axis] * step);
+                if (!event.repeat) checkpoint();
+                moveNode(index, position);
+                updateHistoryControls();
+            } else if (key === 'delete' || key === 'insert') {
+                event.preventDefault();
+                if (event.repeat) return;
+                selectNode(index);
+                if (key === 'delete') removeNode();
+                else openInsertion(index);
+            } else if (key === 'f') {
+                event.preventDefault();
+                fit();
+            } else if (key === 'contextmenu' || (key === 'f10' && event.shiftKey)) {
+                event.preventDefault();
+                const rect = cards[index].getBoundingClientRect();
+                showNodeMenu(index, rect.right, rect.top);
+            }
         };
         palette();
-        return {sync(overview) {
+        return {open: changeProject, sync(overview) {
             tables=overview.tables;
-            if (!doc) { start(null,overview.table); root.inert=false; }
+            if (!doc) { start(null,overview.table); root.inert=busy; }
             else if (!doc.id && !doc.actions.length && !tables.includes(doc.table)) start(null,overview.table);
             else if (!fields.hidden) inspect();
             refresh().catch(error=>{message.textContent=error.message;});
@@ -2146,20 +4278,24 @@ document.addEventListener('DOMContentLoaded', () => {
     const sourceLabel = paths => (paths || []).map(path => path.split('/').at(-1)).join(', ');
 
     const studioDesign = {
-        pipelines: {preview: 'Preview source', action: 'Run workflow', output: 'Workflow runs',
-            prompt: 'Describe the steps you want to run', presets: ['Describe the active dataset using descriptive statistics.', 'Clean the dataset and summarize missing values.']},
-        explore: {preview: 'Preview columns', action: 'Explore data', output: 'Exploration reports',
-            prompt: 'What would you like to investigate?', presets: ['Call describe_dataset and summarize the descriptive statistics.', 'Show the pattern of missing values.']},
-        data: {preview: 'Preview source', action: 'Run analysis', output: 'Analysis results',
-            prompt: 'Describe an analysis or enter automl followed by a target column', presets: ['Count the rows and return the count in a table.', 'Summarize the numeric columns in a table.', 'mlflow runs', 'mlflow models']},
-        sql: {preview: 'View database schema', action: 'Query database', output: 'Query results',
-            prompt: 'Ask a question about these tables', presets: ['Count the rows in the first table and return the count.', 'Return five rows from the first table.']},
+        pipelines: {action: 'Run workflow', output: 'Run results',
+            prompt: 'Describe the steps you want to run',
+            presets: [{title: 'Clean and profile the dataset', actions: [{op: 'clean'}, {op: 'profile'}]},
+                'Describe the active dataset using descriptive statistics.']},
+        explore: {action: 'Run profile', output: 'Data profile',
+            prompt: 'Describe an optional exploration request', presets: ['Profile missing values.']},
+        data: {action: 'Run analysis', output: 'Analysis results',
+            prompt: 'Describe an analysis or enter automl followed by a target column',
+            presets: ['Count the rows and return the count in a table.', 'Summarize the numeric columns in a table.', 'mlflow runs', 'mlflow models']},
+        sql: {action: 'Run query', output: 'Query results',
+            prompt: 'Write a SELECT query or ask about these tables',
+            presets: ['Count the rows in the first table and return the count.', 'Return five rows from the first table.']},
     };
     let studioLoaded = false;
     let studioLoading = false;
     const studioChooser = $('#studio-views');
     const studioDashboards = new Map();
-    function studioTable(table) {
+    function studioTable(table, format = value => String(value ?? '—')) {
         const wrap = document.createElement('div');
         wrap.className = 'studio-table-scroll';
         wrap.tabIndex = 0;
@@ -2167,13 +4303,15 @@ document.addEventListener('DOMContentLoaded', () => {
         wrap.setAttribute('aria-label', 'Data table');
         wrap.innerHTML = '<table><thead><tr>' + table.columns.map(c => '<th>' + esc(String(c)) + '</th>').join('') +
             '</tr></thead><tbody>' + table.data.map(row => '<tr>' + row.map(v => '<td>' +
-                esc(String(v ?? '—')) + '</td>').join('') + '</tr>').join('') + '</tbody></table>';
+                esc(format(v)) + '</td>').join('') + '</tr>').join('') + '</tbody></table>';
         return wrap;
     }
 
     function renderStudioResult(output, question, result) {
+        if (output.matches('#studio-dashboards .results')) return renderStudioWorkbenchResult(output, question, result);
         const article = document.createElement('article');
         article.className = 'studio-result';
+        if (result.chart_id) article.dataset.chartOrigin = result.chart_id;
         const add = (tag, text) => {
             const el = document.createElement(tag);
             el.textContent = text;
@@ -2216,6 +4354,22 @@ document.addEventListener('DOMContentLoaded', () => {
             add('p', fmt(result.total) + (result.total === 1 ? ' result row' : ' result rows') +
                 (result.total > 200 ? ' · first 200 shown' : ''));
             article.append(studioTable(result.table));
+            if (output.closest('#studio-view')) {
+                const exportRows = document.createElement('button');
+                exportRows.type = 'button';
+                exportRows.className = 'button';
+                exportRows.textContent = 'Download shown rows (CSV)';
+                exportRows.onclick = () => {
+                    const rows = [result.table.columns, ...result.table.data].map(row => row.map(value =>
+                        typeof value === 'string' && /^\s*[=+@-]|^[\t\r\n]/.test(value) && !/^-\d+(?:\.\d+)?$/.test(value)
+                            ? "'" + value : value));
+                    const csv = CipherDelimited.csvFormatRows(rows);
+                    const href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+                    downloadFile(href, 'cipher-studio-result.csv');
+                    setTimeout(() => URL.revokeObjectURL(href), 30000);
+                };
+                article.append(exportRows);
+            }
         }
         for (const encoded of result.images || []) {
             const img = document.createElement('img');
@@ -2246,6 +4400,7 @@ document.addEventListener('DOMContentLoaded', () => {
             editor.focus();
         };
         article.append(reuse);
+        return article;
     }
 
     function studioProjects(panel, showResult) {
@@ -2261,7 +4416,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <button type="button" data-workflow="run">Run revision</button>
             </div>
             <p class="workflow-state" role="status"></p>`;
-        panel.querySelector('.studio-request').append(details);
+        panel.querySelector('.studio-options').append(details);
         const select = details.querySelector('.saved-workflow');
         const title = details.querySelector('.workflow-title');
         const steps = details.querySelector('.workflow-actions');
@@ -2321,6 +4476,408 @@ document.addEventListener('DOMContentLoaded', () => {
         };
     }
 
+    function studioElement(tag, text, className) {
+        const node = document.createElement(tag);
+        if (text != null) node.textContent = text;
+        if (className) node.className = className;
+        return node;
+    }
+
+    function studioButton(text, action, className = '') {
+        const button = studioElement('button', text, 'button ' + className);
+        button.type = 'button';
+        button.addEventListener('click', action);
+        return button;
+    }
+
+    function studioResultRows(table) {
+        return [table.columns, ...table.data].map(row => row.map(value =>
+            typeof value === 'string' && /^\s*[=+@-]|^[\t\r\n]/.test(value) && !/^-\d+(?:\.\d+)?$/.test(value)
+                ? "'" + value : value));
+    }
+
+    function exportStudioRows(table) {
+        const csv = CipherDelimited.csvFormatRows(studioResultRows(table));
+        const href = URL.createObjectURL(new Blob([csv], {type: 'text/csv;charset=utf-8'}));
+        downloadFile(href, 'cipher-studio-result.csv');
+        setTimeout(() => URL.revokeObjectURL(href), 30000);
+    }
+
+    function studioResultActions(table, target) {
+        target.append(studioButton('Export CSV', () => exportStudioRows(table)));
+        target.append(studioButton('Copy', async () => {
+            try {
+                await navigator.clipboard.writeText(CipherDelimited.tsvFormatRows(studioResultRows(table)));
+                showNotice('Result rows copied.');
+            } catch (_) { showNotice('Clipboard access is unavailable.'); }
+        }));
+    }
+
+    function studioDrawPlot(parent, figure) {
+        if (!figure?.data?.length) return;
+        const target = studioElement('div', null, 'plot studio-plot');
+        parent.append(target);
+        const spec = structuredClone(figure);
+        const colors = ['#5ea8d8', '#8acdc5', '#deac82', '#a0a5e7'];
+        for (const [index, trace] of spec.data.entries()) {
+            if (trace.type === 'bar' || trace.type === 'scatter') {
+                trace.marker ||= {};
+                trace.marker.color ??= colors[index % colors.length];
+                if (trace.mode?.includes('lines')) {
+                    trace.line ||= {};
+                    trace.line.color ??= colors[index % colors.length];
+                }
+            }
+        }
+        requestAnimationFrame(() => {
+            if (target.isConnected && target.offsetWidth) {
+                Promise.resolve(plot(spec, target, true)).catch(error => { target.textContent = error.message; });
+            }
+        });
+    }
+
+    function studioClearPanel(element) {
+        for (const graph of element.querySelectorAll('.js-plotly-plot')) window.Plotly?.purge(graph);
+        element.replaceChildren();
+    }
+
+    let studioResultSequence = 0;
+    function studioResultTabs(parent, tabs, initial = 0, onSelect) {
+        const strip = studioElement('div', null, 'studio-result-tabs');
+        const content = studioElement('div', null, 'studio-result-content');
+        const id = 'studio-result-' + ++studioResultSequence;
+        content.id = id;
+        content.setAttribute('role', 'tabpanel');
+        content.tabIndex = 0;
+        strip.setAttribute('role', 'tablist');
+        strip.setAttribute('aria-label', 'Run result views');
+        const buttons = tabs.map(([name], index) => {
+            const button = studioButton(name, () => select(index));
+            button.id = id + '-tab-' + index;
+            button.setAttribute('role', 'tab');
+            button.setAttribute('aria-controls', id);
+            button.addEventListener('keydown', event => {
+                const count = tabs.length;
+                const next = {ArrowLeft: (index - 1 + count) % count, ArrowRight: (index + 1) % count, Home: 0, End: count - 1}[event.key];
+                if (next == null) return;
+                event.preventDefault();
+                select(next);
+                buttons[next].focus();
+            });
+            return button;
+        });
+        function select(index) {
+            buttons.forEach((button, i) => {
+                button.setAttribute('aria-selected', String(i === index));
+                button.tabIndex = i === index ? 0 : -1;
+            });
+            content.setAttribute('aria-labelledby', buttons[index].id);
+            studioClearPanel(content);
+            tabs[index][1](content);
+            onSelect?.(index);
+        }
+        strip.append(...buttons);
+        parent.append(strip, content);
+        select(initial);
+    }
+
+    function studioResultTable(parent, table, total) {
+        if (!table || !Array.isArray(table.data) || !Array.isArray(table.columns)) return;
+        const format = new Intl.NumberFormat(undefined, {maximumSignificantDigits: 7});
+        parent.append(studioTable(table, value => typeof value === 'number' ? format.format(value) : String(value ?? '—')));
+        if (total > table.data.length) {
+            parent.append(studioElement('p', 'Showing ' + fmt(table.data.length) + ' of ' + fmt(total) + ' rows.', 'studio-muted'));
+        }
+    }
+
+    function studioResultMedia(parent, result) {
+        for (const encoded of result.images || []) {
+            const image = studioElement('img', null, 'studio-report-image');
+            image.alt = 'Analysis result';
+            image.src = 'data:image/png;base64,' + encoded.replace(/^data:image\/png;base64,/, '');
+            parent.append(image);
+        }
+        if (result.report) {
+            const report = studioElement('iframe', null, 'studio-report-frame');
+            report.setAttribute('sandbox', 'allow-scripts');
+            report.title = 'Exploration report';
+            report.srcdoc = '<meta http-equiv="Content-Security-Policy" content="default-src &apos;none&apos;; script-src &apos;unsafe-inline&apos;; style-src &apos;unsafe-inline&apos;; img-src data:; font-src data:; form-action &apos;none&apos;">' + result.report;
+            parent.append(report);
+        }
+    }
+
+    function studioResultLog(parent, log) {
+        const list = studioElement('ol', null, 'studio-trace');
+        for (const message of log || []) list.append(studioElement('li', String(message)));
+        if (list.childElementCount) parent.append(list);
+        else parent.append(studioElement('p', 'No step log is available.', 'studio-muted'));
+    }
+
+    function studioOperation(operation) {
+        const text = String(operation || 'Step').replaceAll('_', ' ');
+        return text.charAt(0).toUpperCase() + text.slice(1);
+    }
+
+    function renderStudioPipeline(parent, result) {
+        const steps = result.step_details?.length ? result.step_details : (result.steps || []).map((operation, index) => ({
+            ...result.lineage?.[index], operation: result.lineage?.[index]?.operation || operation,
+        }));
+        if (!steps.length) {
+            if (result.text) parent.append(studioElement('p', result.text));
+            studioDrawPlot(parent, result.chart);
+            studioResultTable(parent, result.table, result.total);
+            return;
+        }
+        const stages = studioElement('div', null, 'studio-step-strip');
+        stages.setAttribute('role', 'group');
+        stages.setAttribute('aria-label', 'Workflow steps');
+        const detail = studioElement('div', null, 'studio-step-detail');
+        const navigation = studioElement('nav', null, 'studio-step-nav');
+        navigation.setAttribute('aria-label', 'Workflow step navigation');
+        let selected = 0;
+        let activeTab = 0;
+        const buttons = steps.map((step, index) => {
+            const button = studioButton('', () => select(index), 'studio-step');
+            button.append(studioElement('span', String(index + 1), 'studio-step-index'),
+                studioElement('span', studioOperation(step.operation)));
+            return button;
+        });
+        const previous = studioButton('‹ Previous step', () => select(selected - 1));
+        const next = studioButton('Next step ›', () => select(selected + 1));
+        navigation.append(previous, next);
+        function select(index) {
+            if (!steps[index]) return;
+            selected = index;
+            const step = steps[index];
+            const last = index === steps.length - 1;
+            buttons.forEach((button, i) => button.setAttribute('aria-pressed', String(i === index)));
+            previous.disabled = index === 0;
+            next.disabled = last;
+            studioClearPanel(detail);
+            detail.append(studioElement('h3', studioOperation(step.operation)),
+                studioElement('p', 'Step ' + (index + 1) + ' of ' + steps.length, 'studio-muted'));
+            studioResultTabs(detail, [
+                ['Changes', target => {
+                    if (step.changes) studioResultTable(target, step.changes);
+                    else if (step.rows_before != null) {
+                        studioResultTable(target, {columns: ['Measure', 'Before', 'After'], data: [
+                            ['Rows', step.rows_before, step.rows_after], ['Columns', step.columns_before, step.columns_after],
+                        ]});
+                    } else target.append(studioElement('p', 'No before-and-after counts were recorded.', 'studio-muted'));
+                }],
+                ['Output', target => {
+                    if (last && result.text) target.append(studioElement('p', result.text));
+                    if (last && result.chart) studioDrawPlot(target, result.chart);
+                    const table = last && result.table ? result.table : step.output;
+                    studioResultTable(target, table, last ? result.total : step.rows_after);
+                    if (!table) target.append(studioElement('p', 'No table output was recorded for this step.', 'studio-muted'));
+                    else if (step.output_truncated && !last) target.append(studioElement('p', 'Step preview is limited to the first 25 rows and columns.', 'studio-muted'));
+                }],
+                ['Log', target => studioResultLog(target, step.log || [result.steps?.[index] || studioOperation(step.operation)])],
+            ], activeTab, index => { activeTab = index; });
+        }
+        stages.append(...buttons);
+        parent.append(stages, detail, navigation);
+        select(0);
+    }
+
+    function renderStudioProfile(parent, result) {
+        const profile = result.profile;
+        if (!profile?.columns?.length) {
+            if (result.text) parent.append(studioElement('p', result.text));
+            studioDrawPlot(parent, result.chart);
+            studioResultMedia(parent, result);
+            studioResultTable(parent, result.table, result.total);
+            return;
+        }
+        const number = value => value == null ? '—' : fmt(value);
+        parent.append(studioElement('p', [profile.dataset, fmt(profile.rows) + ' rows', fmt(profile.column_count) + ' columns',
+            fmt(profile.missing) + ' missing values (' + fmt(profile.missing_pct) + '%)'].filter(Boolean).join(' · '), 'studio-muted'));
+        studioResultTabs(parent, [
+            ['Overview', target => studioResultTable(target, result.table)],
+            ['Columns', target => {
+                const selector = studioElement('select');
+                selector.setAttribute('aria-label', 'Profiled column');
+                selector.replaceChildren(...profile.columns.map((field, index) => new Option(field.name + ' · ' + field.type, String(index))));
+                const information = studioElement('p', null, 'studio-muted');
+                const tools = studioElement('div', null, 'studio-profile-tools');
+                tools.append(selector, information);
+                const details = studioElement('div', null, 'studio-profile-details');
+                target.append(tools, details);
+                function draw() {
+                    const field = profile.columns[Number(selector.value)];
+                    studioClearPanel(details);
+                    information.textContent = 'Min ' + number(field.min) + ' · Max ' + number(field.max) +
+                        ' · Mean ' + number(field.mean) + ' · Missing ' + number(field.missing);
+                    if (field.chart) {
+                        details.append(studioElement('h4', field.name + ' distribution'));
+                        studioDrawPlot(details, field.chart);
+                    }
+                    if (field.values?.length) {
+                        details.append(studioElement('h4', 'Value summary'));
+                        studioResultTable(details, {columns: [field.name, 'Count', 'Frequency'], data:
+                            field.values.map(item => [item.value, item.count, number(item.frequency) + '%'])});
+                    }
+                }
+                selector.addEventListener('change', draw);
+                draw();
+            }],
+            ['Quality', target => studioResultTable(target, {columns: ['Column', 'Missing', 'Missing %', 'Non-missing'],
+                data: profile.columns.map(field => [field.name, field.missing, number(field.missing_pct) + '%', field.non_missing])})],
+        ], 1);
+    }
+
+    function studioAnalystStatistics(parent, result) {
+        studioResultTable(parent, result.statistics);
+        if (result.metrics && Object.keys(result.metrics).length) {
+            studioResultTable(parent, {columns: ['Metric', 'Value'], data: Object.entries(result.metrics).map(([key, value]) =>
+                [studioOperation(key), typeof value === 'number' ? fmt(value) : value])});
+        }
+    }
+
+    function renderStudioWorkbenchResult(output, question, result) {
+        const dashboard = output.closest('.studio-dashboard');
+        const view = dashboard.id.replace('native-studio-', '');
+        studioClearPanel(output);
+        const article = studioElement('article', null, 'studio-run-result');
+        if (result.chart_id) article.dataset.chartOrigin = result.chart_id;
+        output.append(article);
+        if (result.history_limited) article.append(studioElement('p', 'Some large outputs were omitted from this saved run.', 'studio-muted'));
+        dashboard.querySelector('.studio-empty').hidden = true;
+        const resultTitle = dashboard.querySelector('.studio-output-title');
+        resultTitle.textContent = view === 'data' && question ? question : studioDesign[view].output;
+        const runStatus = dashboard.querySelector('.run-state');
+        runStatus.textContent = 'Completed';
+        runStatus.dataset.state = 'completed';
+        const summary = dashboard.querySelector('.studio-run-summary');
+        summary.textContent = [
+            result.dataset_name || '',
+            view === 'pipelines' && result.steps?.length ? fmt(result.steps.length) + ' steps' : '',
+            result.total != null ? fmt(result.total) + (result.total === 1 ? ' row' : ' rows') : '',
+            view === 'sql' && result.table?.columns ? fmt(result.table.columns.length) + ' columns' : '',
+        ].filter(Boolean).join(' · ');
+        const controls = dashboard.querySelector('.studio-result-actions');
+        controls.replaceChildren();
+        if (result.table) studioResultActions(result.table, controls);
+        if (view === 'pipelines') renderStudioPipeline(article, result);
+        else if (view === 'explore') renderStudioProfile(article, result);
+        else if (view === 'sql') {
+            const tabs = [
+                ['Data', target => studioResultTable(target, result.table, result.total)],
+                ['Execution details', target => {
+                    if (result.duration_ms != null) target.append(studioElement('p', 'Execution time · ' + fmt(result.duration_ms) + ' ms', 'studio-muted'));
+                    if (result.code) target.append(studioElement('pre', result.code, 'studio-code'));
+                    studioResultLog(target, result.steps);
+                }],
+            ];
+            if (result.chart) tabs.push(['Chart', target => studioDrawPlot(target, result.chart)]);
+            studioResultTabs(article, tabs);
+        } else {
+            studioResultTabs(article, [
+                ['Findings', target => {
+                    if (result.text) target.append(studioElement('p', result.text));
+                    studioDrawPlot(target, result.chart);
+                    studioResultMedia(target, result);
+                    if (result.statistics) studioResultTable(target, result.statistics);
+                    else if (!result.chart) studioResultTable(target, result.table, result.total);
+                    if (result.run?.run_id) {
+                        target.append(studioButton('Register this run', () => {
+                            const editor = dashboard.querySelector('.studio-prompt textarea');
+                            editor.value = 'mlflow register ' + result.run.run_id + ' ';
+                            editor.focus();
+                        }));
+                    }
+                }],
+                ['Charts', target => {
+                    if (result.chart) studioDrawPlot(target, result.chart);
+                    else target.append(studioElement('p', 'This run did not generate a chart.', 'studio-muted'));
+                }],
+                ['Statistics', target => {
+                    studioAnalystStatistics(target, result);
+                    studioResultTable(target, result.table, result.total);
+                    if (result.code) {
+                        const code = studioElement('details');
+                        code.append(studioElement('summary', 'Transformation code'), studioElement('pre', result.code, 'studio-code'));
+                        target.append(code);
+                    }
+                }],
+            ]);
+        }
+        return article;
+    }
+
+    const studioMethods = {
+        regression: 'Linear regression', correlation: 'Correlation', scatter: 'Scatter plot',
+    };
+
+    function studioFields(panel, input, checked, update) {
+        const list = panel.querySelector('.studio-fields');
+        const search = panel.querySelector('.studio-field-search');
+        list.replaceChildren(...input.columns.map(name => {
+            const label = studioElement('label', null, 'studio-field');
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.checked = checked.has(name);
+            box.addEventListener('change', () => {
+                if (box.checked) checked.add(name);
+                else checked.delete(name);
+                update();
+            });
+            label.dataset.name = name.toLocaleLowerCase();
+            label.append(box, studioElement('span', name));
+            return label;
+        }));
+        search.oninput = () => {
+            const query = search.value.trim().toLocaleLowerCase();
+            for (const label of list.children) label.hidden = !label.dataset.name.includes(query);
+        };
+        search.oninput();
+    }
+
+    function studioSchema(panel, input) {
+        const schema = panel.querySelector('.studio-schema-list');
+        const search = panel.querySelector('.studio-schema-search');
+        const editor = panel.querySelector('.studio-prompt textarea');
+        const quote = value => '"' + String(value).replaceAll('"', '""') + '"';
+        const names = input.schema?.length ? input.schema : (input.tables || []).map(name => ({
+            name, columns: name === input.name ? input.columns.map(column => ({name: column})) : [],
+        }));
+        schema.replaceChildren(...names.map(table => {
+            const details = studioElement('details', null, 'studio-schema-table');
+            details.dataset.name = table.name.toLocaleLowerCase();
+            details.open = table.name === input.name;
+            const title = studioElement('summary', table.name);
+            const fields = studioElement('div', null, 'studio-schema-fields');
+            const use = studioButton('Insert table', () => {
+                if (!editor.value.trim()) editor.value = 'SELECT * FROM ' + quote(table.name) + ' LIMIT 20';
+                else editor.setRangeText(quote(table.name), editor.selectionStart, editor.selectionEnd, 'end');
+                editor.focus();
+            }, 'studio-schema-insert');
+            for (const column of table.columns) {
+                const button = studioButton('', () => {
+                    editor.setRangeText(quote(column.name), editor.selectionStart, editor.selectionEnd, 'end');
+                    editor.focus();
+                }, 'studio-schema-field');
+                button.dataset.name = column.name.toLocaleLowerCase();
+                button.append(studioElement('span', column.name), studioElement('small', column.type));
+                fields.append(button);
+            }
+            details.append(title, use, fields);
+            return details;
+        }));
+        search.oninput = () => {
+            const query = search.value.trim().toLocaleLowerCase();
+            for (const table of schema.children) {
+                const tableMatch = table.dataset.name.includes(query);
+                const columns = [...table.querySelectorAll('.studio-schema-field')];
+                for (const column of columns) column.hidden = !tableMatch && !column.dataset.name.includes(query);
+                table.hidden = !tableMatch && !columns.some(column => !column.hidden);
+                if (query && !table.hidden) table.open = true;
+            }
+        };
+        search.oninput();
+    }
+
     function createStudioDashboard(view, runtime) {
         const design = studioDesign[view.id];
         const panel = document.createElement('section');
@@ -2329,211 +4886,345 @@ document.addEventListener('DOMContentLoaded', () => {
         panel.hidden = true;
         panel.setAttribute('role', 'tabpanel');
         panel.setAttribute('aria-labelledby', panel.id + '-tab');
-        panel.innerHTML = `<form class="studio-request" aria-labelledby="${panel.id}-request">
-            <h2 id="${panel.id}-request">${{pipelines: 'Workflow editor', explore: 'Field explorer', data: 'Analysis editor', sql: 'Query editor'}[view.id]}</h2>
-            <div class="studio-source">
-                <label>Data source<select class="source"><option value="sample">Studio sample</option>
-                    <option value="active">Active Cipher table</option></select></label>
-                <p class="input-info" role="status"></p>
-                <details class="source-preview" hidden><summary>${design.preview}</summary><div class="preview-content"></div></details>
-            </div>
-            <div class="studio-prompt">
-                <label>${view.id === 'sql' ? 'Query instructions' : 'Instructions'}<textarea required maxlength="4000" rows="5" placeholder="${design.prompt}"></textarea></label>
-            </div>
-            <div class="studio-actions">
-                <button class="button primary submit" type="submit">${design.action}</button>
-                <p class="run-state" role="status"></p>
-            </div>
-            <div class="studio-options">
-                <details><summary>Example requests</summary><div class="studio-presets"></div></details>
-                <details><summary>Model settings</summary>
-                    <div class="studio-model">
-                        <label>Provider<select class="provider"><option>Ollama</option><option>OpenAI</option><option>NVIDIA</option></select></label>
-                        <label>Model<input class="model" required maxlength="128" value="qwen3:4b"></label>
-                        <label class="key-label" hidden><span class="key-provider">API key</span><input type="password" class="key" autocomplete="off"></label>
+        const headings = {pipelines: 'Request', explore: 'Explore', data: 'Analysis request', sql: 'Query'};
+        const mode = view.id;
+        const prompt = '<div class="studio-prompt"><label>' + (mode === 'sql' ? 'SQL query or instructions' : 'Instructions') +
+            '<textarea maxlength="4000" rows="6" placeholder="' + esc(design.prompt) + '" ' +
+            (mode === 'sql' ? 'spellcheck="false"' : '') + '></textarea></label></div>';
+        const profileRequest = '<input type="search" aria-label="Search columns" class="studio-field-search" placeholder="Search columns">' +
+            '<div class="studio-fields" aria-label="Columns"></div><div class="studio-checks">' +
+            '<label><input class="profile-selected" type="checkbox" checked> Profile selected columns</label>' +
+            '<label><input class="profile-distributions" type="checkbox" checked> Include distributions</label></div>';
+        const analysisRequest = '<label>Method<select class="studio-method"><option value="">From instructions</option>' +
+            Object.entries(studioMethods).map(([value, name]) => '<option value="' + value + '">' + name + '</option>').join('') +
+            '</select></label><div class="studio-method-fields" hidden>' +
+            '<label>Predictor <select class="studio-predictor"></select></label>' +
+            '<label>Response <select class="studio-response"></select></label></div>';
+        const sqlRequest = '<details class="studio-schema" open><summary>Schema browser</summary>' +
+            '<input class="studio-schema-search" type="search" aria-label="Search schema" placeholder="Search schema">' +
+            '<div class="studio-schema-list"></div></details>';
+        panel.innerHTML = `
+            <header class="studio-source">
+                <div class="studio-source-controls">
+                    <svg class="nav-icon" aria-hidden="true"><use href="#icon-datasets"/></svg>
+                    <select class="source" aria-label="Studio data source">
+                        <option value="sample">Studio sample</option><option value="active">Active dataset</option>
+                    </select>
+                    <p class="input-info" role="status"></p>
+                    <button type="button" class="button preview-trigger" disabled>Preview source</button>
+                </div>
+                <select class="studio-history" aria-label="Run history"><option value="">Run history</option></select>
+            </header>
+            <div class="studio-workbench">
+                <form class="studio-request">
+                    <div class="studio-request-content">
+                        <header class="studio-request-header">
+                            <h2>${headings[mode]}</h2>
+                            ${mode === 'sql' ? '<span class="studio-muted">Read-only SQL</span>' : ''}
+                        </header>
+                        ${mode === 'explore' ? profileRequest : ''}
+                        ${mode === 'sql' ? sqlRequest : ''}
+                        ${mode === 'explore' ? '<details class="studio-extra-prompt"><summary>Text request</summary>' + prompt + '</details>' : prompt}
+                        ${mode === 'data' ? analysisRequest : ''}
+                        <div class="studio-options">
+                            <details><summary>Example requests</summary><div class="studio-presets"></div></details>
+                        </div>
+                        ${mode === 'sql' ? '<label class="studio-inline-check"><input type="checkbox" class="with-chart"> Include a chart</label>' : ''}
                     </div>
-                </details>
+                    <div class="studio-actions">
+                        <button class="button primary submit" type="submit">
+                            ${esc(design.action)}
+                            ${mode === 'sql' ? '<kbd aria-hidden="true">Ctrl+Enter</kbd>' : ''}
+                        </button>
+                    </div>
+                </form>
+                <section class="studio-output">
+                    <header class="studio-output-header">
+                        <div><h2 class="studio-output-title">${esc(design.output)}</h2>
+                            <div class="studio-output-meta"><span class="run-state" role="status"></span><span class="studio-run-summary"></span></div>
+                        </div>
+                        <div class="studio-result-actions"></div>
+                    </header>
+                    <p class="studio-empty">Run a request to see results here.</p>
+                    <div class="results"></div>
+                </section>
             </div>
-            </form>
-            <section class="studio-output" aria-labelledby="${panel.id}-output">
-                <h2 id="${panel.id}-output">${design.output}</h2>
-                <p class="studio-empty">Run a request to see results here.</p>
-                <div class="results"></div>
-            </section>`;
+            <footer class="studio-footer"><span class="studio-footer-source"></span><span>${mode === 'sql' ? 'Read-only SQL' : 'Local workspace'}</span></footer>
+            <dialog class="pipeline-dialog data-dialog studio-preview-dialog" aria-label="Source preview">
+                <form method="dialog"><button type="submit">Close</button></form>
+                <h2>Source preview</h2><div class="preview-content"></div>
+            </dialog>
+            <dialog class="pipeline-dialog studio-model-dialog" aria-label="Studio model settings">
+                <form method="dialog"><button type="submit">Done</button></form>
+                <h2>Model settings</h2>
+                <div class="studio-model">
+                    <label>Provider <select class="provider"><option value="">Workspace default</option>
+                        <option>Ollama</option><option>OpenAI</option><option>Anthropic</option><option>NVIDIA</option>
+                    </select></label>
+                    <label class="model-label" hidden>Model <input class="model" maxlength="128" value="" autocomplete="off"></label>
+                    <label class="key-label" hidden><span class="key-provider">API key</span><input type="password" class="key" placeholder="Use saved key from Integrations" autocomplete="off"></label>
+                    <button type="button" class="button studio-integrations">Manage API keys</button>
+                </div>
+            </dialog>`;
         $('#studio-dashboards').append(panel);
         const find = selector => panel.querySelector(selector);
-        const stageWorkflow = view.id === 'pipelines' ? studioProjects(panel, (name, result) => {
-            renderStudioResult(find('.results'), name, result);
-            find('.studio-empty').hidden = true;
-        }) : null;
-        if (view.id === 'pipelines') {
-            const legacy = document.createElement('details');
-            legacy.innerHTML = `<summary>Import legacy project data</summary>
-                <label>Manifest in the open folder <input class="legacy-manifest" placeholder="project/manifest.json"></label>
-                <button class="button" type="button">Import manifest</button>
-                <p role="status"></p>`;
-            find('.studio-request').append(legacy);
-            const button = legacy.querySelector('button');
-            const status = legacy.querySelector('[role=status]');
-            button.onclick = async () => {
-                const path = legacy.querySelector('input').value.trim().replaceAll('\\', '/').replace(/^folder\//, '');
-                if (!path) { status.textContent = 'Enter the manifest path'; return; }
-                button.disabled = true;
-                try {
-                    const result = await runWorkspaceJob('/api/jobs/studio-legacy', {path:'folder/'+path});
-                    renderStudioResult(find('.results'), 'Legacy project import', result);
-                    find('.studio-empty').hidden = true;
-                    find('.source').value = 'active';
-                    await preview();
-                    status.textContent = result.text;
-                } catch (error) { status.textContent = error.message; }
-                finally { button.disabled = false; }
-            };
-        }
+        const request = find('.studio-request');
+        const editor = find('.studio-prompt textarea');
+        const source = find('.source');
         const inputInfo = find('.input-info');
-        const disclosure = find('.source-preview');
-        disclosure.open = true;
-        if (view.id === 'pipelines') {
-            const canvas = document.createElement('button');
-            canvas.type = 'button';
-            canvas.className = 'workflow-link';
-            canvas.textContent = 'Open active pipeline canvas →';
-            canvas.onclick = () => switchView('pipelines', true);
-            find('.studio-source').append(canvas);
-        }
-        const previewContent = find('.preview-content');
         const submit = find('.submit');
-        let revision = 0, hasInput = false, busy = false;
-        const updateButton = () => { submit.disabled = !runtime.ready || busy || !hasInput; };
+        const history = find('.studio-history');
+        const status = find('.run-state');
+        let input;
+        let revision = 0;
+        let historyRevision = 0;
+        let openedHistory = 0;
+        let busy = false;
+        let recipe;
+        let profileSignature;
+        let checked = new Set();
+        const method = find('.studio-method');
+        if (state.status?.table_name && mode !== 'pipelines') source.value = 'active';
+
+        function updateButton() {
+            const x = find('.studio-predictor');
+            const y = find('.studio-response');
+            const invalidMethod = method?.value && (!x.value || !y.value || x.value === y.value);
+            const profileEmpty = mode === 'explore' && !editor.value.trim() && find('.profile-selected').checked && !checked.size;
+            submit.disabled = Boolean(!runtime.ready || busy || !input || invalidMethod || profileEmpty);
+        }
+
+        function setStatus(text, state) {
+            status.textContent = text;
+            status.dataset.state = state || '';
+        }
+
+        async function loadHistory() {
+            const requestId = ++historyRevision;
+            try {
+                const {runs} = await api('GET', '/api/studio/runs?view=' + encodeURIComponent(mode));
+                if (requestId !== historyRevision) return;
+                history.replaceChildren(new Option('Run history', ''), ...runs.map(run => {
+                    const label = run.question.trim().replace(/\s+/g, ' ');
+                    return new Option(label.slice(0, 88) + ' · ' + new Date(run.created_at).toLocaleString(), run.id);
+                }));
+                history.value = '';
+            } catch (_) {
+                if (requestId === historyRevision) history.value = '';
+            }
+        }
+
+        function showResult(title, result) {
+            const provenance = result.dataset_name || input?.dataset_name || input?.name;
+            renderStudioResult(find('.results'), title, {...result, dataset_name: provenance});
+            loadHistory();
+        }
+
+        history.onchange = async () => {
+            if (!history.value || busy) return;
+            const id = history.value;
+            history.value = '';
+            const current = ++openedHistory;
+            try {
+                const run = await api('GET', '/api/studio/runs/' + encodeURIComponent(id));
+                if (current !== openedHistory || busy) return;
+                renderStudioResult(find('.results'), run.question, {
+                    ...run.result, dataset_name: run.result.dataset_name || run.source,
+                });
+            } catch (error) { if (current === openedHistory) showNotice(error.message); }
+        };
+
         async function preview() {
             const current = ++revision;
-            hasInput = false;
+            input = null;
             updateButton();
-            inputInfo.textContent = 'Loading input…';
-            disclosure.hidden = true;
-            previewContent.replaceChildren();
+            find('.preview-trigger').disabled = true;
+            inputInfo.textContent = 'Loading source…';
+            source.options[1].textContent = state.status?.dataset_name || state.status?.table_name || 'Active dataset';
             try {
-                const input = await api('GET', '/api/studio/input?view=' + view.id + '&use_active=' + (find('.source').value === 'active'));
+                const result = await api('GET', '/api/studio/input?view=' + mode + '&use_active=' + (source.value === 'active'));
                 if (revision !== current) return;
-                const name = document.createElement('strong');
-                name.textContent = input.name;
-                inputInfo.replaceChildren(name, ' · ' + fmt(input.rows) + ' rows · ' + fmt(input.columns.length) + ' columns' +
-                    (view.id === 'explore' ? ' · ' + fmt(input.missing) + ' missing values' : ''));
-                if (view.id === 'sql') {
-                    const schema = document.createElement('div');
-                    schema.className = 'studio-shortcuts';
-                    for (const table of input.tables) {
-                        const button = document.createElement('button');
-                        button.type = 'button';
-                        button.className = 'workflow-link';
-                        button.textContent = table;
-                        button.onclick = () => {
-                            find('textarea').value = 'Return five rows from the table "' + table + '".';
-                            find('textarea').focus();
-                        };
-                        schema.append(button);
+                input = result;
+                const name = input.dataset_name || input.name;
+                inputInfo.textContent = name + ' · ' + fmt(input.rows) + ' rows · ' + fmt(input.columns.length) + ' columns';
+                find('.studio-footer-source').textContent = name;
+                if (mode === 'explore') {
+                    const signature = JSON.stringify([source.value, name, input.columns]);
+                    if (profileSignature !== signature) {
+                        checked = new Set(input.columns.slice(0, 1));
+                        profileSignature = signature;
                     }
-                    previewContent.append(schema);
-                } else if (view.id === 'explore') {
-                    previewContent.append(studioTable({columns: ['Field', 'Type', 'Missing'],
-                        data: input.fields.map(field => [field.name, field.type, field.missing])}));
-                    const field = document.createElement('select');
-                    field.setAttribute('aria-label', 'Sample distribution field');
-                    field.replaceChildren(...input.preview.columns.map((name, index) => new Option(name, index)));
-                    const distribution = document.createElement('div');
-                    const draw = () => {
-                        const counts = new Map();
-                        for (const row of input.preview.data) {
-                            const value = String(row[Number(field.value)] ?? 'Missing');
-                            counts.set(value, (counts.get(value) || 0) + 1);
-                        }
-                        distribution.replaceChildren(studioTable({columns: ['Sample value', 'Count'],
-                            data: [...counts].sort((a, b) => b[1] - a[1])}));
-                    };
-                    field.onchange = draw;
-                    draw();
-                    previewContent.append(field, distribution);
-                }
-                if (view.id !== 'explore') previewContent.append(studioTable(input.preview));
-                disclosure.hidden = false;
-                hasInput = true;
+                    studioFields(panel, input, checked, updateButton);
+                    find('.profile-selected').onchange();
+                } else if (mode === 'data') {
+                    const numeric = (input.fields || []).filter(field => /number|numeric|decimal|integer|float|double/i.test(field.type));
+                    for (const [index, field] of ['.studio-predictor', '.studio-response'].entries()) {
+                        const select = find(field);
+                        const currentValue = select.value;
+                        select.replaceChildren(...numeric.map(column => new Option(column.name)));
+                        select.value = numeric.some(column => column.name === currentValue) ? currentValue : numeric[index]?.name || '';
+                    }
+                } else if (mode === 'sql') studioSchema(panel, input);
+                find('.preview-trigger').disabled = false;
             } catch (error) { if (revision === current) inputInfo.textContent = error.message; }
             updateButton();
         }
-        find('.source').onchange = preview;
-        if (view.id === 'sql') {
-            const label = document.createElement('label');
-            label.className = 'sql-chart-option';
-            label.innerHTML = '<input type="checkbox" class="with-chart"> Include a chart in the answer';
-            find('.studio-prompt').append(label);
+
+        source.onchange = preview;
+        find('.preview-trigger').onclick = () => {
+            if (!input) return;
+            find('.preview-content').replaceChildren(studioTable(input.preview));
+            find('.studio-preview-dialog').showModal();
+        };
+        if (mode === 'explore') find('.profile-selected').onchange = () => {
+            const checkedOnly = find('.profile-selected').checked;
+            for (const box of find('.studio-fields').querySelectorAll('input')) box.disabled = !checkedOnly;
+            updateButton();
+        };
+        if (method) {
+            method.onchange = () => {
+                find('.studio-method-fields').hidden = !method.value;
+                editor.closest('label').firstChild.textContent = method.value ? 'Run name (optional)' : 'Instructions';
+                editor.placeholder = method.value ? studioMethods[method.value] : design.prompt;
+                updateButton();
+            };
+            find('.studio-predictor').onchange = find('.studio-response').onchange = updateButton;
         }
-        if (view.id === 'pipelines') {
-            const builder = document.createElement('div');
-            builder.className = 'studio-shortcuts';
+        editor.addEventListener('input', updateButton);
+
+        let stageWorkflow;
+        if (mode === 'pipelines') {
+            stageWorkflow = studioProjects(panel, showResult);
+            const legacy = studioElement('details');
+            legacy.innerHTML = '<summary>Import legacy project data</summary>' +
+                '<label>Manifest in the open folder <input class="legacy-manifest" placeholder="project/manifest.json"></label>' +
+                '<button class="button" type="button">Import manifest</button><p role="status"></p>';
+            find('.studio-options').append(legacy);
+            const button = legacy.querySelector('button');
+            const legacyStatus = legacy.querySelector('[role="status"]');
+            button.onclick = async () => {
+                const path = legacy.querySelector('input').value.trim().replaceAll('\\', '/').replace(/^folder\//, '');
+                if (!path) { legacyStatus.textContent = 'Enter the manifest path.'; return; }
+                button.disabled = true;
+                try {
+                    const result = await runWorkspaceJob('/api/jobs/studio-legacy', {path: 'folder/' + path});
+                    showResult('Legacy project import', result);
+                    source.value = 'active';
+                    await preview();
+                    legacyStatus.textContent = result.text;
+                } catch (error) { legacyStatus.textContent = error.message; }
+                finally { button.disabled = false; }
+            };
+            const builder = studioElement('div', null, 'studio-shortcuts');
             builder.setAttribute('role', 'group');
-            builder.setAttribute('aria-label', 'Append workflow steps');
-            for (const [name, instruction] of Object.entries({
+            builder.setAttribute('aria-label', 'Append workflow instructions');
+            for (const [label, instruction] of Object.entries({
                 Profile: 'Profile the active dataset.', Clean: 'Clean missing and duplicate values.',
-                Transform: 'Transform the data and summarize the changes.', Chart: 'Visualize the result.'
+                Transform: 'Transform the data and summarize the changes.', Chart: 'Visualize the result.',
             })) {
-                const step = document.createElement('button');
-                step.type = 'button';
-                step.className = 'workflow-link';
-                step.textContent = '+ ' + name;
-                step.onclick = () => {
-                    const editor = find('textarea');
+                builder.append(studioButton('+ ' + label, () => {
                     editor.value = [editor.value.trimEnd(), instruction].filter(Boolean).join('\n');
                     editor.focus();
-                };
-                builder.append(step);
+                }));
             }
-            find('.studio-prompt').append(builder);
+            find('.studio-prompt').after(builder);
+            find('.studio-actions').append(studioButton('Open pipeline canvas', () => switchView('pipelines', true), 'studio-canvas-link'));
         }
-        find('.provider').onchange = () => {
-            const provider = find('.provider').value;
-            find('.key-label').hidden = provider === 'Ollama';
-            find('.key-provider').textContent = provider + ' API key';
-            find('.key').value = '';
-            find('.model').value = {Ollama: 'qwen3:4b', OpenAI: 'gpt-4o-mini',
-                NVIDIA: 'nvidia/nemotron-3-ultra-550b-a55b'}[provider];
+        for (const example of design.presets) {
+            const title = typeof example === 'string' ? example : example.title;
+            const button = studioButton(title, () => {
+                if (mode === 'explore') find('.studio-extra-prompt').open = true;
+                if (method && method.value) { method.value = ''; method.onchange(); }
+                editor.value = title;
+                recipe = typeof example === 'string' ? null : example;
+                updateButton();
+                editor.focus();
+            });
+            find('.studio-presets').append(button);
+        }
+
+        const provider = find('.provider');
+        const model = find('.model');
+        const key = find('.key');
+        provider.onchange = () => {
+            const name = provider.value;
+            find('.model-label').hidden = !name;
+            find('.key-label').hidden = !name || name === 'Ollama';
+            find('.key-provider').textContent = name + ' API key';
+            key.value = '';
+            model.value = {Ollama: 'qwen3:4b', OpenAI: 'gpt-4o-mini', Anthropic: 'claude-sonnet-5',
+                NVIDIA: 'nvidia/nemotron-3-ultra-550b-a55b'}[name] || '';
         };
-        find('.model').addEventListener('invalid', event => { event.target.closest('details').open = true; });
-        for (const prompt of design.presets) {
-            const chip = document.createElement('button');
-            chip.className = 'workflow-link';
-            chip.type = 'button';
-            chip.textContent = prompt;
-            chip.onclick = () => { find('.studio-prompt textarea').value = prompt; find('.studio-prompt textarea').focus(); };
-            find('.studio-presets').append(chip);
-        }
-        find('form').onsubmit = async event => {
+        const settings = find('.studio-model-dialog');
+        find('.studio-integrations').onclick = () => {
+            settings.close();
+            switchView('settings', true);
+            activateSettingsTab('integrations', true);
+        };
+
+        request.onsubmit = async event => {
             event.preventDefault();
-            if (!runtime.ready || !hasInput || busy) return;
+            if (submit.disabled) return;
+            const instructions = editor.value.trim();
+            const payload = {view: mode, question: instructions, use_active: source.value === 'active'};
+            if (provider.value) {
+                if (!model.value.trim()) { settings.showModal(); model.focus(); return; }
+                payload.provider = provider.value;
+                payload.model = model.value.trim();
+                if (provider.value !== 'Ollama' && key.value.trim()) payload.key = key.value.trim();
+            }
+            if (mode === 'sql') payload.charts = find('.with-chart').checked;
+            if (mode === 'explore' && !instructions) {
+                payload.profile = {columns: find('.profile-selected').checked ? [...checked] : [],
+                    distributions: find('.profile-distributions').checked};
+                payload.question = 'Profile ' + (input.dataset_name || input.name);
+            } else if (method?.value) {
+                const x = find('.studio-predictor').value;
+                const y = find('.studio-response').value;
+                payload.actions = [{op: method.value, x, y}];
+                payload.question = instructions ? 'Analysis: ' + instructions : studioMethods[method.value] + ' · ' + x + ' and ' + y;
+            } else if (recipe && recipe.title === instructions) {
+                payload.actions = recipe.actions;
+            } else if (!instructions) {
+                editor.focus();
+                setStatus(mode === 'sql' ? 'Enter a query or request.' : 'Enter your instructions.', 'error');
+                return;
+            }
+            const title = method?.value && instructions ? instructions : payload.question;
+            openedHistory++;
             busy = true;
+            source.disabled = history.disabled = true;
             updateButton();
-            const question = find('textarea').value.trim();
-            const status = find('.run-state');
-            status.textContent = 'Running…';
+            setStatus('Running…', 'running');
             try {
-                const result = await runWorkspaceJob('/api/jobs/studio', {view: view.id, question,
-                    provider: find('.provider').value, model: find('.model').value.trim(),
-                    key: find('.provider').value !== 'Ollama' ? find('.key').value || null : null,
-                    charts: Boolean(find('.with-chart')?.checked), use_active: find('.source').value === 'active'});
-                renderStudioResult(find('.results'), question, result);
-                if (find('.source').value === 'active') stageWorkflow?.(result);
-                find('.studio-empty').hidden = true;
-                status.textContent = 'Complete';
-            } catch (error) { status.textContent = error.message; }
-            finally { busy = false; updateButton(); }
+                const result = await runWorkspaceJob('/api/jobs/studio', payload);
+                showResult(title, result);
+                if (payload.use_active) stageWorkflow?.(result);
+            } catch (error) { setStatus(error.message, 'error'); }
+            finally {
+                busy = false;
+                source.disabled = history.disabled = false;
+                updateButton();
+                refreshQuota();
+            }
         };
-        studioDashboards.set(view.id, {panel, preview});
+        if (mode === 'sql') editor.addEventListener('keydown', event => {
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                event.preventDefault();
+                request.requestSubmit();
+            }
+        });
+
+        studioDashboards.set(mode, {panel, preview, loadHistory, settings});
     }
 
     function showStudioDashboard() {
         const tab = studioChooser.querySelector('[aria-selected="true"]');
         if (!tab) return;
-        const {panel, preview} = studioDashboards.get(tab.dataset.studio);
+        const {panel, preview, loadHistory} = studioDashboards.get(tab.dataset.studio);
+        $('#studio-model-settings').disabled = false;
         preview();
+        loadHistory();
         for (const chart of panel.querySelectorAll('.js-plotly-plot')) {
             Plotly.Plots.resize(chart).catch(() => { /* A dashboard may be hidden while resizing. */ });
         }
@@ -2549,6 +5240,11 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         showStudioDashboard();
     }
+
+    $('#studio-model-settings').addEventListener('click', () => {
+        const tab = studioChooser.querySelector('[aria-selected="true"]');
+        if (tab) studioDashboards.get(tab.dataset.studio)?.settings.showModal();
+    });
 
     studioChooser.addEventListener('click', event => {
         const tab = event.target.closest('[role="tab"]');
@@ -2771,7 +5467,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     const dataView = {
-        revision: 0, source: null, table: '', columns: [], rows: [], visible: [], selected: null,
+        revision: 0, source: null, table: '', columns: [], rows: [], visible: [], selected: null, totalRows: null,
         anchor: null, layout: null, layoutKey: '', rowOffsets: null, filters: new Map(),
         edits: new Map(), undo: [], redo: [], dirty: false, loading: false, complete: false, sort: null, search: '',
     };
@@ -2813,7 +5509,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function sheetColumnWidth(col) {
-        return dataView.layout.widths[col] ?? Math.max(120, Math.min(260, dataView.columns[col].length * 8 + 44));
+        return dataView.layout.widths[col] ?? Math.max(72, Math.min(236, dataView.columns[col].length * 7 + 37));
     }
 
     function sheetRowSize(row) {
@@ -3016,10 +5712,18 @@ document.addEventListener('DOMContentLoaded', () => {
             button.type = 'button';
             button.dataset.sort = index;
             button.disabled = !dataView.complete;
-            button.textContent = columnLetter(index) + ' · ' + column;
+            button.title = column + ' · Column ' + columnLetter(index);
+            const kind = document.createElement('span');
+            kind.className = 'sheet-column-kind';
+            kind.setAttribute('aria-hidden', 'true');
+            kind.hidden = true;
+            const name = document.createElement('span');
+            name.className = 'sheet-column-name';
+            name.textContent = column;
+            button.append(kind, name);
             const menu = document.createElement('button');
             menu.className = 'column-options';
-            menu.textContent = dataView.filters.has(index) ? '●' : '⋯';
+            menu.toggleAttribute('data-filtered', dataView.filters.has(index));
             menu.disabled = !dataView.complete;
             menu.setAttribute('aria-label', 'Options for ' + column);
             menu.onclick = () => {
@@ -3039,7 +5743,19 @@ document.addEventListener('DOMContentLoaded', () => {
         table.createTBody().setAttribute('role', 'rowgroup');
         sheet.setAttribute('aria-colcount', dataView.columns.length + 1);
         sheet.replaceChildren(table);
+        updateSheetColumnKinds();
         applySheetLayout();
+    }
+
+    function updateSheetColumnKinds() {
+        const types = new Map((dataView.dictionary || []).filter(field => field.table === dataView.table)
+            .map(field => [field.name, field.dtype || '']));
+        sheet.querySelectorAll('.sheet-column-kind').forEach((marker, column) => {
+            const type = types.get(dataView.columns[column]) || '';
+            marker.textContent = /int|float|double|number|decimal|numeric/i.test(type) ? '#' :
+                /str|char|text|categor|object/i.test(type) ? 'A' : '';
+            marker.hidden = !marker.textContent;
+        });
     }
 
     function applySheetLayout() {
@@ -3054,7 +5770,7 @@ document.addEventListener('DOMContentLoaded', () => {
         $('#data-wrap').checked = layout.wrap;
         const table = sheet.querySelector('.sheet-table');
         if (!table) return;
-        const sizes = [scaleSheetSize(58), ...columns.map((_, index) => scaleSheetSize(sheetColumnWidth(index)))];
+        const sizes = [scaleSheetSize(44), ...columns.map((_, index) => scaleSheetSize(sheetColumnWidth(index)))];
         table.querySelectorAll('col').forEach((col, index) => { col.style.width = sizes[index] + 'px'; });
         table.querySelectorAll('[data-resize="column"]').forEach((handle, index) => {
             handle.setAttribute('aria-valuenow', sheetColumnWidth(index));
@@ -3077,13 +5793,37 @@ document.addEventListener('DOMContentLoaded', () => {
         for (const control of $$('#data-bold, #data-italic, #data-align, #data-number, #data-clear-format, #data-width, #data-height, #data-size'))
             control.disabled = !selected;
         $('#data-fill').disabled = !range || range.top === range.bottom;
+        $('#data-paste-cells').disabled = !range || !dataView.complete;
+    }
+
+    function updateDatasetValidation() {
+        const status = state.status;
+        const active = Boolean(dataView.table && dataView.table === status?.table_name);
+        const analyze = $('#analyze-table');
+        analyze.disabled = !dataView.table || active;
+        analyze.toggleAttribute('data-analysis-active', active);
+        analyze.textContent = active ? 'Active for analysis' : 'Analyze this table';
+        const validation = (status?.validation_status || 'unvalidated').replaceAll('_', ' ');
+        setStatus(active ? validation.charAt(0).toUpperCase() + validation.slice(1) :
+            dataView.table ? 'Validation unavailable for this table' : '');
+        const completeness = $('#dataset-completeness');
+        completeness.hidden = !active || status.quality_score == null;
+        completeness.textContent = completeness.hidden ? '' : fmt(status.quality_score) + '% complete';
     }
 
     function updateSheetStatus() {
-        const { rows, visible, edits, complete, loading } = dataView;
-        $('#data-state').textContent = loading ? 'Loading rows · ' + fmt(rows.length) + ' loaded'
-            : fmt(visible.length) + (dataView.search ? ' matching rows' : ' rows')
-              + (edits.size ? ' · ' + fmt(edits.size) + (dataView.dirty ? ' edited cells · CSV draft' : ' edited cells · CSV saved') : '');
+        const { rows, columns, totalRows, visible, edits, complete, loading } = dataView;
+        const dimensions = totalRows == null ? '' :
+            fmt(totalRows) + (totalRows === 1 ? ' row' : ' rows') + ' · ' +
+            fmt(columns.length) + (columns.length === 1 ? ' column' : ' columns');
+        $('#dataset-header-dimensions').textContent = dimensions;
+        const filtered = Boolean(dataView.search || dataView.filters.size);
+        $('#data-search-form').toggleAttribute('data-filter-active', filtered);
+        $('#data-state').textContent = [
+            dimensions,
+            loading ? 'Loading ' + fmt(rows.length) + ' rows' : filtered ? fmt(visible.length) + ' shown' : '',
+            edits.size ? fmt(edits.size) + (dataView.dirty ? ' edited · CSV draft' : ' edited · CSV saved') : '',
+        ].filter(Boolean).join(' · ');
         $('#data-undo').disabled = !dataView.undo.length;
         $('#data-redo').disabled = !dataView.redo.length;
         for (const control of $$('#data-search, #data-find, #data-save')) control.disabled = !complete;
@@ -3098,7 +5838,8 @@ document.addEventListener('DOMContentLoaded', () => {
         $('#data-address').value = cell ? (address(first) === address(cell) ? address(cell) : address(first) + ':' + address(cell)) : '';
         syncSheetFormatControls();
         const range = sheetRange();
-        $('#selection-info').textContent = range ? (range.bottom - range.top + 1) + ' rows × ' + (range.right - range.left + 1) + ' columns' : '';
+        $('#selection-info').textContent = range && (range.top !== range.bottom || range.left !== range.right) ?
+            (range.bottom - range.top + 1) + ' rows × ' + (range.right - range.left + 1) + ' columns selected' : '';
     }
 
     function updateSheetOrder() {
@@ -3132,13 +5873,11 @@ document.addEventListener('DOMContentLoaded', () => {
         const tableName = $('#data-table-select').value;
         const layoutKey = 'cipher-sheet:' + JSON.stringify([state.status?.source_paths, state.status?.snapshot_id, tableName]);
         Object.assign(dataView, {
-            table: tableName, columns: [], rows: [], visible: [], edits: new Map(), undo: [], redo: [],
+            table: tableName, columns: [], rows: [], totalRows: null, visible: [], edits: new Map(), undo: [], redo: [],
             selected: null, anchor: null, layoutKey, layout: readSheetLayout(layoutKey), rowOffsets: null,
             sort: null, search: '', filters: new Map(), dirty: false, loading: !!tableName, complete: false,
         });
-        const analyze = $('#analyze-table');
-        analyze.disabled = !tableName || tableName === state.status?.table_name;
-        analyze.textContent = tableName && analyze.disabled ? 'Active for analysis' : 'Analyze this table';
+        updateDatasetValidation();
         $('#data-search').value = '';
         sheet.replaceChildren();
         sheet.removeAttribute('aria-activedescendant');
@@ -3147,7 +5886,7 @@ document.addEventListener('DOMContentLoaded', () => {
         syncSheetValue();
         updateSheetStatus();
         if (!tableName) return;
-        const params = new URLSearchParams({ table_name: tableName, page_size: 500 });
+        const params = new URLSearchParams({ table_name: tableName, page_size: workspaceSettings.preview_rows || 500 });
         try {
             let page = 1;
             let totalPages;
@@ -3158,6 +5897,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 totalPages = result.total_pages;
                 if (page === 1) {
                     dataView.columns = result.columns;
+                    dataView.totalRows = result.total_rows;
                     buildSheet();
                 }
                 const offset = dataView.rows.length;
@@ -3170,6 +5910,8 @@ document.addEventListener('DOMContentLoaded', () => {
             dataView.complete = true;
             dataView.loading = false;
             sheet.querySelectorAll('[data-sort], .column-options').forEach(button => { button.disabled = false; });
+            if (!dataView.selected && dataView.visible.length && dataView.columns.length) selectSheetCell(dataView.visible[0], 0);
+            else syncSheetValue();
             updateSheetStatus();
         } catch (error) {
             if (request !== dataView.revision) return;
@@ -3313,37 +6055,17 @@ document.addEventListener('DOMContentLoaded', () => {
         for (let row = range.top; row <= range.bottom; row++) {
             const values = [];
             for (let col = range.left; col <= range.right; col++) {
-                const text = String(sheetCell(dataView.visible[row], col) ?? '');
-                values.push(/[\t\r\n"]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text);
+                values.push(String(sheetCell(dataView.visible[row], col) ?? ''));
             }
-            lines.push(values.join('\t'));
+            lines.push(CipherDelimited.tsvFormatRow(values));
         }
         return lines.join('\r\n');
-    }
-
-    function parseSheetClipboard(text) {
-        const rows = [[]];
-        const field = /"(?:[^"]|"")*"(?=\t|\r|\n|$)|[^\t\r\n]*/y;
-        let offset = 0;
-        while (offset <= text.length) {
-            field.lastIndex = offset;
-            const value = field.exec(text)[0];
-            rows.at(-1).push(value.startsWith('"') && value.endsWith('"') && value.length > 1
-                ? value.slice(1, -1).replaceAll('""', '"') : value);
-            offset = field.lastIndex;
-            if (offset === text.length) break;
-            if (text[offset] === '\t') { offset++; continue; }
-            offset += text.startsWith('\r\n', offset) ? 2 : 1;
-            if (offset < text.length) rows.push([]);
-            else break;
-        }
-        return rows;
     }
 
     function pasteSheetSelection(text) {
         const { visible, columns } = dataView;
         const { top, left } = sheetRange();
-        const rows = parseSheetClipboard(text);
+        const rows = text ? CipherDelimited.tsvParseRows(text) : [['']];
         if (top + rows.length > visible.length || rows.some(row => left + row.length > columns.length)) {
             showNotice('The pasted range extends past the sheet. Select a cell with more room.');
             return;
@@ -3357,16 +6079,19 @@ document.addEventListener('DOMContentLoaded', () => {
         dataView.source = source;
         const options = $('#data-table-select');
         const fields = $('#data-dictionary');
+        dataView.dictionary = [];
         fields.replaceChildren();
         options.replaceChildren();
         (state.status.profile?.tables || [state.status.table_name]).filter(Boolean).forEach(table => {
-            options.add(new Option(table, table));
+            const label = table === source.table_name ? source.dataset_name || table : table;
+            options.add(new Option(label, table));
         });
         const signature = status => JSON.stringify([status?.source_paths, status?.snapshot_id, status?.table_name, status?.profile?.tables]);
         const keepSheet = signature(source) === dataView.signature && [...options.options].some(option => option.value === dataView.table);
         options.value = keepSheet ? dataView.table : state.status.table_name || '';
         dataView.signature = signature(source);
         if (!keepSheet) fetchTable();
+        else updateDatasetValidation();
         const relationships = $('#dataset-relationship-list');
         relationships.replaceChildren();
         (state.status.candidate_joins || []).slice(0, 8).forEach(candidate => {
@@ -3387,6 +6112,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const dictionary = await api('GET', '/api/pipeline/dictionary');
             if (dataView.source !== source) return;
             dataView.dictionary = dictionary.fields || [];
+            updateSheetColumnKinds();
             drawTable(fields, ['table', 'column', 'type', 'role', '% missing'], (dictionary.fields || []).map(field => ({
                 table: field.table, column: field.name, type: field.dtype, role: field.role, '% missing': field.missing_pct,
             })));
@@ -3444,101 +6170,934 @@ document.addEventListener('DOMContentLoaded', () => {
         profileButton.setAttribute('aria-expanded', 'false');
     }
 
-    function showProfilePage(name) {
-        const previous = profilePages.find(page => !page.hidden)?.dataset.profilePage;
-        const target = profilePages.find(page => page.dataset.profilePage === name);
-        if (!target) return;
-        for (const page of profilePages) page.hidden = page !== target;
-        const returnButton = name === 'main' && previous !== 'main'
-            ? target.querySelector(`[data-profile-open="${previous}"]`) : null;
-        (returnButton || target.querySelector('button')).focus({ preventScroll: true });
-    }
-
-    function openProfileMenu(page = 'main') {
+    function openProfileMenu() {
         profileMenu.hidden = false;
         profileMenu.inert = false;
         profileButton.setAttribute('aria-expanded', 'true');
-        showProfilePage(page);
+        profileMenu.querySelector('button').focus({preventScroll: true});
     }
 
     const quotaMeter = $('#token-meter');
-    const quotaPanel = $('#quota-panel');
-    const quotaLimit = $('#quota-limit');
-    let quotaSnapshot, quotaTimer;
+    const settingsQuotaStatus = $('#settings-quota-status');
+    const usagePanel = $('#token-usage-panel');
 
-    function updateQuotaLabel({used, limit, day}) {
+    function positionUsagePanel() {
+        const button = quotaMeter.getBoundingClientRect();
+        const width = Math.min(278, innerWidth - 24);
+        usagePanel.style.left = Math.min(innerWidth - width - 12, Math.max(12, button.right - width)) + 'px';
+        usagePanel.style.bottom = Math.max(12, innerHeight - button.top + 8) + 'px';
+    }
+    usagePanel.addEventListener('beforetoggle', event => {
+        if (event.newState === 'open') { positionUsagePanel(); refreshQuota(); }
+    });
+    window.addEventListener('resize', () => {
+        if (usagePanel.matches(':popover-open')) positionUsagePanel();
+    });
+    $('#usage-manage').addEventListener('click', () => {
+        usagePanel.hidePopover();
+        switchView('settings', true);
+        activateSettingsTab('ai-usage', true);
+    });
+    let quotaSnapshot, quotaTimer;
+    let quotaReceivedAt = 0;
+    let quotaRequest = 0;
+
+    function quotaExhausted() {
+        return quotaSnapshot?.exhausted === true;
+    }
+
+    function allowQuestion() {
+        if (!quotaExhausted()) return true;
+        showNotice('Token allowance exhausted. Check Token Core for the reset time.');
+        return false;
+    }
+
+    function syncQuotaControls() {
+        const disabled = workInProgress || quotaExhausted();
+        sendPrompt.disabled = disabled;
+        $$('[data-retry-answer]').forEach(button => { button.disabled = disabled; });
+    }
+
+    function updateQuotaLabel() {
         clearTimeout(quotaTimer);
-        const reset = new Date(day + 'T00:00:00');
-        reset.setHours(24, 0, 0, 0);
-        const left = reset.getTime() - Date.now();
-        const minutes = Math.max(0, Math.ceil(left / 60000));
-        const countdown = minutes >= 60 ? Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm' : minutes + 'm';
-        const remaining = Math.max(0, 100 * (limit - used) / limit);
-        const percentLeft = remaining > 0 && remaining < 1 ? '<1' : Math.floor(remaining);
-        const label = percentLeft + '% remaining · Resets in ' + countdown;
-        quotaMeter.setAttribute('aria-label', label + '. Edit token quota');
-        $('#quota-label').textContent = label;
-        $('.quota-caption').textContent = 'Chat tokens · ' + percentLeft + '% left';
-        quotaTimer = minutes <= 1
-            ? setTimeout(refreshQuota, Math.max(1000, left))
-            : setTimeout(() => updateQuotaLabel(quotaSnapshot), left % 60000 || 60000);
+        const {used, limit, reset_at, server_now} = quotaSnapshot;
+        const percent = Math.max(0, 100 * (limit - used) / limit);
+        const remaining = (percent > 0 && percent < 1 ? '<1' : Math.floor(percent)) + '% left';
+        let reset = 'Starts with the first tokens used.';
+        let recharge = '—';
+        if (reset_at !== null) {
+            const left = reset_at - server_now - (performance.now() - quotaReceivedAt);
+            const minutes = Math.max(0, Math.ceil(left / 60000));
+            const countdown = minutes >= 60 ? Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm' : minutes + 'm';
+            reset = minutes ? 'Resets in ' + countdown : 'Resetting…';
+            const seconds = Math.max(0, Math.ceil(left / 1000));
+            recharge = seconds ? Math.floor(seconds / 3600) + 'h ' + Math.floor(seconds / 60) % 60 + 'm ' + seconds % 60 + 's' : 'Resetting…';
+            const interval = state.view === 'profile' && !document.hidden ? 1000 : 60000;
+            quotaTimer = left <= interval
+                ? setTimeout(refreshQuota, Math.max(100, left))
+                : setTimeout(updateQuotaLabel, left % interval || interval);
+        }
+        $('#quota-label').textContent = reset_at === null ? remaining : remaining + ' · ' + reset;
+        $('#usage-panel-remaining').textContent = remaining;
+        $('#usage-panel-reset').textContent = reset;
+        $('#settings-window-status').textContent = reset;
+        $('#profile-usage-remaining').textContent = remaining;
+        $('#profile-usage-countdown').textContent = recharge;
     }
 
     function renderQuota(quota) {
-        const {used, limit, day} = quota;
-        quotaMeter.hidden = false;
-        updateQuotaLabel(quota);
-        $('#quota-arc').setAttribute('stroke-dashoffset', Math.min(100, 100 * used / limit));
-        $('#quota-total').textContent = used.toLocaleString() + ' / ' + limit.toLocaleString() + ' used';
-        if (!quotaPanel.matches(':popover-open')) quotaLimit.value = limit;
-        if (used >= limit && quotaSnapshot?.day === day && quotaSnapshot.used < quotaSnapshot.limit) {
-            showNotice('Daily chat token budget reached. You can keep chatting.');
-        }
+        const {used, limit, reset_at, window_ms} = quota;
+        const wasExhausted = quotaSnapshot?.exhausted;
         quotaSnapshot = quota;
+        quotaReceivedAt = performance.now();
+        quotaMeter.hidden = false;
+        const charge = Math.max(0, (limit - used) / limit);
+        for (const element of [quotaMeter, $('#settings-core-preview'), $('#profile-core-preview')]) {
+            element.style.setProperty('--token-core-remaining', charge);
+        }
+        $('#profile-usage-consumed').textContent = fmt(used);
+        $('#profile-usage-allowance').textContent = fmt(limit);
+        $('#profile-usage-window').textContent = reset_at === null ? 'Starts with first use' : 'Started ' + profileTime(reset_at - window_ms);
+        $('#profile-usage-reset').textContent = profileTime(reset_at);
+        $('#settings-tokens-limit').textContent = limit.toLocaleString();
+        $('#usage-panel-progress').value = Math.min(100, 100 * used / limit);
+        updateQuotaLabel();
+        syncQuotaControls();
+        $('#settings-tokens-used').textContent = used.toLocaleString();
+        $('#settings-tokens-left').textContent = Math.max(0, limit - used).toLocaleString();
+        const progress = $('#settings-quota-progress');
+        progress.value = Math.min(100, 100 * used / limit);
+        progress.setAttribute('aria-valuetext', used.toLocaleString() + ' of ' + limit.toLocaleString() + ' tokens used');
+        settingsQuotaStatus.textContent = quota.exhausted ? 'Allowance exhausted. Check Token Core for the reset time.' : '';
+        if (quota.exhausted && wasExhausted === false) {
+            showNotice('Token allowance exhausted. Check Token Core for the reset time.');
+        }
     }
 
     async function refreshQuota() {
         if (!workspaceReady) return;
-        try { renderQuota(await api('GET', '/api/token-quota')); }
-        catch {
-            quotaMeter.hidden = true;
+        const request = ++quotaRequest;
+        try {
+            const quota = await api('GET', '/api/token-quota');
+            if (request === quotaRequest) renderQuota(quota);
+        } catch {
+            if (request !== quotaRequest) return;
+            settingsQuotaStatus.textContent = 'Token usage is temporarily unavailable.';
             clearTimeout(quotaTimer);
-            quotaTimer = setTimeout(refreshQuota, 60000);
+            quotaTimer = setTimeout(refreshQuota, quotaExhausted() ? 5000 : 60000);
         }
     }
     window.addEventListener('focus', refreshQuota);
-    quotaPanel.addEventListener('beforetoggle', event => {
-        if (event.newState === 'open') quotaLimit.value = quotaSnapshot.limit;
-    });
-    quotaPanel.addEventListener('submit', async event => {
-        event.preventDefault();
+
+    const modelSelect = $('#settings-model');
+    const modelStatus = $('#settings-model-status');
+    const modelSave = $('#settings-save-model');
+    const modelRefresh = $('#settings-refresh-models');
+    const analystOption = $('#settings-analyst-option');
+    const analystField = $('#settings-analyst');
+    let savedChatModel = null;
+    let savedAnalyst = false;
+
+    function updateModelSaveState() {
+        modelSave.disabled = savedChatModel === null ||
+            (modelSelect.value === savedChatModel && analystField.checked === savedAnalyst);
+    }
+
+    async function refreshSettingsModels() {
+        if (!workspaceReady || modelRefresh.disabled) return;
+        modelRefresh.disabled = modelSelect.disabled = modelSave.disabled = analystField.disabled = true;
+        modelStatus.textContent = 'Checking for installed models…';
         try {
-            const quota = await api('PUT', '/api/token-quota', {limit: quotaLimit.valueAsNumber});
-            quotaPanel.hidePopover();
-            renderQuota(quota);
-            quotaMeter.focus();
-        } catch (error) { showNotice(error.message); }
+            const {selected, models, connected, analyst} = await api('GET', '/api/chat-models');
+            savedChatModel = selected || '';
+            analystOption.hidden = typeof analyst !== 'boolean';
+            analystField.checked = savedAnalyst = analyst === true;
+            modelSelect.replaceChildren(new Option('Runtime default', ''));
+            for (const name of models) modelSelect.add(new Option(name, name));
+            if (selected && !models.includes(selected)) modelSelect.add(new Option(selected + ' (saved)', selected));
+            modelSelect.value = savedChatModel;
+            modelStatus.textContent = !connected ? 'Start Ollama, then refresh to see installed models.' :
+                models.length ? 'Model choices are saved for this workspace.' : 'No local models are installed in Ollama.';
+        } catch (error) {
+            modelStatus.textContent = error.message;
+        } finally {
+            modelRefresh.disabled = false;
+            modelSelect.disabled = savedChatModel === null;
+            analystField.disabled = analystOption.hidden;
+            updateModelSaveState();
+        }
+    }
+
+    modelRefresh.addEventListener('click', refreshSettingsModels);
+    modelSelect.addEventListener('change', updateModelSaveState);
+    analystField.addEventListener('change', updateModelSaveState);
+    $('#settings-model-form').addEventListener('submit', async event => {
+        event.preventDefault();
+        if (modelSave.disabled) return;
+        modelRefresh.disabled = modelSelect.disabled = modelSave.disabled = analystField.disabled = true;
+        try {
+            const options = { model: modelSelect.value || null };
+            if (!analystOption.hidden) options.analyst = analystField.checked;
+            const {selected, analyst} = await api('PUT', '/api/chat-models', options);
+            savedChatModel = selected || '';
+            savedAnalyst = analyst === true;
+            modelStatus.textContent = 'Chat model settings saved.';
+        } catch (error) {
+            modelStatus.textContent = error.message;
+        } finally {
+            modelRefresh.disabled = modelSelect.disabled = false;
+            analystField.disabled = analystOption.hidden;
+            updateModelSaveState();
+        }
     });
 
-    function renderProfileName(displayName) {
-        const name = typeof displayName === 'string' ? displayName.trim() : '';
-        greetingName = firstName(name || currentAccount?.name || '');
-        const label = name || 'Workspace owner';
+    const settingsView = $('#settings-view');
+    const settingsSearch = $('#settings-search');
+    const settingsSearchPopover = $('#settings-search-popover');
+    const settingsSearchStatus = $('#settings-search-status');
+    const settingsTabs = $$('[data-settings-tab]');
+    const settingsPanels = $$('[data-settings-panel]');
+    const settingsSaveStatus = $('#settings-save-status');
+    const settingsResults = $('#settings-search-results');
+    let activeSettingsTab = 'general';
+    let settingsInfoRequest;
+    let settingsConnectionsRequest;
+    let settingsApiKeysRequest;
+    let settingsApiKeysLoaded = false;
+    let settingsConnectionsLoaded = false;
+    let settingsSaveQueue = Promise.resolve();
+
+    function applyWorkspaceSettings(changes) {
+        const prior = {...workspaceSettings};
+        Object.assign(workspaceSettings, changes);
+        const root = document.documentElement;
+        root.dataset.cipherDensity = workspaceSettings.density || 'comfortable';
+        root.toggleAttribute('data-cipher-reduced-motion', workspaceSettings.motion === 'reduced');
+        root.toggleAttribute('data-cipher-no-grid', workspaceSettings.canvas_grid === false);
+        root.style.setProperty('--cipher-editor-size', (workspaceSettings.editor_size || 13) + 'px');
+        if (prior.interface_size !== workspaceSettings.interface_size) {
+            setTextSize({small: 11, default: 13, large: 16}[workspaceSettings.interface_size] || 13);
+        }
+        if (prior.sidebar !== workspaceSettings.sidebar) {
+            const remembered = localStorage.getItem(sidebarStorageKey);
+            sidebarCollapsed = workspaceSettings.sidebar === 'expanded' ? false :
+                workspaceSettings.sidebar === 'collapsed' ? true : remembered === null ? null : remembered === 'true';
+            updateContextSidebar();
+            positionSidebarHighlight();
+        }
+        if (prior.allow_web !== workspaceSettings.allow_web || prior.web_default !== workspaceSettings.web_default) {
+            setWebSearch(workspaceSettings.web_default === true);
+            webButton.disabled = workspaceSettings.allow_web === false || workInProgress;
+        }
+        if (prior.theme !== workspaceSettings.theme || prior.accent !== workspaceSettings.accent) {
+            saveTheme(workspaceSettings.theme || storedTheme());
+        }
+        for (const control of settingsView.querySelectorAll('[data-setting]')) {
+            const value = workspaceSettings[control.dataset.setting];
+            control.disabled = value === undefined;
+            if (value === undefined) continue;
+            if (control.type === 'checkbox') control.checked = value;
+            else control.value = value;
+        }
+    }
+
+    function setSettingsSaveStatus(message, error = false) {
+        settingsSaveStatus.textContent = message;
+        settingsSaveStatus.classList.toggle('sr-only', !error);
+        settingsSaveStatus.toggleAttribute('data-error', error);
+    }
+
+    function writeWorkspaceSettings(method, path, values, feedback = true) {
+        if (!settingsAvailable) return Promise.resolve();
+        if (feedback) setSettingsSaveStatus('Saving…');
+        const run = settingsSaveQueue.then(async () => {
+            try {
+                const saved = await api(method, path, values);
+                applyWorkspaceSettings(saved);
+                if (method === 'POST' && values.tab === 'ai-usage') {
+                    await api('PUT', '/api/chat-models', {model: null, analyst: false});
+                    await refreshSettingsModels();
+                }
+                if (feedback) setSettingsSaveStatus('Saved');
+            } catch (error) {
+                if (feedback) {
+                    applyWorkspaceSettings({});
+                    setSettingsSaveStatus(error.message, true);
+                }
+            }
+        });
+        settingsSaveQueue = run;
+        return run;
+    }
+
+    function saveWorkspaceSettings(values, feedback = true) {
+        return writeWorkspaceSettings('PUT', '/api/settings/preferences', values, feedback);
+    }
+
+    function activateSettingsTab(key, focus = false) {
+        const selected = settingsTabs.find(tab => tab.dataset.settingsTab === key);
+        const panel = settingsPanels.find(item => item.dataset.settingsPanel === key);
+        if (!selected || !panel) return;
+        const changed = key !== activeSettingsTab;
+        activeSettingsTab = key;
+        settingsTabs.forEach(tab => {
+            tab.setAttribute('aria-selected', String(tab === selected));
+            tab.tabIndex = tab === selected ? 0 : -1;
+        });
+        settingsPanels.forEach(item => { item.hidden = item !== panel; });
+        if (focus) selected.focus({preventScroll: true});
+        selected.scrollIntoView({block: 'nearest', inline: 'nearest'});
+        positionSidebarHighlight(changed);
+        if (key === 'integrations') {
+            loadSettingsConnections();
+            loadSettingsApiKeys();
+        }
+        if (['workspace', 'about'].includes(key)) loadSettingsInfo();
+        if (key === 'account-privacy') renderSettingsAccount();
+        if (key === 'ai-usage') {
+            refreshSettingsModels();
+            refreshQuota();
+        }
+    }
+
+    for (const tab of settingsTabs) {
+        tab.addEventListener('click', () => activateSettingsTab(tab.dataset.settingsTab));
+        tab.addEventListener('keydown', event => {
+            const index = settingsTabs.indexOf(tab);
+            const offset = {'ArrowDown': 1, 'ArrowRight': 1, 'ArrowUp': -1, 'ArrowLeft': -1}[event.key];
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? settingsTabs.length - 1 :
+                offset ? (index + offset + settingsTabs.length) % settingsTabs.length : null;
+            if (next === null) return;
+            event.preventDefault();
+            activateSettingsTab(settingsTabs[next].dataset.settingsTab, true);
+        });
+    }
+
+    function clearSettingsSearch() {
+        settingsResults.replaceChildren();
+        settingsResults.hidden = settingsSearchStatus.hidden = true;
+    }
+
+    settingsSearch.addEventListener('input', () => {
+        clearSettingsSearch();
+        const query = settingsSearch.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+        if (!query.length) return;
+        const results = [];
+        for (const panel of settingsPanels) {
+            const key = panel.dataset.settingsPanel;
+            const category = settingsTabs.find(tab => tab.dataset.settingsTab === key)?.textContent.trim() || '';
+            for (const row of panel.querySelectorAll('.settings-row')) {
+                const label = row.querySelector('label, .setting-label, .settings-label, h3, strong')?.textContent.trim();
+                const group = row.closest('.settings-group')?.querySelector('h3')?.textContent || '';
+                const full = [category, group, row.textContent].join(' ').toLowerCase();
+                if (label && query.every(word => full.includes(word))) {
+                    const score = query.filter(word => label.toLowerCase().includes(word)).length;
+                    results.push({key, label, category, row, score});
+                }
+            }
+        }
+        settingsSearchStatus.textContent = results.length ? results.length + (results.length === 1 ? ' setting found' : ' settings found') : 'No matching settings.';
+        settingsSearchStatus.hidden = false;
+        results.sort((a, b) => b.score - a.score);
+        for (const {key, label, category, row} of results.slice(0, 12)) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = label + ' · ' + category;
+            button.addEventListener('click', () => {
+                settingsSearchPopover.hidePopover();
+                activateSettingsTab(key);
+                row.tabIndex = -1;
+                row.focus({preventScroll: true});
+                row.scrollIntoView({block: 'nearest'});
+            });
+            settingsResults.append(button);
+        }
+        settingsResults.hidden = !results.length;
+    });
+    settingsSearchPopover.addEventListener('toggle', event => {
+        if (event.newState !== 'closed') return;
+        settingsSearch.value = '';
+        clearSettingsSearch();
+    });
+    settingsSearchPopover.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || event.isComposing) return;
+        event.preventDefault();
+        settingsSearchPopover.hidePopover();
+        $('#settings-search-button').focus({preventScroll: true});
+    });
+    settingsSearch.addEventListener('keydown', event => {
+        if (event.isComposing || !['ArrowDown', 'Enter'].includes(event.key) || settingsResults.hidden) return;
+        event.preventDefault();
+        settingsResults.querySelector('button').focus();
+    });
+
+    settingsView.addEventListener('change', event => {
+        const control = event.target.closest('[data-setting]');
+        if (!control || !control.reportValidity()) return;
+        const value = control.type === 'checkbox' ? control.checked :
+            control.type === 'number' ? control.valueAsNumber : control.value;
+        saveWorkspaceSettings({[control.dataset.setting]: value});
+    });
+    settingsView.addEventListener('click', event => {
+        const button = event.target.closest('[data-settings-reset]');
+        if (!button || !settingsAvailable) return;
+        if (!window.confirm('Restore the defaults for this Settings tab?')) return;
+        writeWorkspaceSettings('POST', '/api/settings/preferences/reset', {tab: button.dataset.settingsReset});
+    });
+
+    function settingsDetails(container, fields) {
+        const detail = document.createElement('dl');
+        detail.className = 'settings-details';
+        for (const [label, value] of fields) {
+            if (value === null || value === undefined || value === '') continue;
+            const term = document.createElement('dt');
+            const description = document.createElement('dd');
+            term.textContent = label;
+            description.textContent = value;
+            detail.append(term, description);
+        }
+        container.replaceChildren(detail);
+    }
+
+    function loadSettingsInfo() {
+        if (!workspaceReady || settingsInfoRequest) return;
+        const workspace = $('#settings-workspace-details');
+        const about = $('#settings-about-details');
+        settingsInfoRequest = api('GET', '/api/settings/info').then(info => {
+            const size = Number.isFinite(info.storage_bytes)
+                ? (info.storage_bytes / 1048576).toLocaleString(undefined, {maximumFractionDigits: 1}) + ' MiB'
+                : 'Unavailable';
+            settingsDetails(workspace, [
+                ['Workspace', info.workspace_path],
+                ['Open working folder', info.working_folder],
+                ['Application data', info.app_data_path],
+                ['Local workspace storage', size],
+            ]);
+            settingsDetails(about, [
+                ['Version', info.version], ['Build', info.build], ['Platform', info.platform],
+                ['Architecture', info.architecture], ['Runtime', info.runtime], ['WebView2', info.webview_version],
+            ]);
+            $('#settings-licenses').textContent = info.license_available ? '' : 'The licence folder is unavailable in this installation.';
+        }).catch(error => {
+            workspace.textContent = about.textContent = error.message;
+        }).finally(() => { settingsInfoRequest = null; });
+    }
+
+    function renderSettingsAccount() {
+        settingsDetails($('#settings-account-details'), [
+            ['Workspace mode', accountMode ? 'Signed-in workspace' : 'Local workspace'],
+            ['Account', currentAccount?.name || currentAccount?.email],
+            ['Storage', 'Workspace files and chat history are stored on this device.'],
+        ]);
+        $('#settings-sign-out').hidden = !accountMode;
+        $('#settings-sign-out').closest('.settings-row').hidden = !accountMode;
+    }
+
+    function renderSettingsApiKey(provider, available) {
+        const row = $('#settings-api-key-template').content.firstElementChild.cloneNode(true);
+        const label = row.querySelector('label');
+        const input = row.querySelector('input');
+        const source = row.querySelector('.settings-api-key-source');
+        const save = row.querySelector('[type="submit"]');
+        const remove = row.querySelector('[type="button"]');
+        const status = row.querySelector('[role="status"]');
+        const endpoint = '/api/settings/api-keys/' + encodeURIComponent(provider.id);
+        const fieldId = 'settings-api-key-' + provider.id;
+        input.id = label.htmlFor = fieldId;
+        source.id = fieldId + '-source';
+        input.setAttribute('aria-describedby', source.id);
+        label.textContent = provider.label + ' API key';
+        input.disabled = save.disabled = !available;
+
+        function showKey(state) {
+            source.textContent = {
+                saved: 'Saved in Windows Credential Manager',
+                environment: 'Provided by environment variable',
+                none: 'No key configured',
+            }[state.source];
+            input.placeholder = state.stored ? 'Enter replacement key' : 'Enter API key';
+            save.textContent = state.stored ? 'Replace key' : 'Save key';
+            remove.hidden = !state.stored;
+        }
+
+        async function changeKey(method) {
+            const saving = method === 'PUT';
+            const key = input.value.trim();
+            if (saving && !key) {
+                status.textContent = 'Enter an API key.';
+                input.focus();
+                return;
+            }
+            input.disabled = save.disabled = remove.disabled = true;
+            status.textContent = saving ? 'Saving…' : 'Removing…';
+            try {
+                const result = await api(method, endpoint, saving ? {key} : undefined);
+                input.value = '';
+                showKey(result);
+                status.textContent = saving ? 'API key saved.' : 'Saved API key removed.';
+            } catch (error) {
+                status.textContent = error.message;
+            } finally {
+                input.disabled = save.disabled = remove.disabled = false;
+            }
+        }
+
+        showKey(provider);
+        row.addEventListener('submit', event => {
+            event.preventDefault();
+            changeKey('PUT');
+        });
+        remove.addEventListener('click', () => changeKey('DELETE'));
+        return row;
+    }
+
+    function loadSettingsApiKeys() {
+        if (!workspaceReady || settingsApiKeysRequest || settingsApiKeysLoaded) return;
+        const status = $('#settings-api-keys-status');
+        status.textContent = 'Loading API keys…';
+        settingsApiKeysRequest = api('GET', '/api/settings/api-keys').then(({available, providers}) => {
+            $('#settings-api-keys').replaceChildren(...providers.map(provider => renderSettingsApiKey(provider, available)));
+            status.textContent = available ? '' : 'Saving API keys requires the Windows desktop app.';
+            settingsApiKeysLoaded = true;
+        }).catch(error => { status.textContent = error.message; })
+            .finally(() => { settingsApiKeysRequest = null; });
+    }
+
+    function loadSettingsConnections() {
+        if (!workspaceReady || settingsConnectionsRequest || settingsConnectionsLoaded) return;
+        const container = $('#settings-connections');
+        settingsConnectionsRequest = api('GET', '/api/settings/connections').then(({services}) => {
+            container.replaceChildren(...services.map(service => {
+                const form = document.createElement('form');
+                form.className = 'settings-connection settings-row';
+                const name = document.createElement('label');
+                const config = document.createElement('div');
+                const address = document.createElement('input');
+                const status = document.createElement('p');
+                const authentication = document.createElement('p');
+                const controls = document.createElement('div');
+                const test = document.createElement('button');
+                const save = document.createElement('button');
+                const endpoint = '/api/settings/connections/' + encodeURIComponent(service.id);
+                name.textContent = service.label;
+                name.htmlFor = address.id = 'settings-connection-' + service.id;
+                address.type = service.configurable ? 'url' : 'text';
+                address.value = service.url || '';
+                address.readOnly = !service.configurable;
+                address.placeholder = service.configurable ? 'Service URL' : 'Managed by Cipher';
+                authentication.textContent = service.authentication || '';
+                status.setAttribute('role', 'status');
+                controls.className = 'button-row';
+                test.className = save.className = 'button';
+                test.type = 'button';
+                test.textContent = 'Test connection';
+                save.type = 'submit';
+                save.textContent = 'Save';
+                save.hidden = !service.configurable;
+                function showConnection(result) {
+                    const labels = {connected: 'Connected', disconnected: 'Disconnected', unavailable: 'Unavailable'};
+                    status.textContent = (labels[result.status] || 'Connection not tested') + (result.detail ? ' · ' + result.detail : '');
+                    status.dataset.connectionState = result.status || '';
+                }
+                async function changeConnection(saveChanges) {
+                    if (service.configurable && !address.reportValidity()) return;
+                    save.disabled = test.disabled = address.disabled = true;
+                    status.textContent = saveChanges ? 'Saving…' : 'Testing connection…';
+                    try {
+                        const result = await api(saveChanges ? 'PUT' : 'POST', endpoint + (saveChanges ? '' : '/test'),
+                            service.configurable ? {url: address.value.trim()} : {});
+                        if (saveChanges) address.value = result.url || '';
+                        showConnection(result);
+                    } catch (error) { status.textContent = error.message; }
+                    finally { save.disabled = test.disabled = address.disabled = false; }
+                }
+                showConnection(service);
+                form.addEventListener('submit', event => {
+                    event.preventDefault();
+                    if (service.configurable) changeConnection(true);
+                });
+                test.addEventListener('click', () => changeConnection(false));
+                controls.append(test, save);
+                config.append(address, authentication, status, controls);
+                form.append(name, config);
+                return form;
+            }));
+            settingsConnectionsLoaded = true;
+        }).catch(error => { container.textContent = error.message; })
+            .finally(() => { settingsConnectionsRequest = null; });
+    }
+
+    function mountTokenCorePreviews() {
+        for (const slot of [$('#settings-core-preview'), $('#profile-core-preview')]) {
+            const core = quotaMeter.querySelector('svg').cloneNode(true);
+            core.querySelector('defs').remove();
+            slot.replaceChildren(core);
+        }
+    }
+
+    function initSettingsActions() {
+        for (const selector of ['#settings-backup', '#settings-export-user']) {
+            const action = $(selector);
+            if (!action) continue;
+            const download = apiBase + '/api/workspace/backup';
+            if (action.matches('a')) action.href = download;
+            else action.addEventListener('click', () => downloadFile(download, 'cipher-workspace.zip'));
+        }
+        $('#settings-sign-out').addEventListener('click', () => $('#profile-log-out').click());
+        for (const [selector, method] of [
+            ['#settings-open-app-data', 'open_app_data_folder'],
+            ['#settings-open-licenses', 'open_licenses_folder'],
+        ]) {
+            const button = $(selector);
+            if (!button) continue;
+            const setAvailability = () => { button.hidden = typeof window.pywebview?.api?.[method] !== 'function'; };
+            setAvailability();
+            window.addEventListener('pywebviewready', setAvailability);
+            button.addEventListener('click', async () => {
+                try {
+                    if (!await window.pywebview.api[method]()) throw new Error('Cipher could not open the folder.');
+                } catch (error) { setSettingsSaveStatus(error.message, true); }
+            });
+        }
+    }
+
+
+    const profileMetricKeys = {
+        datasets: 'datasets',
+        pipelines: 'saved_pipelines',
+        conversations: 'conversations',
+        analyses: 'saved_analyses',
+        training_runs: 'model_training_runs',
+        registered_models: 'registered_models',
+    };
+    const profileActivityKinds = {
+        dataset: 'Dataset',
+        pipeline: 'Saved pipeline',
+        conversation: 'Conversation',
+        analysis: 'Saved analysis',
+        training_run: 'Model training run',
+        registered_model: 'Registered model',
+    };
+    const profileDate = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'});
+    const profileEditButton = $('#profile-page-edit');
+    let profileIdentity = {display_name: '', has_avatar: false};
+    let profileIdentityRequest = 0;
+    let profileActivityRequest = 0;
+    let profileSession = null;
+
+    function profileTime(value) {
+        const date = new Date(value);
+        return value != null && Number.isFinite(date.valueOf()) ? profileDate.format(date) : '—';
+    }
+
+    function renderProfileIdentity(identity) {
+        profileIdentity = identity;
+        const name = typeof identity.display_name === 'string' ? identity.display_name.trim() : '';
+        const accountName = currentAccount?.name || currentAccount?.email || '';
+        greetingName = firstName(name || accountName);
+        const label = name || accountName || 'Local Workspace';
         const initials = label.split('@', 1)[0].split(/[\s._-]+/u)
             .map(part => part.toLocaleUpperCase().match(/[\p{L}\p{N}]\p{M}*/u)?.[0]).filter(Boolean);
-        $('#profile-initials').textContent = (initials.length > 1 ? initials[0] + initials.at(-1) : initials[0]) || 'WO';
+        const monogram = (initials.length > 1 ? initials[0] + initials.at(-1) : initials[0]) || 'LW';
+        $('#profile-page-name').textContent = label;
+        const accountType = $('#profile-page-account-type');
+        accountType.hidden = accountType.textContent === label;
         $('#profile-menu-name').textContent = label;
         $('#sidebar-account-name').textContent = label;
-        profileNameInput.value = name;
+        const avatarUrl = identity.has_avatar ? apiBase + '/api/profile/avatar?v=' + encodeURIComponent(identity.avatar_version || '') : '';
+        for (const [image, fallback] of [
+            [$('#profile-sidebar-avatar'), $('#profile-sidebar-initials')],
+            [$('#profile-page-avatar'), $('#profile-page-initials')],
+        ]) {
+            fallback.textContent = monogram;
+            if (avatarUrl && image.getAttribute('src') === avatarUrl) continue;
+            image.hidden = true;
+            fallback.hidden = false;
+            if (avatarUrl) image.src = avatarUrl;
+            else image.removeAttribute('src');
+        }
     }
+
+    function renderProfileSession(session) {
+        profileSession = session;
+        const signedIn = session?.enabled === true && Boolean(session.account);
+        const email = $('#profile-page-email');
+        email.textContent = signedIn ? session.account.email || '' : '';
+        email.hidden = !email.textContent;
+        const accountType = $('#profile-page-account-type');
+        accountType.textContent = signedIn ? 'Local Account' : 'Local Workspace';
+        accountType.hidden = accountType.textContent === $('#profile-page-name').textContent;
+        $('#profile-page-session-status').textContent = signedIn ? 'Signed in' : 'Local workspace session';
+        $('#profile-page-account-actions').hidden = !signedIn;
+        const canManage = signedIn && session.method === 'password' && typeof session.remembered === 'boolean';
+        $('#profile-page-change-password').hidden = !canManage;
+        $('#profile-page-forget').hidden = !canManage || !session.remembered;
+        $('#profile-page-remembered-status').parentElement.hidden = !canManage;
+        $('#profile-page-remembered-status').textContent = session?.remembered
+            ? (session.remembered_until ? 'Until ' + profileTime(session.remembered_until) : 'Remembered on this device')
+            : 'Session only';
+    }
+
+    async function refreshProfileIdentity() {
+        const request = ++profileIdentityRequest;
+        try {
+            const identity = await api('GET', '/api/profile');
+            if (request !== profileIdentityRequest) return;
+            renderProfileIdentity(identity);
+            profileEditButton.disabled = false;
+        } catch {
+            if (request === profileIdentityRequest && state.view === 'profile') {
+                profileEditButton.disabled = true;
+                $('#profile-page-account-status').textContent = 'Profile editing is temporarily unavailable.';
+            }
+        }
+    }
+
+    function openProfileResource(event) {
+        const details = event.details || {};
+        const isRun = event.kind === 'training_run';
+        const fields = isRun
+            ? [['Run ID', event.id], ['Model', details.model], ['Recorded', profileTime(event.time)]]
+            : [['Registered name', event.id], ['Version', details.version], ['Stage', details.stage],
+                ['Run ID', details.run_id], ['Registered', profileTime(event.time)]];
+        $('#profile-resource-name').textContent = event.label;
+        $('#profile-resource-kind').textContent = profileActivityKinds[event.kind];
+        $('#profile-resource-details').replaceChildren(...fields.filter(([, value]) => value != null && value !== '').map(([label, value]) => {
+            const row = document.createElement('div');
+            const term = document.createElement('dt');
+            const data = document.createElement('dd');
+            term.textContent = label;
+            data.textContent = value;
+            row.append(term, data);
+            return row;
+        }));
+        $('#profile-resource-dialog').showModal();
+    }
+
+    async function openProfileActivity(event) {
+        switch (event.kind) {
+            case 'dataset':
+                await loadWorkspaceDataset(event.id, 'datasets');
+                break;
+            case 'pipeline':
+                switchView('pipelines', true);
+                await pipelineDesigner.open(event.id);
+                break;
+            case 'conversation':
+                if (!state.sessions.some(turn => turn.id === event.id)) await loadSessions();
+                if (!state.sessions.some(turn => turn.id === event.id)) throw new Error('This conversation is no longer available.');
+                selectSession(event.id);
+                break;
+            case 'analysis':
+                await openAnalysisTool('saved', event.id);
+                break;
+            case 'registered_model':
+            case 'training_run':
+                openProfileResource(event);
+                break;
+        }
+    }
+
+    async function refreshProfileActivity() {
+        const request = ++profileActivityRequest;
+        const list = $('#profile-page-activity');
+        const status = $('#profile-activity-status');
+        status.textContent = 'Loading workspace activity…';
+        try {
+            const {counts, recent} = await api('GET', '/api/profile/activity');
+            if (request !== profileActivityRequest) return;
+            $$('[data-profile-metric]').forEach(metric => {
+                const count = counts[profileMetricKeys[metric.dataset.profileMetric]];
+                metric.textContent = Number.isFinite(count) ? fmt(count) : '—';
+            });
+            const events = recent.filter(event => Object.hasOwn(profileActivityKinds, event.kind));
+            list.replaceChildren(...events.map(event => {
+                const item = document.createElement('li');
+                const action = document.createElement('button');
+                const title = document.createElement('span');
+                const time = document.createElement('time');
+                action.type = 'button';
+                title.textContent = event.label;
+                time.dateTime = event.time;
+                time.textContent = profileTime(event.time);
+                action.setAttribute('aria-label', profileActivityKinds[event.kind] + ' ' + event.label + ', ' + time.textContent);
+                action.append(title, time);
+                action.addEventListener('click', async () => {
+                    action.disabled = true;
+                    try { await openProfileActivity(event); }
+                    catch (error) { showNotice(error.message); }
+                    finally { action.disabled = false; }
+                });
+                item.append(action);
+                return item;
+            }));
+            status.textContent = events.length ? '' : 'No recent workspace activity.';
+        } catch (error) {
+            if (request === profileActivityRequest) status.textContent = error.message;
+        }
+    }
+
+    function loadProfileView() {
+        if (!workspaceReady) return;
+        refreshProfileIdentity();
+        refreshProfileActivity();
+        if (quotaSnapshot) updateQuotaLabel();
+        refreshQuota();
+        if (accountMode) {
+            api('GET', '/api/auth/session').then(renderProfileSession).catch(error => {
+                if (state.view === 'profile') $('#profile-page-account-status').textContent = error.message;
+            });
+        }
+    }
+
+    async function encodeProfileAvatar(file) {
+        if (file.size > 10 * 1024 * 1024 || !/^image\/(png|jpeg|webp)$/.test(file.type)) {
+            throw new Error('Choose a PNG, JPEG or WebP image up to 10 MB.');
+        }
+        const bitmap = await createImageBitmap(file).catch(() => {
+            throw new Error('Cipher could not read this image.');
+        });
+        try {
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 256;
+            const side = Math.min(bitmap.width, bitmap.height);
+            canvas.getContext('2d').drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2,
+                side, side, 0, 0, canvas.width, canvas.height);
+            const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+            if (!png) throw new Error('Cipher could not prepare this image.');
+            return png;
+        } finally { bitmap.close(); }
+    }
+
+    function initProfileActions() {
+        $('#profile-page-account-settings').addEventListener('click', () => {
+            switchView('settings', true);
+            activateSettingsTab('account-privacy', true);
+        });
+        $('#profile-page-sign-out').addEventListener('click', () => $('#profile-log-out').click());
+        for (const [image, fallback] of [
+            [$('#profile-sidebar-avatar'), $('#profile-sidebar-initials')],
+            [$('#profile-page-avatar'), $('#profile-page-initials')],
+        ]) {
+            image.addEventListener('load', () => {
+                if (!image.getAttribute('src')) return;
+                image.hidden = false;
+                fallback.hidden = true;
+            });
+            image.addEventListener('error', () => {
+                image.hidden = true;
+                fallback.hidden = false;
+            });
+        }
+
+        const editDialog = $('#profile-edit-dialog');
+        const editForm = $('#profile-edit-form');
+        const name = $('#profile-edit-name');
+        const avatar = $('#profile-edit-avatar');
+        const remove = $('#profile-edit-remove-avatar');
+        const editStatus = $('#profile-edit-status');
+        const save = $('#profile-edit-save');
+        let removeAvatar = false;
+        profileEditButton.disabled = true;
+        profileEditButton.addEventListener('click', () => {
+            editForm.reset();
+            name.value = profileIdentity.display_name || '';
+            removeAvatar = false;
+            remove.disabled = !profileIdentity.has_avatar;
+            editStatus.textContent = '';
+            editDialog.showModal();
+        });
+        remove.addEventListener('click', () => {
+            avatar.value = '';
+            removeAvatar = true;
+            remove.disabled = true;
+            editStatus.textContent = 'The image will be removed when you save.';
+        });
+        avatar.addEventListener('change', () => {
+            removeAvatar = false;
+            remove.disabled = !profileIdentity.has_avatar;
+            editStatus.textContent = '';
+        });
+        editForm.addEventListener('submit', async event => {
+            event.preventDefault();
+            if (save.disabled) return;
+            const file = avatar.files[0];
+            const displayName = name.value;
+            save.disabled = name.disabled = avatar.disabled = remove.disabled = true;
+            editStatus.textContent = 'Saving…';
+            try {
+                let body = {display_name: displayName, remove_avatar: removeAvatar};
+                if (file) {
+                    body = new FormData();
+                    body.append('display_name', displayName);
+                    body.append('avatar', await encodeProfileAvatar(file), 'avatar.png');
+                }
+                ++profileIdentityRequest;
+                const identity = await api('PUT', '/api/profile', body);
+                renderProfileIdentity(identity);
+                editDialog.close();
+                showNotice('Profile saved.');
+            } catch (error) { editStatus.textContent = error.message; }
+            finally {
+                save.disabled = name.disabled = avatar.disabled = false;
+                remove.disabled = removeAvatar || !profileIdentity.has_avatar;
+            }
+        });
+
+        const passwordDialog = $('#profile-password-dialog');
+        const passwordForm = $('#profile-password-form');
+        const passwordStatus = $('#profile-password-status');
+        const passwordSave = $('#profile-password-save');
+        const accountStatus = $('#profile-page-account-status');
+        $('#profile-page-change-password').addEventListener('click', () => {
+            passwordForm.reset();
+            passwordStatus.textContent = '';
+            passwordDialog.showModal();
+        });
+        passwordDialog.addEventListener('close', () => passwordForm.reset());
+        passwordForm.addEventListener('submit', async event => {
+            event.preventDefault();
+            if (passwordSave.disabled) return;
+            const currentPassword = $('#profile-password-current').value;
+            const newPassword = $('#profile-password-new').value;
+            if (newPassword !== $('#profile-password-confirm').value) {
+                passwordStatus.textContent = 'The new passwords do not match.';
+                return;
+            }
+            passwordSave.disabled = true;
+            passwordStatus.textContent = 'Updating password…';
+            try {
+                const session = await api('POST', '/api/auth/change-password',
+                    {current_password: currentPassword, new_password: newPassword});
+                renderProfileSession(session);
+                passwordDialog.close();
+                accountStatus.textContent = 'Password updated. Remembered sign-ins were cleared.';
+            } catch (error) { passwordStatus.textContent = error.message; }
+            finally { passwordSave.disabled = false; }
+        });
+
+        const forget = $('#profile-page-forget');
+        forget.addEventListener('click', async () => {
+            if (forget.disabled || !profileSession?.remembered) return;
+            forget.disabled = true;
+            try {
+                renderProfileSession(await api('POST', '/api/auth/forget-session', {}));
+                accountStatus.textContent = 'Remembered sign-in cleared. You are still signed in.';
+                $('#profile-page-change-password').focus({preventScroll: true});
+            } catch (error) { accountStatus.textContent = error.message; }
+            finally { forget.disabled = false; }
+        });
+    }
+
     let activeJob = null;
 
     async function runWorkspaceJob(endpoint, body) {
         if (activeJob) throw new Error('Wait for the current job.');
         const panel = $('#background-job');
         const cancel = $('#cancel-background-job');
-        const status = $('#background-job-status');
+        const status = $('#background-job-text');
         activeJob = { id: null };
+        showLoading();
         panel.hidden = false;
         cancel.disabled = true;
         status.textContent = 'Submitting…';
@@ -3556,6 +7115,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } finally {
             activeJob = null;
             panel.hidden = true;
+            hideLoading();
         }
     }
 
@@ -3628,6 +7188,7 @@ document.addEventListener('DOMContentLoaded', () => {
             renderWorkspaceSidebar();
             renderDatasetSidebar();
             if (state.view === 'datasets') refreshFolderDatasets();
+            if (state.view === 'workspace' && workspaceQuickQuery.value.trim()) findWorkspaceFiles();
         } catch (error) {
             $('#workspace-tree-sidebar').innerHTML = `<p class="session-list-empty">${esc(error.message)}</p>`;
             $('#dataset-sidebar-list').textContent = error.message;
@@ -3719,10 +7280,125 @@ document.addEventListener('DOMContentLoaded', () => {
         region.hidden = !draftAttachments.length;
     }
 
+    const promptModels = new Map();
+    const promptModelKey = model => model && JSON.stringify([model.provider, model.model]);
+    let selectedPromptModel = '';
+    let selectedPromptEffort;
+    let promptModelsRevision = 0;
+    let promptEffortRevision = 0;
+
+    function promptEffortLabel(level) {
+        const labels = {low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max'};
+        if (level === true) return 'On';
+        return level === undefined ? 'Default' : (labels[level] || level);
+    }
+
+    function closePromptModelPicker() {
+        if (promptModelPicker.matches(':popover-open')) promptModelPicker.hidePopover();
+    }
+
+    function promptPickerChoice(label, selected, choose) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'prompt-picker-row prompt-picker-choice';
+        button.textContent = label;
+        button.setAttribute('aria-pressed', String(selected));
+        button.addEventListener('click', () => {
+            closePromptModelPicker();
+            choose();
+            promptModelButton.focus({ preventScroll: true });
+        });
+        return button;
+    }
+
+    function renderPromptEfforts(efforts, previous) {
+        const levels = efforts.filter(level => level !== false && !(typeof level === 'string' && /^(none|off)$/i.test(level)));
+        selectedPromptEffort = levels.includes(previous) ? previous : undefined;
+        const label = promptEffortLabel(selectedPromptEffort);
+        $('#prompt-model-effort').textContent = label;
+        $('#prompt-effort-current').textContent = label;
+        promptEffortToggle.disabled = levels.length === 0;
+        if (promptEffortToggle.disabled && promptEffortList.matches(':popover-open')) promptEffortList.hidePopover();
+        promptEffortList.replaceChildren(...[undefined, ...levels].map(level =>
+            promptPickerChoice(promptEffortLabel(level), selectedPromptEffort === level, () => renderPromptEfforts(levels, level))));
+    }
+
+    async function refreshPromptEfforts(previous) {
+        const revision = ++promptEffortRevision;
+        const model = promptModels.get(selectedPromptModel);
+        $('#prompt-model-name').textContent = model?.label || 'Choose model';
+        promptModelButton.title = model?.model || '';
+        renderPromptEfforts(model?.efforts || [], previous);
+        if (model?.provider !== 'Ollama') return;
+        try {
+            const {efforts} = await api('GET', '/api/chat-options/effort?model=' + encodeURIComponent(model.model));
+            if (revision === promptEffortRevision) renderPromptEfforts(efforts, previous);
+        } catch (_) { /* Keep the default when Ollama cannot report the model's capabilities. */ }
+    }
+
+    function renderPromptModels() {
+        const groups = new Map();
+        for (const [value, model] of promptModels) {
+            if (!groups.has(model.provider)) {
+                const group = document.createElement('section');
+                const heading = document.createElement('h3');
+                group.className = 'prompt-model-group';
+                heading.textContent = model.provider;
+                group.append(heading);
+                groups.set(model.provider, group);
+            }
+            groups.get(model.provider).append(promptPickerChoice(model.label, value === selectedPromptModel, () => {
+                if (selectedPromptModel === value) return;
+                selectedPromptModel = value;
+                renderPromptModels();
+                refreshPromptEfforts();
+            }));
+        }
+        promptModelList.replaceChildren(...groups.values());
+    }
+
+    async function refreshPromptModels() {
+        const revision = ++promptModelsRevision;
+        try {
+            const result = await api('GET', '/api/chat-options');
+            if (revision !== promptModelsRevision) return;
+            const previousModel = promptModelKey(promptModels.get(selectedPromptModel));
+            const previousEffort = selectedPromptEffort;
+            const defaultKey = promptModelKey(result.default);
+            promptModels.clear();
+            if (result.default) promptModels.set('', result.default);
+            for (const model of result.models) {
+                const key = promptModelKey(model);
+                if (key !== defaultKey) promptModels.set(key, model);
+            }
+            if (!promptModels.has(selectedPromptModel)) selectedPromptModel = '';
+            renderPromptModels();
+            promptModelButton.disabled = workInProgress || promptModels.size === 0;
+            const sameModel = previousModel === promptModelKey(promptModels.get(selectedPromptModel));
+            refreshPromptEfforts(sameModel ? previousEffort : undefined);
+        } catch (_) { /* Existing settings remain in effect if the model list is unavailable. */ }
+    }
+
+    function focusPromptChoice(list) {
+        const choice = list.querySelector('button[aria-pressed="true"]') || list.querySelector('button');
+        choice?.focus({ preventScroll: true });
+    }
+
+    promptEffortList.addEventListener('toggle', event => {
+        const open = event.newState === 'open';
+        promptEffortToggle.setAttribute('aria-expanded', String(open));
+        if (open) focusPromptChoice(promptEffortList);
+    });
+    promptModelPicker.addEventListener('toggle', event => {
+        const open = event.newState === 'open';
+        promptModelButton.setAttribute('aria-expanded', String(open));
+        if (open) focusPromptChoice(promptModelList);
+    });
+
     function webSearchEnabled() { return webButton.getAttribute('aria-pressed') === 'true'; }
 
     function setWebSearch(enabled) {
-        webButton.setAttribute('aria-pressed', String(enabled));
+        webButton.setAttribute('aria-pressed', String(enabled && workspaceSettings.allow_web !== false));
     }
 
     function stageAttachments(items) {
@@ -3900,26 +7576,69 @@ document.addEventListener('DOMContentLoaded', () => {
         };
     }
 
+    const thinkingLabels = [
+        'Analyzing', 'Assessing', 'Calculating', 'Checking', 'Clarifying', 'Combining',
+        'Comparing', 'Connecting', 'Considering', 'Cross-checking', 'Deciphering',
+        'Deliberating', 'Distilling', 'Evaluating', 'Examining', 'Exploring', 'Finding patterns',
+        'Formulating', 'Interpreting', 'Investigating', 'Making connections', 'Matching',
+        'Narrowing down', 'Organizing', 'Piecing it together', 'Pondering', 'Processing',
+        'Reasoning', 'Reconciling', 'Refining', 'Reviewing', 'Scanning', 'Sorting',
+        'Summarizing', 'Synthesizing', 'Thinking it through', 'Tracing', 'Triangulating',
+        'Untangling', 'Weighing the details',
+    ];
+    const unusedThinkingLabels = [];
+    let previousThinkingLabel;
+
+    function nextThinkingLabel() {
+        if (!unusedThinkingLabels.length) unusedThinkingLabels.push(...thinkingLabels);
+        const draw = () => unusedThinkingLabels.splice(Math.floor(Math.random() * unusedThinkingLabels.length), 1)[0];
+        let label = draw();
+        if (label === previousThinkingLabel) {
+            label = draw();
+            unusedThinkingLabels.push(previousThinkingLabel);
+        }
+        previousThinkingLabel = label;
+        return label;
+    }
+
     async function submitQuestion(question, retry = null) {
         const value = question.trim();
-        if (!value || !workspaceReady || workInProgress) return;
+        if (!value || !workspaceReady || workInProgress || !allowQuestion()) return;
         if (!retry && !conversationId && !state.selectedSession) showRunDetails = true;
-        const search = retry ? Boolean(retry.web) : webSearchEnabled();
+        const search = workspaceSettings.allow_web !== false && (retry ? Boolean(retry.web) : webSearchEnabled());
+        const model = selectedPromptModel ? promptModels.get(selectedPromptModel) : undefined;
+        const effort = selectedPromptEffort;
         stopReading();
         workInProgress = true;
         sendPrompt.disabled = newChatButton.disabled = headerNewChat.disabled = true;
         attachButton.disabled = runDetailsAttach.disabled = webButton.disabled = true;
+        closePromptModelPicker();
+        promptModelButton.disabled = true;
         if (attachmentMenu.matches(':popover-open')) attachmentMenu.hidePopover();
         renderDraftAttachments();
         state.selectedSession = null;
         pendingQuestion = value;
         pendingRetry = retry;
-        sessionContext.textContent = retry ? 'Retrying this answer…' :
-            search ? 'Analyzing with web context…' : 'Analyzing dataset…';
+        const startedAt = performance.now();
+        let labelSlot = -1;
+        const updateThinking = () => {
+            const seconds = Math.floor((performance.now() - startedAt) / 1000);
+            const slot = Math.floor(seconds / 2);
+            if (slot !== labelSlot) {
+                thinkingLabel.textContent = nextThinkingLabel();
+                labelSlot = slot;
+            }
+            thinkingElapsed.textContent = seconds < 60 ? `${seconds}s` :
+                `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`;
+        };
+        updateThinking();
+        const thinkingTimer = setInterval(updateThinking, 1000);
+        sessionContextText.textContent = retry ? 'Cipher is retrying the answer.' : 'Cipher is thinking.';
         sessionContext.hidden = false;
-        renderChat(true);
-        showLoading();
+        thinkingIndicator.hidden = false;
+        sessionContext.dataset.loading = '';
         try {
+            renderChat(true);
             let result;
             if (retry) {
                 result = await api('POST', '/api/sessions/' + encodeURIComponent(retry.id) + '/retry');
@@ -3931,7 +7650,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 const options = await preparePromptAttachments();
                 if (!conversationId) await api('POST', '/api/sessions/new');
                 result = await api('POST', '/api/ask', {
-                    question: value, conversation_id: conversationId, ...options, web_search: search,
+                    question: value, conversation_id: conversationId, ...options, web_search: search, chat: true,
+                    provider: model?.provider, model: model?.model, thinking_effort: effort,
                 });
                 draftAttachments.length = 0;
             }
@@ -3940,24 +7660,30 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!latest) throw new Error('Reload Home to recover the saved answer.');
             if (result.ok && latest.result) latest.result = result;
             runDetailsTurn = null;
-            selectSession(latest.id, false);
+            selectSession(latest.id, false, true);
         } catch (error) {
             if (retry) {
                 selectSession(retry.id, false);
                 showNotice(error.message);
             } else {
                 if (!promptInput.value) promptInput.value = value;
-                sessionContext.textContent = error.message;
+                sessionContextText.textContent = error.message;
                 renderChat(true);
             }
         } finally {
+            clearInterval(thinkingTimer);
+            const thinkingWasFocused = document.activeElement === thinkingIndicator;
+            thinkingIndicator.hidden = true;
+            delete sessionContext.dataset.loading;
+            if (thinkingWasFocused && !headerRunDetails.hidden) headerRunDetails.focus({preventScroll: true});
+            await refreshQuota();
             workInProgress = false;
-            refreshQuota();
-            sendPrompt.disabled = newChatButton.disabled = headerNewChat.disabled = webButton.disabled = false;
+            syncQuotaControls();
+            newChatButton.disabled = headerNewChat.disabled = false;
+            webButton.disabled = workspaceSettings.allow_web === false;
             attachButton.disabled = runDetailsAttach.disabled = false;
-            $$('[data-retry-answer]').forEach(button => { button.disabled = false; });
+            promptModelButton.disabled = promptModels.size === 0;
             renderDraftAttachments();
-            hideLoading();
         }
     }
 
@@ -3965,6 +7691,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const theme = option.dataset.themeOption;
         saveTheme(theme);
         if (!workspaceReady) return;
+        if (settingsAvailable) { await saveWorkspaceSettings({theme}); return; }
         try { await api('PUT', '/api/preferences', { theme }); }
         catch (error) { showNotice(error.message); }
     }));
@@ -4211,6 +7938,20 @@ document.addEventListener('DOMContentLoaded', () => {
         syncSheetFormatControls();
         saveSheetLayout();
     });
+    $('#data-paste-cells').addEventListener('click', async () => {
+        const range = sheetRange();
+        if (!dataView.complete || !range) return;
+        const table = dataView.table;
+        const visible = dataView.visible;
+        try {
+            const text = await navigator.clipboard.readText();
+            const next = sheetRange();
+            if (table === dataView.table && visible === dataView.visible && state.view === 'datasets' &&
+                dataView.complete && next?.top === range.top && next.left === range.left) pasteSheetSelection(text);
+        } catch (_) {
+            showNotice('Select a cell and use your paste shortcut.');
+        }
+    });
     $('#data-save').addEventListener('click', () => {
         if (!dataView.complete) return;
         const quote = value => '"' + String(value ?? '').replaceAll('"', '""') + '"';
@@ -4219,10 +7960,7 @@ document.addEventListener('DOMContentLoaded', () => {
         for (const row of order)
             records.push(dataView.columns.map((_, col) => quote(sheetCell(row, col))).join(',') + '\r\n');
         const href = URL.createObjectURL(new Blob(records, { type: 'text/csv;charset=utf-8' }));
-        const link = document.createElement('a');
-        link.href = href;
-        link.download = dataView.table + (dataView.edits.size ? '-edited' : '') + '.csv';
-        link.click();
+        downloadFile(href, dataView.table + (dataView.edits.size ? '-edited' : '') + '.csv');
         dataView.dirty = false;
         updateSheetStatus();
         setTimeout(() => URL.revokeObjectURL(href), 30000);
@@ -4232,6 +7970,12 @@ document.addEventListener('DOMContentLoaded', () => {
         event.preventDefault();
         if (!dataView.complete) return;
         dataView.search = $('#data-search').value.trim().toLowerCase();
+        sheet.scrollTop = 0;
+        updateSheetOrder();
+    });
+    $('#data-search').addEventListener('input', event => {
+        if (event.target.value || !dataView.search || !dataView.complete) return;
+        dataView.search = '';
         sheet.scrollTop = 0;
         updateSheetOrder();
     });
@@ -4302,23 +8046,24 @@ document.addEventListener('DOMContentLoaded', () => {
         switchView(sidebarTabButtons[next].dataset.view);
     });
     sidebarToggle.addEventListener('click', toggleContextSidebar);
+    document.addEventListener('pointermove', event => {
+        const root = document.documentElement;
+        if (event.pointerType !== 'mouse') return;
+        if (!root.hasAttribute('data-sidebar-mouse')) root.setAttribute('data-sidebar-mouse', '');
+        if (!root.hasAttribute('data-sidebar-in-motion')) root.removeAttribute('data-sidebar-await-pointer');
+    }, {passive: true});
+    document.addEventListener('pointerdown', event => {
+        if (event.pointerType !== 'mouse') document.documentElement.removeAttribute('data-sidebar-mouse');
+    }, {passive: true});
     function dismissCompactSidebar() {
-        if (!compactSidebarOpen) return;
+        if (!appShell.classList.contains('sidebar-overlay')) return;
         compactSidebarOpen = false;
         updateContextSidebar();
     }
     const workbench = $('.workbench');
     workbench.addEventListener('pointerdown', dismissCompactSidebar);
     workbench.addEventListener('focusin', dismissCompactSidebar);
-    $('#chart-select').addEventListener('change', event => {
-        state.chartId = event.target.value;
-        renderCharts();
-    });
-    $('#view-answer-chart').addEventListener('click', () => {
-        state.chartId = state.answer?.id;
-        switchView('charts', true);
-    });
-    $('#open-chart-analysis').addEventListener('click', () => selectSession(state.chartId));
+    $('#view-answer-chart').addEventListener('click', () => openChartFromTurn(state.answer?.id));
     editorTabstrip.addEventListener('click', event => {
         const button = event.target.closest('button[data-path]');
         if (!button) return;
@@ -4339,7 +8084,9 @@ document.addEventListener('DOMContentLoaded', () => {
         activateWorkspaceFile(tabs[nextIndex].dataset.path);
     });
     document.addEventListener('keydown', event => {
-        if (event.key !== 'Escape' || $('dialog[open]')) return;
+        if (event.key !== 'Escape' || event.defaultPrevented || $('dialog[open]')) return;
+        if (promptModelPicker.matches(':popover-open')) return;
+        if (CSS.supports('selector(select:open)') && $('select:open')) return;
         if (chatMenu.matches(':popover-open')) {
             event.preventDefault();
             closeChatMenu(true);
@@ -4353,11 +8100,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (!profileMenu.hidden) {
             event.preventDefault();
-            if (profilePages[0].hidden) showProfilePage('main');
-            else {
-                closeMenus();
-                profileButton.focus({ preventScroll: true });
-            }
+            closeMenus();
+            profileButton.focus({ preventScroll: true });
             return;
         }
         if (state.view === 'home' && !runDetails.hidden && runDetails.contains(event.target)) {
@@ -4373,7 +8117,7 @@ document.addEventListener('DOMContentLoaded', () => {
             label.parentElement.dataset.labelDismissed = '';
             return;
         }
-        if (compactSidebarOpen) {
+        if (appShell.classList.contains('sidebar-overlay')) {
             dismissCompactSidebar();
             sidebarToggle.focus({ preventScroll: true });
             return;
@@ -4392,7 +8136,8 @@ document.addEventListener('DOMContentLoaded', () => {
             launchHeadlinePending = false;
             advanceHomeHeadline();
             draftAttachments.length = 0;
-            setWebSearch(false);
+            setWebSearch(workspaceSettings.web_default === true);
+            if (workspaceSettings.restore_chat) saveWorkspaceSettings({last_chat: null}, false);
             renderDraftAttachments();
             promptInput.value = '';
             promptInput.focus();
@@ -4415,6 +8160,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (chat) runChatAction(chat, 'share', headerShareChat);
     });
     headerRunDetails.addEventListener('click', () => setRunDetailsOpen(runDetails.hidden));
+    thinkingIndicator.addEventListener('click', () => setRunDetailsOpen(runDetails.hidden));
     $('#close-run-details').addEventListener('click', () => {
         setRunDetailsOpen(false);
         headerRunDetails.focus({ preventScroll: true });
@@ -4521,24 +8267,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         openProfileMenu();
     });
-    profileMenu.addEventListener('click', event => {
-        const button = event.target.closest('[data-profile-open]');
-        if (button) showProfilePage(button.dataset.profileOpen);
-    });
-    profileNameForm.addEventListener('submit', async event => {
-        event.preventDefault();
-        if (profileNameSave.disabled) return;
-        profileNameSave.disabled = profileNameInput.readOnly = true;
-        try {
-            const preferences = await api('PUT', '/api/preferences', {display_name: profileNameInput.value});
-            renderProfileName(preferences.display_name);
-            showNotice('Display name saved.');
-        } catch (error) {
-            showNotice(error.message);
-        } finally {
-            profileNameSave.disabled = profileNameInput.readOnly = false;
-        }
-    });
     document.addEventListener('click', event => {
         if (!event.target.closest('#profile-menu, #profile-button')) closeMenus();
     });
@@ -4637,13 +8365,22 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     promptForm.addEventListener('submit', event => {
         event.preventDefault();
-        if (!workspaceReady || workInProgress || !promptInput.value.trim()) return;
+        if (!workspaceReady || workInProgress || !promptInput.value.trim() || !allowQuestion()) return;
         const question = promptInput.value;
         promptInput.value = '';
         promptInput.focus({ preventScroll: true });
         submitQuestion(question);
     });
     togglePlan.addEventListener('click', () => { const visible = planOutput.hidden; planOutput.hidden = !visible; togglePlan.textContent = visible ? 'Hide plan' : 'Query plan'; togglePlan.setAttribute('aria-expanded', String(visible)); });
+    function withImportDefaults(files, options) {
+        const result = {...options};
+        for (const file of files) {
+            if (!/\.csv$/i.test(file.name)) continue;
+            result[file.name] = {delimiter: workspaceSettings.csv_delimiter || ',', ...options[file.name]};
+        }
+        return result;
+    }
+
     async function importFiles(selected, options = {}) {
         const files = [...selected];
         if (!workspaceReady || workInProgress || !files.length || activeJob) return;
@@ -4655,7 +8392,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!canLeaveSheet()) return;
         const body = new FormData();
         files.forEach(file => body.append('files', file));
-        body.append('options', JSON.stringify(options));
+        body.append('options', JSON.stringify(withImportDefaults(files, options)));
         try {
             const result = await runWorkspaceJob('/api/jobs/import', body);
             dataView.signature = '';
@@ -4690,7 +8427,7 @@ document.addEventListener('DOMContentLoaded', () => {
         entries.forEach(([value, label]) => select.add(new Option(label, value)));
     };
 
-    async function renderSavedAnalyses() {
+    async function renderSavedAnalyses(activeId) {
         const target = $('#saved-analyses-list');
         const { analyses } = await api('GET', '/api/analyses');
         target.replaceChildren();
@@ -4761,7 +8498,13 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             row.append(remove);
             target.append(row);
+            if (item.id === activeId) {
+                row.tabIndex = -1;
+                row.focus({preventScroll: true});
+                row.scrollIntoView({block: 'nearest'});
+            }
         }
+        if (activeId && !analyses.some(item => item.id === activeId)) toolsStatus.textContent = 'This analysis is no longer available.';
     }
 
     let joinFields = [];
@@ -4773,7 +8516,7 @@ document.addEventListener('DOMContentLoaded', () => {
             .map(field => [field.name, field.name]), 'Select a key');
     }
 
-    async function openAnalysisTool(tool) {
+    async function openAnalysisTool(tool, activeId) {
         if (!workspaceReady) return;
         const toolPanel = $(`[data-tool-panel="${tool}"]`);
         $('#analysis-tools-heading').textContent = toolPanel.dataset.label;
@@ -4784,7 +8527,7 @@ document.addEventListener('DOMContentLoaded', () => {
         toolsDialog.showModal();
         try {
             if (tool === 'saved') {
-                await renderSavedAnalyses();
+                await renderSavedAnalyses(activeId);
                 return;
             }
             if (tool === 'builder') {
@@ -4810,6 +8553,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     $('#analysis-builder').addEventListener('submit', async event => {
         event.preventDefault();
+        if (!allowQuestion()) return;
         const metric = $('#builder-metric');
         const by = $('#builder-group').value;
         const filter = $('#builder-filter').value;
@@ -4828,6 +8572,7 @@ document.addEventListener('DOMContentLoaded', () => {
             toolsDialog.close();
             selectSession(answer.id);
         } catch (error) { toolsStatus.textContent = error.message; }
+        finally { refreshQuota(); }
     });
 
     $('#join-builder').addEventListener('change', event => {
@@ -4897,7 +8642,11 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } catch (error) { showNotice(error.message); }
     }
-    $('#list-storage').addEventListener('click', showStorage);
+    $('#list-storage').addEventListener('click', () => {
+        const dialog = $('#workspace-storage-dialog');
+        if (!dialog.open) dialog.showModal();
+        showStorage();
+    });
     document.addEventListener('click', event => {
         for (const menu of $$('.view-tools[open]')) {
             if (!menu.contains(event.target) || event.target.closest('.tool-popover :is(button,a)')) menu.open = false;
@@ -4999,6 +8748,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function updateDesktopNavigation() {
         $('[data-desktop-command="back"]').disabled = desktopHistoryIndex === 0;
         $('[data-desktop-command="forward"]').disabled = desktopHistoryIndex === desktopHistory.length - 1;
+        $('[data-desktop-command="home"]').hidden = state.view !== 'settings';
     }
 
     function initDesktopBar() {
@@ -5083,7 +8833,7 @@ document.addEventListener('DOMContentLoaded', () => {
             'snapshots': {label: 'Saved snapshots…', run: openSnapshots, enabled: () => workspaceReady},
             'close': {label: 'Close window', shortcut: 'Ctrl+W', run: () => nativeCommand('close')},
             'settings': {label: 'Settings…', shortcut: 'Ctrl+,', enabled: () => !appShell.hidden,
-                run: () => openProfileMenu('settings')},
+                run: () => switchView('settings', true)},
             'shortcuts': {label: 'Keyboard shortcuts', shortcut: 'Ctrl+/', run: () => showHelp('shortcuts')},
             'about': {label: 'About Cipher', run: () => showHelp('about')},
         };
@@ -5289,6 +9039,7 @@ document.addEventListener('DOMContentLoaded', () => {
         bar.addEventListener('click', event => {
             const command = event.target.closest('[data-desktop-command]')?.dataset.desktopCommand;
             if (command === 'back' || command === 'forward') moveHistory(command === 'back' ? -1 : 1);
+            else if (command === 'home') switchView('home', true);
             else if (command) nativeCommand(command);
         });
         const dragArea = $('#desktop-drag-area');
@@ -5314,6 +9065,9 @@ document.addEventListener('DOMContentLoaded', () => {
         nativeCommand('state');
     }
 
+    window.addEventListener('popstate', event => {
+        if (!desktopLayout() && event.state?.cipherView) switchView(event.state.cipherView, true, false);
+    });
     window.addEventListener('pywebviewready', initDesktopBar);
     initDesktopBar();
 
@@ -5592,10 +9346,12 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#account-retry').addEventListener('click', () => window.location.reload());
     async function prepareAccount() {
         try {
-            const {enabled, account, method} = await api('GET', '/api/auth/session');
+            const session = await api('GET', '/api/auth/session');
+            const {enabled, account, method} = session;
             accountMode = enabled;
             currentAccount = account;
             passwordOnly = method === 'password';
+            renderProfileSession(session);
             $('#account-remember').parentElement.hidden = !passwordOnly;
             signInScreen.querySelector('.account-provider-actions').hidden = passwordOnly;
             setEmailStep(false);
@@ -5625,6 +9381,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
     (async function boot() {
         showLoading();
+        const startupVeil = $('#startup-veil');
+        [startupVeil, $('#background-job-status')].forEach(addMoonLoader);
+        initPhosphorButtons();
+        initTokenCoreTexture();
+        mountTokenCorePreviews();
+        initSettingsActions();
+        initProfileActions();
+        initSecondaryKeys();
         initSidebarResize();
         initHoverLabels();
         observeChartSize();
@@ -5638,31 +9402,43 @@ document.addEventListener('DOMContentLoaded', () => {
         updateContextSidebar();
         positionSidebarHighlight();
         const highlightObserver = new ResizeObserver(() => positionSidebarHighlight());
-        highlightObserver.observe(viewTabs);
-        sidebarTabButtons.forEach(tab => highlightObserver.observe(tab));
+        for (const element of [viewTabs, settingsTabList, ...sidebarTabButtons, ...settingsTabs]) {
+            highlightObserver.observe(element);
+        }
         requestAnimationFrame(() => appShell.classList.add('motion-ready'));
+        const showVeil = setTimeout(() => { startupVeil.hidden = false; }, 150);
         try {
             if (!await prepareAccount()) return;
             await refreshStatus();
             workspaceReady = true;
             refreshQuota();
+            if (state.view === 'settings') refreshSettingsModels();
             if (state.view === 'datasets') openData();
             if (state.view === 'pipelines') loadPipeline();
             if (state.view === 'studio') loadStudio();
-            const [preferences] = await Promise.all([api('GET', '/api/preferences'), loadSessions(), loadWorkspace()]);
-            if (preferences.theme) saveTheme(preferences.theme);
-            renderProfileName(preferences.display_name);
-            profileNameInput.disabled = profileNameSave.disabled = false;
+            const [preferences, savedSettings] = await Promise.all([
+                api('GET', '/api/preferences'), api('GET', '/api/settings/preferences').catch(() => null),
+                loadSessions(), loadWorkspace(),
+            ]);
+            settingsAvailable = savedSettings !== null;
+            applyWorkspaceSettings(savedSettings || {theme: preferences.theme});
+            refreshPromptModels();
+            if (!settingsAvailable) setSettingsSaveStatus('Desktop preferences are unavailable in this session.', true);
+            renderProfileIdentity({display_name: preferences.display_name, has_avatar: false});
+            if (state.view === 'profile') loadProfileView();
+            else refreshProfileIdentity();
             const requestedChat = new URLSearchParams(window.location.search).get('chat');
-            // Only an explicit "Open in new window" link should restore a chat.
-            if (!requestedChat) return;
-            const latest = [...state.sessions].reverse().find(turn => chatId(turn) === requestedChat);
+            const startupView = workspaceSettings.restore_view ? workspaceSettings.last_view : workspaceSettings.startup_view;
+            if (!requestedChat && state.view === 'home' && startupView) switchView(startupView, false, false);
+            const restore = requestedChat || (state.view === 'home' && workspaceSettings.restore_chat ? workspaceSettings.last_chat : null);
+            if (!restore) return;
+            const latest = [...state.sessions].reverse().find(turn => chatId(turn) === restore);
             if (latest) {
                 selectSession(latest.id, false);
-                if (state.chats[requestedChat]?.unread) {
-                    saveChat(requestedChat, {unread: false}).catch(error => showNotice(error.message));
+                if (state.chats[restore]?.unread) {
+                    saveChat(restore, {unread: false}).catch(error => showNotice(error.message));
                 }
-            } else showNotice('This chat is no longer available.');
+            } else if (requestedChat) showNotice('This chat is no longer available.');
         }
         catch (error) {
             setStatus('Offline');
@@ -5671,6 +9447,11 @@ document.addEventListener('DOMContentLoaded', () => {
         finally {
             hideLoading();
             setLaunchHeadline();
+            clearTimeout(showVeil);
+            if (!startupVeil.hidden) {
+                startupVeil.classList.add('is-leaving');
+                setTimeout(() => { startupVeil.hidden = true; }, motionReduced() ? 0 : 220);
+            }
         }
     }());
 });

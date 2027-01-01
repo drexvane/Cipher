@@ -29,27 +29,28 @@ fn with_path(mut url: Url, path: &str) -> Res<Url> {
 }
 
 impl Client {
-    pub fn connect() -> Res<Self> {
-        let base = Url::parse(
-            &env::var("CIPHER_MLFLOW_URL")
-                .map_err(|_| "Set CIPHER_MLFLOW_URL to use a remote MLflow server")?,
-        )?;
-        let local = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        if !(base.scheme() == "https" || (local && base.scheme() == "http"))
-            || !base.username().is_empty()
-            || base.password().is_some()
-            || base.query().is_some()
-            || base.fragment().is_some()
-        {
-            return Err("Use an HTTPS MLflow URL, or loopback HTTP for local development, with no embedded credentials".into());
-        }
+    pub fn connect(workspace: &workspace::Workspace) -> Res<Self> {
+        Self::at(&settings_connections::mlflow_endpoint(workspace)?, 60)
+    }
+
+    pub(super) fn at(endpoint: &str, seconds: u64) -> Res<Self> {
+        let base = Url::parse(endpoint)?;
         Ok(Self {
+            token: settings_connections::mlflow_token(&base),
             base,
-            token: env::var("CIPHER_MLFLOW_TOKEN")
-                .ok()
-                .filter(|value| !value.is_empty()),
-            agent: providers::agent(60),
+            agent: providers::agent(seconds),
         })
+    }
+
+    pub(super) fn test_registry(&self) -> Res<()> {
+        let result = self.api("api/2.0/mlflow/registered-models/search", &[("max_results", "1")])?;
+        if result.as_object().is_some_and(|reply| {
+            reply.is_empty() || reply.get("registered_models").is_some_and(V::is_array)
+        }) {
+            Ok(())
+        } else {
+            Err("Invalid MLflow registry response".into())
+        }
     }
 
     fn fetch(&self, url: Url, limit: u64) -> Res<Vec<u8>> {

@@ -55,6 +55,40 @@ fn stats(points: &[(f64, f64)]) -> (f64, f64, f64, f64, f64) {
     }
     (mx, my, vx, vy, cov)
 }
+fn regression_chart(
+    x: &str,
+    y: &str,
+    observations: &[(f64, f64)],
+    predict: impl Fn(f64) -> f64,
+) -> V {
+    const MAX_POINTS: usize = 2000;
+    let plotted = observations.len().min(MAX_POINTS);
+    let points: Vec<_> = (0..plotted)
+        .map(|i| observations[i * (observations.len() - 1) / (plotted - 1)])
+        .collect();
+    let (min, max) = observations
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), &(x, _)| {
+            (min.min(x), max.max(x))
+        });
+    let observed = if plotted < observations.len() {
+        "Observations (sample)"
+    } else {
+        "Observations"
+    };
+    json!({
+        "data":[
+            {"type":"scatter","mode":"markers","name":observed,
+             "x":points.iter().map(|p| p.0).collect::<Vec<_>>(),
+             "y":points.iter().map(|p| p.1).collect::<Vec<_>>(),
+             "marker":{"color":"#579ac9","size":5,"opacity":0.8}},
+            {"type":"scatter","mode":"lines","name":"Training fit",
+             "x":[min,max],"y":[predict(min),predict(max)],"line":{"color":"#96defc","width":2}}
+        ],
+        "layout":{"xaxis":{"title":{"text":x}},"yaxis":{"title":{"text":y}}}
+    })
+}
+
 fn regression(w: &mut Workspace, t: &Table, x: &str, y: &str, p: &[(f64, f64)]) -> Res<V> {
     if p.len() < 5 {
         return Err("Provide at least five complete rows for training and evaluation".into());
@@ -94,10 +128,129 @@ fn regression(w: &mut Workspace, t: &Table, x: &str, y: &str, p: &[(f64, f64)]) 
         .ok_or("Invalid experiment log")?;
     history.insert(0, artifact.clone());
     history.truncate(500);
-    Ok(
-        json!({"model":artifact,"run":run,"text":format!("Linear regression of {y} on {x}. Trained on the first {} complete rows. RMSE on the final {} rows: {:.5}.",train.len(),test.len(),mse.sqrt()),
-        "total":test.len(),"table":{"columns":[x,"actual","prediction","residual"],"data":test.iter().take(200).map(|&(a,b)|json!([a,b,predict(a),b-predict(a)])).collect::<Vec<_>>()}}),
+
+    let train_sse: f64 = train
+        .iter()
+        .map(|&(input, target)| (predict(input) - target).powi(2))
+        .sum();
+    let residual_sd = (train_sse / (train.len() - 2) as f64).sqrt();
+    let intercept_se = residual_sd * (1.0 / train.len() as f64 + mx.powi(2) / vx).sqrt();
+    let slope_se = residual_sd / vx.sqrt();
+    let (_, _, _, test_variance, _) = stats(test);
+    let test_r_squared = (test_variance > 0.0 && test_variance.is_finite())
+        .then(|| 1.0 - mse / (test_variance / test.len() as f64));
+    let metrics = json!({
+        "Training rows": train.len(),
+        "Evaluation rows": test.len(),
+        "Training RMSE": (train_sse / train.len() as f64).sqrt(),
+        "Evaluation RMSE": mse.sqrt(),
+        "Evaluation R²": test_r_squared,
+    });
+    let statistics = json!({
+        "columns": ["Term", "Estimate", "Std. error"],
+        "data": [["Intercept", intercept, intercept_se], [x, slope, slope_se]],
+    });
+    Ok(json!({
+        "model": artifact,
+        "run": run,
+        "text": format!("Linear regression of {y} on {x}. Trained on the first {} complete rows. RMSE on the final {} rows: {:.5}.", train.len(), test.len(), mse.sqrt()),
+        "total": test.len(),
+        "table": {"columns":[x,"actual","prediction","residual"],"data":test.iter().take(200).map(|&(a,b)|json!([a,b,predict(a),b-predict(a)])).collect::<Vec<_>>()},
+        "chart": regression_chart(x, y, p, predict),
+        "statistics": statistics,
+        "metrics": metrics,
+    }))
+}
+
+const STEP_PREVIEW_ROWS: usize = 25;
+const STEP_PREVIEW_COLS: usize = 25;
+
+fn step_text(value: &str) -> String {
+    let mut chars = value.chars();
+    let mut text = chars.by_ref().take(160).collect::<String>();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}
+
+fn step_output(t: &Table, result: &V) -> (V, bool) {
+    let table = &result["table"];
+    if let (Some(columns), Some(rows)) = (table["columns"].as_array(), table["data"].as_array()) {
+        let preview: Vec<Vec<V>> = rows
+            .iter()
+            .take(STEP_PREVIEW_ROWS)
+            .filter_map(V::as_array)
+            .map(|row| {
+                row.iter()
+                    .take(STEP_PREVIEW_COLS)
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map_or_else(|| value.clone(), |text| json!(step_text(text)))
+                    })
+                    .collect()
+            })
+            .collect();
+        return (
+            json!({
+                "columns": columns.iter().take(STEP_PREVIEW_COLS).map(|value| step_text(string(value))).collect::<Vec<_>>(),
+                "data": preview
+            }),
+            rows.len() > STEP_PREVIEW_ROWS || columns.len() > STEP_PREVIEW_COLS,
+        );
+    }
+    let data: Vec<Vec<V>> = t
+        .rows
+        .iter()
+        .take(STEP_PREVIEW_ROWS)
+        .map(|row| {
+            row.iter()
+                .take(STEP_PREVIEW_COLS)
+                .map(|value| cell(&step_text(value)))
+                .collect()
+        })
+        .collect();
+    (
+        json!({
+            "columns": t.cols.iter().take(STEP_PREVIEW_COLS).map(|name| step_text(name)).collect::<Vec<_>>(),
+            "data": data
+        }),
+        t.rows.len() > STEP_PREVIEW_ROWS || t.cols.len() > STEP_PREVIEW_COLS,
     )
+}
+
+fn workflow_step_detail(
+    step: usize,
+    op: &str,
+    before: &(usize, Vec<String>),
+    t: &Table,
+    result: &V,
+) -> V {
+    let mut changes = vec![
+        json!(["Rows", before.0, t.rows.len()]),
+        json!(["Columns", before.1.len(), t.cols.len()]),
+    ];
+    let before_columns: std::collections::HashSet<_> = before.1.iter().collect();
+    let after_columns: std::collections::HashSet<_> = t.cols.iter().collect();
+    let removed = before_columns.difference(&after_columns).count();
+    let added = after_columns.difference(&before_columns).count();
+    if removed > 0 {
+        changes.push(json!(["Columns removed", removed, 0]));
+    }
+    if added > 0 {
+        changes.push(json!(["Columns added", 0, added]));
+    }
+    let (output, output_truncated) = step_output(t, result);
+    json!({
+        "step":step, "operation":op,
+        "rows_before":before.0, "rows_after":t.rows.len(),
+        "columns_before":before.1.len(), "columns_after":t.cols.len(),
+        "changes":{"columns":["Measure","Before","After"],"data":changes},
+        "output":output, "output_truncated":output_truncated,
+        "log":[format!("Completed {}", op.replace('_', " ")),
+               format!("Processed {} input rows. The working table has {} rows and {} columns.", before.0, t.rows.len(), t.cols.len())],
+    })
 }
 pub fn run(w: &mut Workspace, mut t: Table, actions: &V) -> Res<V> {
     let list = actions
@@ -105,9 +258,17 @@ pub fn run(w: &mut Workspace, mut t: Table, actions: &V) -> Res<V> {
         .filter(|v| !v.is_empty() && v.len() <= 24)
         .ok_or("Provide one to twenty-four supported workflow steps")?;
     let mut steps = vec![];
+    let mut step_details = vec![];
     let mut lineage = vec![];
     let mut result = V::Null;
     let input_table = t.name.clone();
+    let mut dataset = w
+        .tables
+        .iter()
+        .position(|table| table.name == input_table)
+        .and_then(|index| w.state["sources"][index].as_str())
+        .unwrap_or(&input_table)
+        .to_owned();
     for (pos, a) in list.iter().enumerate() {
         let op = string(&a["op"]);
         let before = (t.rows.len(), t.cols.clone());
@@ -137,6 +298,7 @@ pub fn run(w: &mut Workspace, mut t: Table, actions: &V) -> Res<V> {
                     return Err("Select a workspace dataset of up to 50 MiB".into());
                 }
                 t = Table::read(source, &fs::read(path)?, &V::Null)?;
+                dataset = source.to_owned();
             }
             "drop_missing" | "deduplicate" => {
                 let columns = a["columns"]
@@ -307,16 +469,19 @@ pub fn run(w: &mut Workspace, mut t: Table, actions: &V) -> Res<V> {
                     result = regression(w, &t, x, y, &p)?
                 } else {
                     let (_, _, vx, vy, cov) = stats(&p);
-                    let text = if vx > 0. && vy > 0. {
+                    let correlation = (vx > 0. && vy > 0.)
+                        .then(|| cov / vx.sqrt() / vy.sqrt())
+                        .filter(|value| value.is_finite());
+                    let text = if let Some(correlation) = correlation {
                         format!(
-                            "Pearson correlation: {:.5} across {} complete rows.",
-                            cov / vx.sqrt() / vy.sqrt(),
+                            "Pearson correlation: {correlation:.5} across {} complete rows.",
                             p.len()
                         )
                     } else {
-                        "Correlation is undefined for a constant column.".into()
+                        "Correlation could not be calculated from these observations.".into()
                     };
-                    result = json!({"text":text,"total":p.len(),"table":{"columns":[x,y],"data":p.iter().take(200).collect::<Vec<_>>()},
+                    result = json!({"text":text,"total":p.len(),"metrics":{"Complete rows":p.len(),"Pearson r":correlation},
+                        "table":{"columns":[x,y],"data":p.iter().take(200).collect::<Vec<_>>()},
                         "chart":{"data":[{"type":"scatter","mode":"markers","x":p.iter().map(|v|v.0).collect::<Vec<_>>(),"y":p.iter().map(|v|v.1).collect::<Vec<_>>()}],"layout":{"xaxis":{"title":{"text":x}},"yaxis":{"title":{"text":y}}}}});
                 }
             }
@@ -324,11 +489,12 @@ pub fn run(w: &mut Workspace, mut t: Table, actions: &V) -> Res<V> {
                 let r = analysis::execute(&t, &a["plan"])?;
                 let cols = r["columns"].as_array().unwrap();
                 let rows = r["records"].as_array().unwrap();
-                result = json!({"text":r["summary"],"chart":r["figure"],"total":rows.len(),"table":{"columns":cols,
+                result = json!({"text":r["summary"],"chart":r["figure"],"plan":r["plan"],"total":rows.len(),"table":{"columns":cols,
                     "data":rows.iter().take(200).map(|r|cols.iter().map(|k|&r[string(k)]).collect::<Vec<_>>()).collect::<Vec<_>>()}});
             }
             _ => return Err("Unsupported workflow step".into()),
         }
+        step_details.push(workflow_step_detail(pos + 1, op, &before, &t, &result));
         lineage.push(json!({"step":pos + 1,"operation":op,"rows_before":before.0,
             "rows_after":t.rows.len(),"columns_before":before.1,"columns_after":t.cols}));
     }
@@ -336,9 +502,11 @@ pub fn run(w: &mut Workspace, mut t: Table, actions: &V) -> Res<V> {
         result = json!({"total":t.rows.len(),"table":{"columns":t.cols,"data":t.rows.iter().take(200).map(|r|r.iter().map(|s|cell(s)).collect::<Vec<_>>()).collect::<Vec<_>>()}});
     }
     result["steps"] = json!(steps);
+    result["step_details"] = json!(step_details);
     result["code"] = json!(serde_json::to_string_pretty(actions)?);
     result["actions"] = actions.clone();
     result["input_table"] = json!(input_table);
+    result["dataset_name"] = json!(dataset.rsplit('/').next().unwrap_or(&dataset));
     result["lineage"] = json!(lineage);
     Ok(result)
 }

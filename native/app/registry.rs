@@ -351,11 +351,11 @@ fn portable_flavor(manifest: &V) -> Res<(&'static str, &str)> {
 
 fn score(w: &Workspace, table: &Table, uri: &str, columns: &V) -> Res<V> {
     if uri.starts_with("remote-runs:/") || uri.starts_with("remote-models:/") {
-        let client = remote_artifacts::Client::connect()?;
+        let client = remote_artifacts::Client::connect(w)?;
         let (directory, manifest) = client.model(uri)?;
         let (flavor, path) = portable_flavor(&manifest)?;
         let content = client.payload(directory, path)?;
-        let mut result = score_payload(table, flavor, &content, &manifest, columns)?;
+        let mut result = score_payload(w, table, flavor, &content, &manifest, columns)?;
         result["model_uri"] = json!(uri);
         return Ok(result);
     }
@@ -373,17 +373,18 @@ fn score(w: &Workspace, table: &Table, uri: &str, columns: &V) -> Res<V> {
         return Err("Use a runs:/ or models:/ URI for MLflow scoring".into());
     };
     let (flavor, path, manifest) = artifact_spec(&artifact_dir(w, &run)?)?;
-    let mut result = score_payload(table, &flavor, &fs::read(path)?, &manifest, columns)?;
+    let mut result = score_payload(w, table, &flavor, &fs::read(path)?, &manifest, columns)?;
     result["model_uri"] = json!(uri);
     result["run_id"] = json!(run);
     Ok(result)
 }
 
-fn score_payload(table: &Table, flavor: &str, content: &[u8], manifest: &V, columns: &V) -> Res<V> {
+fn score_payload(w: &Workspace, table: &Table, flavor: &str, content: &[u8], manifest: &V, columns: &V) -> Res<V> {
     Ok(if flavor == "onnx" {
         onnx::score(table, content, manifest, columns)?
     } else if flavor == "h2o" {
         ml::predict_binary(
+            w,
             table,
             content,
             string(&manifest["flavors"]["h2o"]["h2o_version"]),
@@ -461,7 +462,7 @@ fn import(w: &Workspace, uri: &str) -> Res<V> {
         let (flavor, artifact, manifest) = artifact_spec(&path)?;
         (flavor, manifest, fs::read(artifact)?)
     } else {
-        let client = remote_artifacts::Client::connect()?;
+        let client = remote_artifacts::Client::connect(w)?;
         let (directory, manifest) = client.model(uri)?;
         let (flavor, path) = portable_flavor(&manifest)?;
         let content = client.payload(directory, path)?;
@@ -494,7 +495,7 @@ fn publish(w: &Workspace, local: &str, remote_run: &str) -> Res<V> {
     let mut spec = manifest["flavors"][&flavor].clone();
     spec["data"] = json!(file);
     let normalized = json!({"flavors":{(flavor):spec},"signature":manifest["signature"]});
-    let client = remote_artifacts::Client::connect()?;
+    let client = remote_artifacts::Client::connect(w)?;
     let uri = client.publish(
         remote_run,
         local,
@@ -523,7 +524,7 @@ pub fn execute(w: &Workspace, table: &Table, op: &V) -> Res<V> {
         }
         "predict" => score(w, table, string(&op["uri"]), &op["columns"]),
         "remote-list" => {
-            remote_artifacts::Client::connect()?.list(string(&op["run_id"]), string(&op["path"]))
+            remote_artifacts::Client::connect(w)?.list(string(&op["run_id"]), string(&op["path"]))
         }
         "import" => import(w, string(&op["uri"])),
         "publish" => publish(w, string(&op["run_id"]), string(&op["remote_run"])),

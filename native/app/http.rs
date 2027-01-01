@@ -107,6 +107,15 @@ impl Engine {
                         200
                     },
                 ),
+                Err(err) if err.is::<quota::Exhausted>() => {
+                    let exhausted = err.downcast_ref::<quota::Exhausted>().unwrap();
+                    (
+                        Output::json(json!({"detail":err.to_string(),
+                            "reset_at":exhausted.reset_at,"server_now":quota::server_now()}))
+                            .unwrap(),
+                        429,
+                    )
+                }
                 Err(err) => (
                     Output::json(json!({"detail":err.to_string()})).unwrap(),
                     422,
@@ -152,11 +161,14 @@ impl Engine {
             let (file, mime) = match path {
                 "/" => ("index.html", "text/html; charset=utf-8"),
                 "/style.css" => ("style.css", "text/css"),
-                "/app.js" | "/config.js" | "/plotly.min.js" => {
+                "/app.js" | "/config.js" | "/plotly.min.js" | "/cipher-delimited.js" | "/cipher-match.mjs" => {
                     (&path[1..], "application/javascript")
                 }
                 "/cipher-logo.svg" => ("cipher-logo.svg", "image/svg+xml"),
                 "/ocean-reflection.svg" => ("ocean-reflection.svg", "image/svg+xml"),
+                "/PublicSans-Variable-latin.woff2" | "/GeistMono-Variable.woff2" => {
+                    (&path[1..], "font/woff2")
+                }
                 _ => return Err("Unknown asset".into()),
             };
             return Ok(Output(
@@ -166,9 +178,17 @@ impl Engine {
         }
         let method = req.method().to_string();
         let kind = header(req, "Content-Type").to_string();
+        let key_provider = path.strip_prefix("/api/settings/api-keys/");
+        let max_body = if key_provider.is_some() {
+            8192
+        } else if path == "/api/profile" {
+            1_100_000
+        } else {
+            54_000_000
+        };
         let mut buf = vec![];
-        req.as_reader().take(54_000_001).read_to_end(&mut buf)?;
-        if buf.len() > 54_000_000 {
+        req.as_reader().take(max_body + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > max_body {
             return Err("Request too large".into());
         }
         let mut body = json!({});
@@ -205,7 +225,7 @@ impl Engine {
             body = serde_json::from_slice(&buf)?;
         }
         if let Some(action) = path.strip_prefix("/api/auth/") {
-            if method == "POST" {
+            if method == "POST" && matches!(action, "logout" | "signup" | "password") {
                 self.job = None;
                 self.ws = None;
                 self.grants.lock().unwrap().clear()
@@ -224,6 +244,12 @@ impl Engine {
             self.ws = Some(Workspace::open(root, self.assets.clone())?);
         }
         let ws = self.ws.as_mut().unwrap();
+        match (method.as_str(), path, key_provider) {
+            ("GET", "/api/settings/api-keys", _) => return Output::json(provider_keys::inventory(ws)?),
+            ("PUT", _, Some(provider)) => return Output::json(provider_keys::save(ws, provider, &body)?),
+            ("DELETE", _, Some(provider)) => return Output::json(provider_keys::remove(ws, provider)?),
+            _ => {}
+        }
         if let Some(job) = self.job.as_mut() {
             if path.strip_prefix("/api/jobs/") == Some(&job.id)
                 && matches!(method.as_str(), "GET" | "DELETE")
@@ -265,7 +291,19 @@ impl Engine {
             self.job = Some(job);
             return Output::json(initial);
         }
-        let result = ws.route(&method, &path[5..], &q, &body, files, &self.grants);
+        let connection_path = path.strip_prefix("/api/settings/connections");
+        let result = match (method.as_str(), connection_path) {
+            ("GET", Some("")) => Output::json(settings_connections::list(ws, &self.auth)),
+            ("POST", Some("/postgresql/test")) => Output::json(self.auth.settings_connection(true)),
+            ("POST", Some(suffix)) if suffix.ends_with("/test") => {
+                settings_connections::test(ws, suffix.trim_matches('/').trim_end_matches("/test"), &body)
+                    .and_then(Output::json)
+            }
+            ("PUT", Some(suffix)) => {
+                settings_connections::save(ws, suffix.trim_matches('/'), &body).and_then(Output::json)
+            }
+            _ => ws.route(&method, &path[5..], &q, &body, files, &self.grants),
+        };
         if method != "GET" && result.is_err() {
             // Discard partial in-memory changes before the next request.
             self.ws = None;

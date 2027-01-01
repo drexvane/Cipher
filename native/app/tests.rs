@@ -1,5 +1,51 @@
 use super::*;
 use workspace::Workspace;
+
+#[test]
+fn token_window_starts_with_usage_and_persists_across_workspaces() {
+    let f = Fixture::new();
+    let mut w = f.workspace();
+    w.state["quota"] = json!({"day":"legacy","used":1,"limit":1});
+    assert_eq!(w.quota().unwrap()["limit"], 100_000);
+    assert!(w.quota().unwrap()["reset_at"].is_null());
+
+    let answer = call(&mut w, "POST", "ask", json!({"question":"count rows"}));
+    w.save().unwrap();
+    let admission = w.admit_tokens().unwrap();
+    admission.record(0).unwrap();
+    assert!(w.quota().unwrap()["reset_at"].is_null());
+    let before = quota::server_now();
+    admission.record(99_999).unwrap();
+    let started = w.quota().unwrap();
+    let reset = started["reset_at"].as_i64().unwrap();
+    assert!(reset >= before + 18_000_000);
+    assert!(reset <= started["server_now"].as_i64().unwrap() + 18_000_000);
+    admission.record(8).unwrap();
+    drop(admission);
+
+    let mut restored = f.workspace();
+    let exhausted = restored.quota().unwrap();
+    assert_eq!(exhausted["used"], 100_007);
+    assert_eq!(exhausted["reset_at"], reset);
+    assert_eq!(exhausted["exhausted"], true);
+    let retry = format!("sessions/{}/retry", string(&answer["id"]));
+    for (path, body) in [("ask", json!({"question":"count rows"})), (&retry, json!({}))] {
+        let error = restored.route("POST", path, &V::Null, &body, vec![], &Grants::default())
+            .err().expect("exhausted quota should reject submissions");
+        assert!(error.is::<quota::Exhausted>());
+    }
+    assert!(restored.route("PUT", "token-quota", &V::Null, &json!({"limit":1_000_000}), vec![], &Grants::default()).is_err());
+    assert_eq!(call(&mut restored, "GET", "sessions", V::Null)["sessions"][0]["id"], answer["id"]);
+
+    atomic(&restored.root.join("token-window.json"), br#"{"used":100007,"reset_at":1}"#).unwrap();
+    let idle = restored.quota().unwrap();
+    assert_eq!(idle["used"], 0);
+    assert_eq!(idle["exhausted"], false);
+    assert!(idle["reset_at"].is_null());
+    restored.admit_tokens().unwrap().record(3).unwrap();
+    assert_eq!(restored.quota().unwrap()["used"], 3);
+}
+
 #[test]
 fn documents_and_type_overrides_survive_snapshot() {
     use zip::{write::SimpleFileOptions, ZipWriter};
@@ -552,7 +598,7 @@ fn live_ollama_studio_workflow() {
         "question":"workflow Sort by amount in ascending order, then make a scatter chart with amount as x and cost as y."})).unwrap();
     assert_eq!(result["planner"]["model"], model, "{result}");
     assert_eq!(result["chart"]["data"][0]["x"], json!([1.0, 2.0, 3.0]));
-    assert!(w.quota()["used"].as_u64().unwrap() > 0);
+    assert!(w.quota().unwrap()["used"].as_u64().unwrap() > 0);
 }
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database on loopback"]
@@ -660,6 +706,129 @@ fn call(w: &mut Workspace, verb: &str, path: &str, b: V) -> V {
     }
     serde_json::from_slice(&r.1).unwrap()
 }
+#[test]
+fn chat_keeps_replies_and_failures_in_order_across_restart() {
+    let fixture = Fixture::new();
+    let mut workspace = fixture.workspace();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", server.server_addr());
+    settings_connections::save(&mut workspace, "ollama", &json!({"url":endpoint})).unwrap();
+    call(&mut workspace, "PUT", "settings/preferences", json!({"ai_provider":"ollama"}));
+    let model = std::thread::spawn(move || {
+        let mut info = server.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap().expect("expected capability discovery");
+        assert_eq!(info.url(), "/api/show");
+        let body: V = serde_json::from_reader(info.as_reader()).unwrap();
+        assert_eq!(body["model"], "test-local:4b");
+        info.respond(tiny_http::Response::from_string(r#"{"thinking":{"values":["low","medium","high"]}}"#)).unwrap();
+        for (index, reply) in [
+            Some(json!({"reply":"Hello! How can I help?"})),
+            Some(json!({"metrics":["row_count"],"by":["sex"]})),
+            Some(json!({"decline":"Select a dataset with that column."})),
+            None,
+            Some(json!({"metrics":["row_count"],"by":["sex"],"order_by":"-row_count","limit":1})),
+            Some(json!({"reply":"You can open the Datasets tab."})),
+        ].into_iter().enumerate() {
+            let mut request = server.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap().expect("expected a model request");
+            assert_eq!(request.url(), "/api/chat");
+            let body: V = serde_json::from_reader(request.as_reader()).unwrap();
+            assert!(string(&body["messages"][0]["content"]).contains(r#"{"reply":"your answer"}"#));
+            match index {
+                0 => {
+                    assert_eq!(body["model"], "test-local:4b");
+                    assert_eq!(body["think"], "high");
+                }
+                3 | 5 => {
+                    assert_eq!(body["model"], "test-local:8b");
+                    assert_eq!(body["think"], true);
+                }
+                _ => assert!(body["think"].is_null()),
+            }
+            let prompt: V = serde_json::from_str(string(&body["messages"][1]["content"])).unwrap();
+            assert_eq!(prompt["question"], [
+                "hello", "count by sex", "Calculate the missing column", "Where do I find my datasets?",
+                "top 1", "Where do I find my datasets?",
+            ][index]);
+            if index == 4 {
+                let history = prompt["history"].as_array().unwrap();
+                assert!(history.iter().any(|turn| turn["plan"]["by"] == json!(["sex"])));
+            }
+            if index == 5 {
+                let history = prompt["history"].as_array().unwrap();
+                assert!(history.iter().any(|turn| turn["summary"] == "Hello! How can I help?"));
+                assert!(history.iter().all(|turn| turn["question"] != "top 1" &&
+                    turn["question"] != "Calculate the missing column"));
+            }
+            let response = match reply {
+                Some(reply) => tiny_http::Response::from_string(
+                    json!({"message":{"content":reply.to_string()},"prompt_eval_count":3,"eval_count":2}).to_string()
+                ),
+                None => tiny_http::Response::from_string("").with_status_code(503),
+            };
+            request.respond(response).unwrap();
+        }
+    });
+
+    let options = workspace.route("GET", "chat-options/effort", &json!({"model":"test-local:4b"}),
+        &V::Null, vec![], &Grants::default()).unwrap();
+    let options: V = serde_json::from_slice(&options.1).unwrap();
+    assert_eq!(options["efforts"], json!(["low","medium","high"]));
+    let greeting = call(&mut workspace, "POST", "ask",
+        json!({"chat":true,"question":"hello","provider":"Ollama","model":"test-local:4b","thinking_effort":"high"}));
+    assert_eq!(greeting["summary"], "Hello! How can I help?");
+    assert_eq!(greeting["ok"], true);
+    assert!(greeting["plan"].is_null());
+    let chat = greeting["conversation_id"].clone();
+    let count = call(&mut workspace, "POST", "ask", json!({"chat":true,"question":"count by sex","conversation_id":chat}));
+    assert!(count["figure"].is_object());
+    let refusal = call(&mut workspace, "POST", "ask",
+        json!({"chat":true,"question":"Calculate the missing column","conversation_id":chat}));
+    assert_eq!(refusal["ok"], false);
+    assert_eq!(refusal["refusal"], "Select a dataset with that column.");
+    let failed = call(&mut workspace, "POST", "ask",
+        json!({"chat":true,"question":"Where do I find my datasets?","conversation_id":chat,
+            "provider":"Ollama","model":"test-local:8b","thinking_effort":true}));
+    assert_eq!(failed["ok"], false);
+    assert!(string(&failed["summary"]).contains("Ollama"));
+    let top = call(&mut workspace, "POST", "ask", json!({"chat":true,"question":"top 1","conversation_id":chat}));
+    assert_eq!(top["result_rows"], 1);
+
+    let mut restored = fixture.workspace();
+    let saved = call(&mut restored, "GET", "sessions", V::Null);
+    let turns = saved["sessions"].as_array().unwrap();
+    assert_eq!(turns.iter().map(|turn| string(&turn["question"])).collect::<Vec<_>>(),
+        ["hello", "count by sex", "Calculate the missing column", "Where do I find my datasets?", "top 1"]);
+    assert!(turns.iter().all(|turn| turn["conversation_id"] == chat));
+    assert_eq!(turns[0]["summary"], greeting["summary"]);
+    assert_eq!(turns[1]["result"]["plan"], count["plan"]);
+    assert_eq!(turns[2]["status"], "needs-input");
+    assert_eq!(turns[2]["summary"], refusal["summary"]);
+    assert_eq!(turns[3]["status"], "needs-input");
+    assert!(turns[0]["result"].is_null());
+    assert!(turns[2]["result"].is_null());
+    assert!(turns[3]["result"].is_null());
+
+    let retry_route = format!("sessions/{}/retry", string(&failed["id"]));
+    let retry = call(&mut restored, "POST", &retry_route, V::Null);
+    assert_eq!(retry["ok"], true);
+    assert_eq!(retry["id"], failed["id"]);
+    assert_eq!(retry["summary"], "You can open the Datasets tab.");
+    let saved = call(&mut restored, "GET", "sessions", V::Null);
+    assert_eq!(saved["sessions"].as_array().unwrap().len(), 5);
+    assert_eq!(saved["sessions"][3]["summary"], retry["summary"]);
+    assert_eq!(saved["sessions"][3]["status"], "ready");
+    assert_eq!(saved["sessions"][4]["id"], top["id"]);
+
+    let branch = call(&mut restored, "POST", &format!("chats/{}/branch", string(&chat)), V::Null);
+    let saved = call(&mut restored, "GET", "sessions", V::Null);
+    let copy = saved["sessions"].as_array().unwrap().iter()
+        .find(|turn| turn["conversation_id"] == branch["id"]).unwrap();
+    assert!(copy["result"].is_null());
+    assert_eq!(copy["summary"], greeting["summary"]);
+    model.join().unwrap();
+}
+
 #[test]
 fn conversation_survives_restart_and_branches() {
     let f = Fixture::new();

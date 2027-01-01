@@ -50,30 +50,100 @@ def test_workspace_category_counts_follow_selected_table():
 
 def test_chat_token_quota(monkeypatch, tmp_path):
     from dtp.api import server
-    from dtp.api.storage import read_json, write_json
+    from dtp.api.storage import write_json
 
     path = "/api/token-quota"
-    assert client.get(path).json()["used"] == 0
-    assert client.put(path, json={"limit": 0}).status_code == 422
-    assert client.put(path, json={"limit": 10}).json()["limit"] == 10
+    now = 1_800_000_000_000
+    five_hours_ms = 18_000_000
+    monkeypatch.setattr(server, "token_clock_ms", lambda: now)
+    question = {"question": "total failed logins by department"}
+    write_json(tmp_path / client.cookies.get(server.COOKIE) / "token-quota.json",
+               {"day": "2027-01-15", "used": 10, "limit": 10})
+    assert client.get(path).json() == {
+        "used": 0, "limit": 100_000, "reset_at": None, "server_now": now, "exhausted": False,
+    }
+    assert not client.put(path, json={"limit": 1_000_000_000}).is_success
+    assert client.post("/api/ask", json=question).is_success
+    assert client.get(path).json()["reset_at"] is None
+    assert not (tmp_path / "token-windows" / "local.json").exists()
+
+    now += 17_000
+    first_reset = now + five_hours_ms
     original = server.client.KeywordModel.respond
+    counts = iter((60_000, 40_000, 15))
 
     def metered(*args, **kwargs):
-        server.client.record_tokens(10, 5)
+        if kwargs.get("tools"):
+            server.client.record_tokens(next(counts))
         return original(*args, **kwargs)
 
     monkeypatch.setattr(server.client.KeywordModel, "respond", metered)
-    answer = client.post("/api/ask", json={"question": "total failed logins by department"}).json()
-    used = client.get(path).json()["used"]
-    assert used >= 15 and used % 15 == 0
-    assert client.post(f"/api/sessions/{answer['id']}/retry").status_code == 200
-    assert client.get(path).json()["used"] > used
-    client.post("/api/reset")
-    assert client.get(path).json()["used"] > used
-    file = next(tmp_path.glob("*/token-quota.json"))
-    write_json(file, {**read_json(file), "day": "2001-01-01"})
-    reset = client.get(path).json()
-    assert reset["used"] == 0 and reset["limit"] == 10
+    answer = client.post("/api/ask", json=question)
+    assert answer.is_success
+    retry = f"/api/sessions/{answer.json()['id']}/retry"
+    assert client.get(path).json()["used"] == 60_000
+    assert client.get(path).json()["reset_at"] == first_reset
+    now += 60_000
+    assert client.post(retry).is_success
+    assert client.get(path).json() == {
+        "used": 100_000, "limit": 100_000, "reset_at": first_reset, "server_now": now, "exhausted": True,
+    }
+    assert client.post("/api/ask", json=question).status_code == 429
+    assert client.post(retry).status_code == 429
+    assert client.get("/api/sessions").json()["sessions"]
+
+    workspace_cookie = client.cookies.get(server.COOKIE)
+    server._workspaces.pop(workspace_cookie)
+    server._token_windows.clear()
+    assert client.get("/api/sessions").json()["sessions"]
+    assert client.get(path).json()["reset_at"] == first_reset
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as new_session:
+        assert new_session.get(path).json()["used"] == 100_000
+        assert new_session.cookies.get(server.COOKIE) != workspace_cookie
+        assert new_session.post("/api/ask", json=question).status_code == 429
+
+    now = first_reset - 1
+    blocked = client.post("/api/ask", json=question)
+    assert blocked.status_code == 429 and blocked.headers["Retry-After"] == "1"
+    now = first_reset
+    assert client.get(path).json() == {
+        "used": 0, "limit": 100_000, "reset_at": None, "server_now": now, "exhausted": False,
+    }
+    assert client.post("/api/ask", json=question).is_success
+    assert client.get(path).json()["used"] == 15
+    assert client.get(path).json()["reset_at"] == now + five_hours_ms
+
+
+def test_chat_token_quota_retries_failed_storage_without_losing_usage(monkeypatch):
+    from dtp.api import server
+
+    original_write = server.write_json
+    unavailable = True
+    reported = []
+
+    def write(path, value):
+        if unavailable and path.parent.name == "token-windows":
+            raise OSError("Quota storage unavailable")
+        original_write(path, value)
+
+    original_respond = server.client.KeywordModel.respond
+
+    def metered(*args, **kwargs):
+        if kwargs.get("tools"):
+            reported.append(100_000)
+            server.client.record_tokens(reported[-1])
+        return original_respond(*args, **kwargs)
+
+    monkeypatch.setattr(server, "write_json", write)
+    monkeypatch.setattr(server.client.KeywordModel, "respond", metered)
+    question = {"question": "total failed logins by department"}
+    assert client.post("/api/ask", json=question).status_code == 503
+    assert client.post("/api/ask", json=question).status_code == 503
+    assert reported == [100_000]
+
+    unavailable = False
+    assert client.get("/api/token-quota").json()["used"] == 100_000
+    assert client.post("/api/ask", json=question).status_code == 429
 
 
 def test_api_status_endpoint():

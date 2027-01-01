@@ -1,6 +1,42 @@
 use super::*;
 use http::Output;
 use workspace::{dataset, Workspace};
+
+pub(super) const EXTERNAL_DOCUMENT_GRANT: &str = "external-document:";
+
+pub(super) fn valid_external_document_ticket(ticket: &str) -> bool {
+    let Some((deadline, key)) = ticket.split_once('-') else {
+        return false;
+    };
+    key.len() == 32
+        && key.bytes().all(|c| c.is_ascii_hexdigit())
+        && deadline
+            .parse::<i64>()
+            .is_ok_and(|value| value >= chrono::Utc::now().timestamp())
+}
+
+pub(super) fn external_document(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "md" | "txt" | "csv" | "tsv" | "xlsx" | "parquet" | "json" | "yml" | "yaml" | "toml"
+            | "sql" | "log" | "pdf" | "docx" | "png" | "jpg" | "jpeg" | "webp"
+    ) && path.symlink_metadata().is_ok_and(|metadata| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return false;
+            }
+        }
+        metadata.is_file()
+    })
+}
+
 fn job(v: V) -> V {
     json!({"status":"completed","id":id(),"result":v})
 }
@@ -17,16 +53,37 @@ impl Workspace {
         let parts: Vec<_> = path.split('/').collect();
         let value = match (m, parts.as_slice()) {
             ("GET", ["status"]) => self.status(),
-            ("GET", ["token-quota"]) => self.quota(),
-            ("PUT", ["token-quota"]) => {
-                let limit = b["limit"]
-                    .as_u64()
-                    .filter(|n| (1..=1_000_000_000).contains(n))
-                    .ok_or("Invalid token limit")?;
-                self.quota();
-                self.state["quota"]["limit"] = json!(limit);
-                self.quota()
+            ("GET", ["chat-options"]) => chat_options::list(self),
+            ("GET", ["chat-options", "effort"]) => chat_options::efforts(self, q)?,
+            ("GET", ["chat-models"]) => {
+                let preferences = &self.state["preferences"];
+                let models = analysis::local_models(self);
+                json!({"selected":preferences["chat_model"],"connected":models.is_ok(),
+                    "models":models.unwrap_or_default(),"analyst":preferences["cipher_analyst"] == true})
             }
+            ("PUT", ["chat-models"]) => {
+                let model = b.get("model").ok_or("Choose a chat model or the runtime default")?;
+                if !model.is_null() && !model.as_str().is_some_and(analysis::valid_local_model) {
+                    return Err("Choose a valid local Ollama model".into());
+                }
+                let preferences = &mut self.state["preferences"];
+                if let Some(analyst) = b.get("analyst") {
+                    preferences["cipher_analyst"] = json!(analyst.as_bool().ok_or("Choose whether to enable Cipher Analyst")?);
+                }
+                preferences["chat_model"] = model.clone();
+                json!({"selected":model,"analyst":preferences["cipher_analyst"] == true})
+            }
+            ("GET", ["token-quota"]) => self.quota()?,
+            ("GET", ["profile"]) => self.profile_identity(),
+            ("PUT", ["profile"]) => self.set_profile_identity(b, files)?,
+            ("GET", ["profile", "avatar"]) => return self.profile_avatar(),
+            ("GET", ["profile", "activity"]) => self.profile_activity()?,
+            ("GET", ["settings", "preferences"]) => self.settings_preferences(),
+            ("PUT", ["settings", "preferences"]) => self.set_settings_preferences(b)?,
+            ("POST", ["settings", "preferences", "reset"]) => {
+                self.reset_settings_preferences(string(&b["tab"]))?
+            }
+            ("GET", ["settings", "info"]) => self.settings_info(),
             ("GET" | "PUT", ["preferences"]) => {
                 if m == "PUT" {
                     if let Some(theme) = b["theme"].as_str() {
@@ -48,6 +105,7 @@ impl Workspace {
             }
             ("GET", ["workspace", "tree"]) => self.tree()?,
             ("GET", ["workspace", "context"]) => json!({"files":self.context(false)?}),
+            ("GET", ["workspace", "index"]) => self.search_index()?,
             ("POST", ["workspace", "folder"]) => {
                 let path = grants
                     .lock()
@@ -92,6 +150,28 @@ impl Workspace {
                     String::new()
                 };
                 json!({"name":p.file_name().unwrap().to_string_lossy(),"path":path,"extension":p.extension().and_then(|e|e.to_str()),"size":size,"size_formatted":format!("{size} B"),"lines_count":text.lines().count(),"is_tabular":dataset(path),"media_type":mime,"content":text})
+            }
+            ("POST", ["workspace", "open-external"]) => {
+                let file = self.resolve(string(&b["path"]))?;
+                if !external_document(&file) {
+                    return Err("This file type cannot be opened in another app".into());
+                }
+                let ticket = format!("{}-{}", chrono::Utc::now().timestamp() + 30, id());
+                let mut grants = grants.lock().unwrap();
+                grants.retain(|key, _| {
+                    key.strip_prefix(EXTERNAL_DOCUMENT_GRANT)
+                        .is_none_or(valid_external_document_ticket)
+                });
+                if grants
+                    .keys()
+                    .filter(|key| key.starts_with(EXTERNAL_DOCUMENT_GRANT))
+                    .count()
+                    >= 32
+                {
+                    return Err("Too many pending file opens. Try again shortly.".into());
+                }
+                grants.insert(format!("{EXTERNAL_DOCUMENT_GRANT}{ticket}"), file);
+                json!({"ticket":ticket})
             }
             ("POST", ["workspace", "documents"]) => {
                 let mut paths = vec![];
@@ -200,6 +280,9 @@ impl Workspace {
             }
             ("GET", ["analysis", "catalog"]) => analysis::catalog(self.table()),
             ("GET", ["prompts"]) => json!({"prompts":["Count rows"]}),
+            ("POST", ["ask"]) if b["chat"] == true && b["plan"].is_null() => {
+                self.chat(b, None)?
+            }
             ("POST", ["ask"]) => self.ask(b, true)?,
             ("GET", ["sessions"]) => {
                 let mut turns = self.state["turns"].clone();
@@ -247,8 +330,10 @@ impl Workspace {
                     t["id"] = json!(id());
                     t["conversation_id"] = json!(target);
                     t["time"] = json!(now());
-                    t["result"]["id"] = t["id"].clone();
-                    t["result"]["conversation_id"] = json!(target)
+                    if t["result"].is_object() {
+                        t["result"]["id"] = t["id"].clone();
+                        t["result"]["conversation_id"] = json!(target);
+                    }
                 }
                 let last = copies.last().ok_or("Chat not found")?["id"].clone();
                 let title = self.state["chats"][*key]["title"]
@@ -282,34 +367,48 @@ impl Workspace {
                 json!({"rating":b["rating"]})
             }
             ("POST", ["sessions", key, "retry"]) => {
-                let t = self
+                let (index, t) = self
                     .turns()
                     .iter()
-                    .find(|t| t["id"] == *key)
-                    .ok_or("Answer not found")?
-                    .clone();
-                if t["result"]["source_paths"] != self.state["sources"] {
+                    .enumerate()
+                    .find(|(_, t)| t["id"] == *key)
+                    .ok_or("Answer not found")?;
+                let t = t.clone();
+                let sources = t["result"]
+                    .get("source_paths")
+                    .unwrap_or(&t["run_sources"]["sources"]);
+                if *sources != self.state["sources"] {
                     return Err("Reopen the original dataset before retrying".into());
                 }
-                let mut input = t.clone();
+                let mut input = json!({"question":t["question"],"conversation_id":t["conversation_id"],
+                    "dataset_selection_changed":t["dataset_selection_changed"]});
                 for k in [
                     "reference_files",
                     "reference_chats",
                     "dataset_names",
                     "web_search",
+                    "provider",
+                    "model",
+                    "thinking_effort",
                 ] {
                     input[k] = t["retry_context"][k].clone();
                 }
-                self.ask(&input, true)?
+                if t["result"].is_null() {
+                    self.chat(&input, Some(index))?
+                } else if t["retry_context"]["interactive"] == true {
+                    self.chat(&input, None)?
+                } else {
+                    self.ask(&input, true)?
+                }
             }
             ("GET", ["analyses"]) => json!({"analyses":self.state["analyses"]}),
             ("POST", ["analyses"]) => {
                 let r = &self
                     .turns()
                     .iter()
-                    .find(|t| t["id"] == b["answer_id"])
-                    .ok_or("Answer not found")?["result"];
-                let a = json!({"id":id(),"name":b["name"],"answer_id":b["answer_id"],"table":r["table_name"],"baseline":r,
+                    .find(|t| t["id"] == b["answer_id"] && t["result"].is_object())
+                    .ok_or("Analysis result not found")?["result"];
+                let a = json!({"id":id(),"name":b["name"],"created_at":now(),"answer_id":b["answer_id"],"table":r["table_name"],"baseline":r,
                     "question":r["question"],"plan":r["plan"],"chart":r["figure"],"sources":r["sources"]});
                 self.state["analyses"]
                     .as_array_mut()

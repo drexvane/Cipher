@@ -19,6 +19,16 @@ fn source(w: &Workspace, v: &V) -> Res<Table> {
         &V::Null,
     )
 }
+pub(super) fn chart_source(request: &V, status: &V) -> V {
+    if active(request) {
+        return status["dataset_name"].clone();
+    }
+    json!(match string(&request["view"]) {
+        "sql" => "northwind.db",
+        "pipelines" => "dirty_dataset.csv",
+        _ => "bike_sales_data.csv",
+    })
+}
 fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -164,6 +174,244 @@ fn query(db: &Connection, sql: &str) -> Res<V> {
     }
     Ok(json!({"data":data,"columns":columns}))
 }
+fn studio_schema(db: &Connection, tables: &[&String]) -> Res<Vec<V>> {
+    let mut stmt =
+        db.prepare("SELECT name, type FROM pragma_table_xinfo(?1) WHERE hidden != 1 ORDER BY cid")?;
+    let mut schema = Vec::with_capacity(tables.len());
+    for name in tables {
+        let columns = stmt
+            .query_map([name.as_str()], |row| {
+                Ok(json!({"name":row.get::<_, String>(0)?,"type":row.get::<_, String>(1)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        schema.push(json!({"name":name,"columns":columns}));
+    }
+    Ok(schema)
+}
+
+fn dataset_name(w: &Workspace, v: &V) -> V {
+    if !active(v) {
+        return chart_source(v, &V::Null);
+    }
+    json!(w.state["sources"][w.active]
+        .as_str()
+        .and_then(|source| Path::new(source).file_name())
+        .map(|name| name.to_string_lossy()))
+}
+
+const PROFILE_MAX_COLUMNS: usize = 256;
+const PROFILE_TOP_VALUES: usize = 20;
+
+fn percentage(count: usize, total: usize) -> f64 {
+    100. * count as f64 / total.max(1) as f64
+}
+
+fn profile_label(value: &str) -> String {
+    let retained: String = value.chars().take(160).collect();
+    if retained.len() < value.len() {
+        format!("{retained}…")
+    } else {
+        retained
+    }
+}
+
+fn histogram_number(value: f64) -> String {
+    let magnitude = value.abs();
+    if magnitude >= 1_000_000. || (magnitude > 0. && magnitude < 0.0001) {
+        format!("{value:.4e}")
+    } else {
+        format!("{value:.4}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+
+fn profile_histogram(
+    counts: &std::collections::HashMap<&str, usize>,
+    low: f64,
+    high: f64,
+) -> (Vec<String>, Vec<usize>) {
+    const BIN_COUNT: usize = 10;
+    let mut edges = vec![low];
+    for bin in 1..BIN_COUNT {
+        let weight = bin as f64 / BIN_COUNT as f64;
+        let next = low * (1. - weight) + high * weight;
+        if next > *edges.last().unwrap_or(&low) && next < high {
+            edges.push(next);
+        }
+    }
+    edges.push(high);
+    let mut frequencies = vec![0; edges.len() - 1];
+    for (value, count) in counts {
+        if let Some(n) = table::number(value) {
+            let edge = edges.partition_point(|value| *value <= n);
+            let bin = edge.saturating_sub(1).min(frequencies.len() - 1);
+            frequencies[bin] += count;
+        }
+    }
+    let labels = edges
+        .windows(2)
+        .enumerate()
+        .map(|(i, range)| {
+            let end = if i + 2 == edges.len() { "]" } else { ")" };
+            let low = histogram_number(range[0]);
+            let high = histogram_number(range[1]);
+            if low == high {
+                format!("[{}, {}{end}", range[0], range[1])
+            } else {
+                format!("[{low}, {high}{end}")
+            }
+        })
+        .collect();
+    (labels, frequencies)
+}
+
+fn profile_column(t: &Table, column: usize, distribution: bool) -> Res<V> {
+    let name = &t.cols[column];
+    let declared = string(&t.types[name]);
+    let mut numeric = !matches!(declared, "text" | "date");
+    let mut integer = true;
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    let mut mean = 0.;
+    let mut present = 0;
+    let mut counts = std::collections::HashMap::new();
+    for (row, record) in t.rows.iter().enumerate() {
+        if row % 16_384 == 0 {
+            jobs::progress("Profiling selected columns")?;
+        }
+        let value = record[column].as_str();
+        if value.is_empty() {
+            continue;
+        }
+        *counts.entry(value).or_insert(0) += 1;
+        present += 1;
+        if numeric {
+            if let Some(n) = table::number(value) {
+                low = low.min(n);
+                high = high.max(n);
+                let weight = 1. / present as f64;
+                mean = mean * (1. - weight) + n * weight;
+                integer &= n.fract() == 0.;
+            } else {
+                numeric = false;
+            }
+        }
+    }
+    numeric &= present > 0;
+    let kind = match (declared, numeric, integer) {
+        ("date", _, _) => "date",
+        (_, true, true) => "integer",
+        (_, true, false) => "number",
+        _ => "text",
+    };
+    let missing = t.rows.len() - present;
+    let mut common = counts
+        .iter()
+        .map(|(value, count)| (*value, *count))
+        .collect::<Vec<_>>();
+    let order = |a: &(&str, usize), b: &(&str, usize)| b.1.cmp(&a.1).then(a.0.cmp(b.0));
+    if common.len() > PROFILE_TOP_VALUES {
+        common.select_nth_unstable_by(PROFILE_TOP_VALUES, order);
+        common.truncate(PROFILE_TOP_VALUES);
+    }
+    common.sort_unstable_by(order);
+    let values = common.iter().map(|(value, count)| {
+        json!({"value":profile_label(value),"count":count,"frequency":percentage(*count, present)})
+    }).collect::<Vec<_>>();
+    let chart = if distribution && present > 0 {
+        let (labels, frequencies) = if numeric && counts.len() > 10 && low < high {
+            profile_histogram(&counts, low, high)
+        } else {
+            common
+                .iter()
+                .take(12)
+                .map(|(label, count)| (profile_label(label), *count))
+                .unzip()
+        };
+        json!({"data":[{"type":"bar","x":labels,"y":frequencies}],
+            "layout":{"title":{"text":format!("{name} distribution")},"xaxis":{"type":"category","title":{"text":name}},"yaxis":{"title":{"text":"Records"}}}})
+    } else {
+        V::Null
+    };
+    Ok(
+        json!({"name":name,"type":kind,"missing":missing,"missing_pct":percentage(missing,t.rows.len()),
+        "non_missing":present,"distinct":counts.len(),"min":numeric.then_some(low),
+        "max":numeric.then_some(high),"mean":numeric.then_some(mean),"values":values,"chart":chart}),
+    )
+}
+
+fn profile_selection(w: &Workspace, request: &V) -> Res<V> {
+    let t = source(w, request)?;
+    let spec = &request["profile"];
+    let columns = spec
+        .get("columns")
+        .map(|columns| columns.as_array().ok_or("Profile columns must be a list"))
+        .transpose()?;
+    let indices = if let Some(columns) = columns.filter(|columns| !columns.is_empty()) {
+        let mut added = std::collections::HashSet::new();
+        let mut indices = Vec::with_capacity(columns.len().min(PROFILE_MAX_COLUMNS));
+        for column in columns {
+            let index = t.index(column.as_str().ok_or("Profile columns must be names")?)?;
+            if added.insert(index) {
+                indices.push(index);
+            }
+            if indices.len() > PROFILE_MAX_COLUMNS {
+                return Err("Select at most 256 columns to profile".into());
+            }
+        }
+        indices
+    } else {
+        if t.cols.len() > PROFILE_MAX_COLUMNS {
+            return Err("Select at most 256 columns to profile".into());
+        }
+        (0..t.cols.len()).collect()
+    };
+    let mut columns = Vec::with_capacity(indices.len());
+    for index in indices {
+        columns.push(profile_column(&t, index, spec["distributions"] == true)?);
+    }
+    let selected_missing = columns
+        .iter()
+        .filter_map(|column| column["missing"].as_u64())
+        .sum::<u64>() as usize;
+    let missing = if columns.len() == t.cols.len() {
+        selected_missing
+    } else {
+        let mut missing = 0;
+        for (index, row) in t.rows.iter().enumerate() {
+            if index % 16_384 == 0 {
+                jobs::progress("Checking dataset completeness")?;
+            }
+            missing += row.iter().filter(|value| value.is_empty()).count();
+        }
+        missing
+    };
+    let dataset = dataset_name(w, request);
+    let headers = ["name", "type", "missing", "distinct", "min", "mean", "max"];
+    let data = columns
+        .iter()
+        .map(|column| {
+            headers
+                .iter()
+                .map(|name| &column[*name])
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let chart = columns
+        .iter()
+        .find_map(|column| column["chart"].is_object().then_some(&column["chart"]));
+    Ok(
+        json!({"dataset_name":dataset, "text":format!("Profiled {} of {} columns across {} rows.",columns.len(),t.cols.len(),t.rows.len()),
+        "steps":["Profile selected columns"],"total":columns.len(),"table":{"columns":headers,"data":data},"chart":chart,
+        "profile":{"dataset":dataset,"rows":t.rows.len(),"column_count":t.cols.len(),"selected_count":columns.len(),
+            "missing":missing,"missing_pct":percentage(missing,t.rows.len().saturating_mul(t.cols.len())),
+            "selected_missing":selected_missing,"selected_missing_pct":percentage(selected_missing,t.rows.len().saturating_mul(columns.len())),
+            "columns":columns}}),
+    )
+}
+
 pub fn input(w: &Workspace, v: &V) -> Res<V> {
     if v["view"] == "sql" {
         let db = database(w, v)?;
@@ -171,7 +419,13 @@ pub fn input(w: &Workspace, v: &V) -> Res<V> {
         let tables = schema.iter().map(|s| &s.0).collect::<Vec<_>>();
         let primary = tables
             .iter()
-            .find(|t| t.eq_ignore_ascii_case("customers"))
+            .find(|table| {
+                table.eq_ignore_ascii_case(if active(v) {
+                    "active_table"
+                } else {
+                    "customers"
+                })
+            })
             .or_else(|| tables.first())
             .ok_or("No table")?;
         let preview = query(&db, &format!("SELECT * FROM {} LIMIT 10", ident(primary)))?;
@@ -181,23 +435,25 @@ pub fn input(w: &Workspace, v: &V) -> Res<V> {
             |r| r.get(0),
         )?;
         return Ok(
-            json!({"name":primary,"columns":preview["columns"],"preview":preview,"tables":tables,"rows":n}),
+            json!({"name":primary,"dataset_name":dataset_name(w,v),"columns":preview["columns"],"preview":preview,"tables":tables,"schema":studio_schema(&db,&tables)?,"rows":n}),
         );
     }
     let t = source(w, v)?;
     Ok(
-        json!({"name":t.name,"rows":t.rows.len(),"columns":t.cols,"fields":t.profile()["columns"],"missing":t.rows.iter().flatten().filter(|s|s.is_empty()).count(),"tables":[t.name],"preview":{"columns":t.cols,"data":t.rows.iter().take(10).collect::<Vec<_>>()}}),
+        json!({"name":t.name,"dataset_name":dataset_name(w,v),"rows":t.rows.len(),"columns":t.cols,"fields":t.profile()["columns"],"missing":t.rows.iter().flatten().filter(|s|s.is_empty()).count(),"tables":[t.name],"preview":{"columns":t.cols,"data":t.rows.iter().take(10).collect::<Vec<_>>()}}),
     )
 }
 pub fn run(w: &mut Workspace, b: &V) -> Res<V> {
     jobs::progress("Loading Studio input")?;
+    if b["view"] == "explore" && !b["profile"].is_null() {
+        if !b["profile"].is_object() {
+            return Err("Profile settings must be an object".into());
+        }
+        return profile_selection(w, b);
+    }
     let text = string(&b["question"]).trim();
     let question = text.to_lowercase();
-    let quota = w.quota();
-    let used = quota["used"].as_u64().unwrap_or(0);
-    if used >= quota["limit"].as_u64().unwrap_or(100000) {
-        return Err("Daily token quota reached".into());
-    }
+    let admission = w.admit_tokens()?;
     if b["view"] == "sql" {
         let db = database(w, b)?;
         let tables = schema(&db)?;
@@ -214,8 +470,7 @@ pub fn run(w: &mut Workspace, b: &V) -> Res<V> {
                 .unwrap_or(first);
             format!("SELECT * FROM {} LIMIT 5", ident(table))
         } else {
-            let (p,_,cost)=analysis::infer(b,"Return JSON with a sql field containing one read-only SQLite SELECT query. Use only the specified tables.".into(),json!({"question":text,"tables":tables}))?;
-            w.state["quota"]["used"] = json!(used + cost);
+            let (p,_,_)=analysis::infer(w, b,"Return JSON with a sql field containing one read-only SQLite SELECT query. Use only the specified tables.".into(),json!({"question":text,"tables":tables}),&admission)?;
             string(&p["sql"]).to_owned()
         };
         jobs::progress("Running read-only SQL")?;
@@ -276,7 +531,7 @@ pub fn run(w: &mut Workspace, b: &V) -> Res<V> {
         );
     }
     if let Some(model) = text.strip_prefix("h2o predict ") {
-        return ml::predict(&t, model.trim());
+        return ml::predict(w, &t, model.trim());
     }
     if let Some(actions) = workflow::local_actions(&question) {
         return workflow::run(w, t, &actions);
@@ -431,16 +686,9 @@ pub fn run(w: &mut Workspace, b: &V) -> Res<V> {
         } else {
             system.to_string()
         };
-        let limit = quota["limit"].as_u64().unwrap_or(100000);
-        let mut used = used;
         for attempt in 0..2 {
-            if used >= limit {
-                return Err("Daily token quota reached".into());
-            }
-            let (plan, model, cost) =
-                analysis::infer_with_format(b, system.clone(), prompt.clone(), format.clone())?;
-            used = used.saturating_add(cost);
-            w.state["quota"]["used"] = json!(used);
+            let (plan, model, _) =
+                analysis::infer_with_format(w, b, system.clone(), prompt.clone(), format.clone(), &admission)?;
             let execute = (|| {
                 let mut actions = plan["actions"].clone();
                 if scatter_requested {
@@ -524,15 +772,14 @@ pub fn run(w: &mut Workspace, b: &V) -> Res<V> {
             V::Null
         };
         return Ok(
-            json!({"steps":steps,"text":format!("{} of {original} rows inspected",t.rows.len()),"total":data.len(),"chart":chart,"table":{"columns":cols,"data":data}}),
+            json!({"steps":steps,"text":format!("{} of {original} rows inspected",t.rows.len()),"total":data.len(),"chart":chart,"aggregation":"Missing values by column","table":{"columns":cols,"data":data}}),
         );
     }
     let mut payload = b.clone();
     if question.starts_with("count the rows") {
         payload["question"] = json!("count rows")
     }
-    let (plan, _, cost) = analysis::plan(&t, &payload, &V::Null)?;
-    w.state["quota"]["used"] = json!(used + cost);
+    let (plan, _, _) = analysis::plan(w, &t, &payload, &V::Null, &admission)?;
     let r = analysis::execute(&t, &plan)?;
     let data: Vec<_> = r["records"]
         .as_array()
@@ -548,6 +795,6 @@ pub fn run(w: &mut Workspace, b: &V) -> Res<V> {
         })
         .collect();
     Ok(
-        json!({"text":r["summary"],"chart":r["figure"],"total":data.len(),"table":{"columns":r["columns"],"data":data}}),
+        json!({"text":r["summary"],"chart":r["figure"],"plan":r["plan"],"total":data.len(),"table":{"columns":r["columns"],"data":data}}),
     )
 }

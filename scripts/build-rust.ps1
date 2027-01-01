@@ -39,7 +39,7 @@ try {
         if (-not $loader) { throw 'Missing WebView2 loader' }
         Copy-Item -LiteralPath $loader.FullName -Destination "$stage/WebView2Loader.dll" -Force
     }
-    foreach ($asset in 'index.html','app.js','config.js','style.css','ocean-reflection.svg','cipher-logo.svg') {
+    foreach ($asset in 'index.html','app.js','config.js','style.css','cipher-delimited.js','cipher-match.mjs','ocean-reflection.svg','cipher-logo.svg','PublicSans-Variable-latin.woff2','GeistMono-Variable.woff2') {
         Copy-Item -LiteralPath "cipher-ui/$asset" -Destination "$stage/cipher-ui/$asset" -Force
     }
     if (-not (Test-Path -LiteralPath $Plotly)) {

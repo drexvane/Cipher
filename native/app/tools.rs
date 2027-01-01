@@ -3,6 +3,7 @@ use http::Output;
 use std::{
     collections::HashSet,
     io::{Cursor, Read},
+    time::Instant,
 };
 use workspace::Workspace;
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
@@ -483,7 +484,7 @@ impl Workspace {
                     .unwrap()
                     .iter()
                     .rev()
-                    .find(|t| q["answer_id"].is_null() || q["answer_id"] == t["id"])
+                    .find(|t| t["result"].is_object() && (q["answer_id"].is_null() || q["answer_id"] == t["id"]))
                     .ok_or("Answer not found")?;
                 if *fmt == "data-bundle" {
                     let mut zip = ZipWriter::new(Cursor::new(vec![]));
@@ -505,24 +506,28 @@ impl Workspace {
                     .clone();
                 let old = &a["baseline"];
                 let current = self.ask(&json!({"plan":old["plan"],"question":a["name"]}), true)?;
+                let plan = &current["plan"];
+                let (group_columns, metrics): (Vec<&str>, Vec<&str>) = match plan["kind"].as_str() {
+                    Some("dataset_profile") => (vec!["column"], vec!["blank_cells", "filled_cells"]),
+                    Some("column_profile") => (vec!["statistic"], vec!["value"]),
+                    Some("value_frequencies") => (vec!["value"], vec!["count"]),
+                    _ => (
+                        plan["grain"].as_str().into_iter()
+                            .chain(plan["by"].as_array().into_iter().flatten().map(string)).collect(),
+                        plan["metrics"].as_array().ok_or("Saved analysis has no metrics")?.iter().map(string).collect(),
+                    ),
+                };
                 let mut changes = vec![];
                 for row in current["records"].as_array().unwrap() {
-                    let mut group = json!({});
-                    if let Some(period) = current["plan"]["grain"].as_str() {
-                        group[period] = row[period].clone();
-                    }
-                    if let Some(by) = current["plan"]["by"].as_array() {
-                        for k in by {
-                            group[string(k)] = row[string(k)].clone();
-                        }
-                    }
+                    let group: serde_json::Map<_, _> = group_columns.iter()
+                        .map(|&column| (column.to_owned(), row[column].clone())).collect();
                     let baseline = old["records"].as_array().and_then(|rs| {
                         rs.iter()
-                            .find(|r| group.as_object().unwrap().iter().all(|(k, v)| r[k] == *v))
+                            .find(|r| group.iter().all(|(k, v)| r[k] == *v))
                     });
-                    for metric in current["plan"]["metrics"].as_array().unwrap() {
-                        let start = baseline.and_then(|r| r[string(metric)].as_f64());
-                        let end = row[string(metric)].as_f64();
+                    for &metric in &metrics {
+                        let start = baseline.and_then(|r| r[metric].as_f64());
+                        let end = row[metric].as_f64();
                         changes.push(json!({"group":group,"metric":metric,"baseline":start,"current":end,"change":start.zip(end).map(|(x,y)|y-x)}))
                     }
                 }
@@ -532,6 +537,10 @@ impl Workspace {
                 json!({"ready":true,"available":true,"views":[{"id":"pipelines","name":"Pipeline Studio"},{"id":"explore","name":"Data Explorer"},{"id":"data","name":"Data Analyst"},{"id":"sql","name":"SQL Analyst"}]})
             }
             ("GET", ["studio", "input"]) => studio::input(self, q)?,
+            ("GET", ["studio", "runs"]) => studio_history::list(self, string(&q["view"]))?,
+            ("GET", ["studio", "runs", key]) => studio_history::fetch(self, key)?,
+            ("GET", ["studio", "charts"]) => chart_history::catalog(self),
+            ("GET", ["studio", "charts", key]) => chart_history::fetch(self, key)?,
             ("GET", ["studio", "projects"]) => projects::execute(self, &json!({"action":"list"}))?,
             ("POST", ["studio", "projects"]) => {
                 if b["action"] == "run" {
@@ -543,10 +552,44 @@ impl Workspace {
                 if b["action"] != "run" {
                     return Err("Use the project editor to save revisions".into());
                 }
-                completed(projects::execute(self, b)?)
+                let started = Instant::now();
+                let mut result = projects::execute(self, b)?;
+                let name = self.state["studio_projects"][string(&b["id"])]["name"]
+                    .as_str()
+                    .or_else(|| b["name"].as_str())
+                    .unwrap_or("Pipeline output")
+                    .to_owned();
+                chart_history::record(self, "pipelines", &name, &mut result)?;
+                studio_history::record(self, "pipelines", &name, "Active dataset", started.elapsed(), &mut result)?;
+                completed(result)
             }
-            ("POST", ["jobs", "studio"]) => completed(studio::run(self, b)?),
-            ("POST", ["jobs", "studio-legacy"]) => completed(legacy_studio::import(self, b)?),
+            ("POST", ["jobs", "studio"]) => {
+                let started = Instant::now();
+                let mut result = studio::run(self, b)?;
+                let view = string(&b["view"]);
+                let question = string(&b["question"]);
+                let active_path = string(&self.state["sources"][self.active]);
+                let source = studio::chart_source(b, &json!({
+                    "dataset_name": active_path.rsplit('/').next(),
+                }));
+                if result["chart"].is_object() {
+                    if result["dataset_name"].is_null() {
+                        result["dataset_name"] = source.clone();
+                    }
+                    chart_history::record(self, view, question, &mut result)?;
+                }
+                studio_history::record(self, view, question, string(&source), started.elapsed(), &mut result)?;
+                completed(result)
+            }
+            ("POST", ["jobs", "studio-legacy"]) => {
+                let started = Instant::now();
+                let mut result = legacy_studio::import(self, b)?;
+                studio_history::record(
+                    self, "pipelines", "Import legacy Studio project", "Workspace files",
+                    started.elapsed(), &mut result,
+                )?;
+                completed(result)
+            }
             _ => return Err("Feature is not available in the Rust build".into()),
         };
         Output::json(value)

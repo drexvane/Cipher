@@ -26,6 +26,7 @@ path = "native/console.rs"
 strip = true
 
 [dependencies]
+base64 = "0.22"
 serde_yaml_ng = "0.10"
 regex = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -49,6 +50,9 @@ ureq = { version = "3", default-features = false, features = ["json","native-tls
 multer = "3"
 futures-lite = "2"
 tract-onnx = "0.22"
+cipher_agent_runtime = { package = "rig", version = "=0.47.2", default-features = false, features = ["agent", "reqwest"] }
+cipher_dataset_stats = { package = "qsv-stats", version = "=0.57.1", default-features = false }
+tokio = { version = "1", features = ["rt", "time", "net"] }
 
 [build-dependencies]
 cc = "1"
@@ -57,3 +61,4 @@ cc = "1"
 tao = "0.34"
 wry = "0.53"
 rfd = "0.15"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials"] }

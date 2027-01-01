@@ -2,7 +2,7 @@
 
 ## Standalone Windows build
 
-Run the following from the repository root with stable Rust, the Windows
+Run the following from the repository root with Rust 1.98 or later, the Windows
 C++ build tools, and WebView2 installed.
 
 ```powershell
@@ -32,6 +32,18 @@ checks row and column counts. It does not recalculate pandas content hashes.
 If this edition already created a workspace, there is no second automatic
 import. Restoring a backup replaces the active Rust workspace and retains
 the previous directory as a sibling backup. Back up newer Rust edits first.
+
+### Cipher Analyst
+
+In Home, enter `profile dataset`, `profile column <column>`, or
+`top values in <column>` to inspect the active table. These commands run locally
+without a model. Profiles report their coverage of up to 512 evenly spaced
+rows. Frequency reports omit blank cells and report any values skipped for length.
+
+For exploratory prompts, enable **Use Cipher Analyst for local chat** in
+**Settings → Chat model** and select a tool-capable Ollama model. Cipher Analyst
+can call the dataset overview, column profile, and value frequency tools in one
+bounded analysis run. The tools only read the active table.
 
 ### Studio, AutoML and custom rules
 

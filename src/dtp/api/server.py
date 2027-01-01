@@ -26,6 +26,7 @@ import os
 import re
 from tempfile import mkdtemp
 from threading import Lock as ThreadLock
+from time import time_ns
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,6 +73,8 @@ PIPELINE_HISTORY_LIMIT = 25
 PROFILE_ROW_LIMIT = 20_000
 PROFILE_COLUMN_LIMIT = 24
 COOKIE = "cipher_workspace"
+TOKEN_WINDOW_LIMIT = 100_000
+TOKEN_WINDOW_MS = 5 * 60 * 60 * 1000
 log = logging.getLogger(__name__)
 
 app = FastAPI(title="Cipher Analytics API", version="1.1.0")
@@ -136,6 +139,17 @@ class Workspace:
 
 _current: ContextVar[Workspace] = ContextVar("cipher_workspace")
 _workspaces: dict[str, Workspace] = {}
+
+
+@dataclass
+class TokenWindow:
+    path: Path
+    lock: Lock = field(default_factory=Lock)
+    pending: dict[str, int] | None = None
+
+
+_token_windows: dict[Path, TokenWindow] = {}
+_current_token_window: ContextVar[TokenWindow] = ContextVar("cipher_token_window")
 
 
 class WorkspaceProxy:
@@ -235,13 +249,31 @@ async def select_workspace(request: Request, call_next):
         root = Path(os.environ.get("CIPHER_WORKSPACE_DIR", REPO_ROOT / "data" / "workspaces"))
         _workspaces[workspace_id] = Workspace(root / workspace_id)
     workspace = _workspaces[workspace_id]
+    quota_request = (
+        path == "/api/token-quota"
+        or (request.method == "POST" and (path == "/api/ask" or re.fullmatch(r"/api/sessions/[^/]+/retry", path)))
+    )
     token = _current.set(workspace)
     try:
         if request.url.path.startswith("/api/jobs/") and request.method in {"GET", "DELETE"}:
             response = await call_next(request)
         else:
             async with workspace.lock:
-                response = await call_next(request)
+                if quota_request:
+                    # Keep the window outside the replaceable workspace backup and independent of local cookies.
+                    scope = workspace_id if managed or users_json else "local"
+                    path_to_quota = workspace.root.parent.resolve() / "token-windows" / f"{scope}.json"
+                    window = _token_windows.get(path_to_quota)
+                    if window is None:
+                        window = _token_windows[path_to_quota] = TokenWindow(path_to_quota)
+                    window_token = _current_token_window.set(window)
+                    try:
+                        async with window.lock:
+                            response = await call_next(request)
+                    finally:
+                        _current_token_window.reset(window_token)
+                else:
+                    response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         if new_cookie:
             response.set_cookie(COOKIE, workspace_id, httponly=True, samesite="strict",
@@ -317,6 +349,31 @@ def remove_answer_files(answer_id: str) -> None:
 def _get_model(wh: warehouse.Warehouse | None = None):
     cat = getattr(wh, "catalog", None) if wh else None
     return client.select_model(catalog=cat)
+
+
+def local_chat_port() -> int:
+    from urllib.parse import urlsplit
+
+    host = os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434"
+    endpoint = urlsplit(host if "://" in host else f"http://{host}")
+    if (endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost"}
+            or endpoint.username or endpoint.path not in {"", "/"} or endpoint.query or endpoint.fragment):
+        raise ValueError("Use a loopback Ollama host.")
+    return endpoint.port or 11434
+
+
+def valid_local_chat_model(name: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,199}", name)) and "cloud" not in name.lower()
+
+
+def _get_chat_model(wh: warehouse.Warehouse):
+    selected = state.preferences.get("chat_model")
+    if selected and valid_local_chat_model(selected):
+        try:
+            return client.OllamaModel(model=selected, host=f"http://127.0.0.1:{local_chat_port()}", catalog=wh.catalog)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+    return _get_model(wh)
 
 
 def prepare_dataset(sources: list[tuple[bytes, str]], options: dict[str, dict] | None = None):
@@ -750,6 +807,10 @@ class PreferencesRequest(BaseModel):
     display_name: str | None = Field(default=None, max_length=80)
 
 
+class ChatModelRequest(BaseModel):
+    model: str | None
+
+
 class PipelineRunRequest(BaseModel):
     stop_after: str | None = None
     force: bool = False
@@ -794,33 +855,97 @@ def get_status(compact: bool = False) -> dict[str, Any]:
     }
 
 
-class TokenQuotaRequest(BaseModel):
-    limit: int = Field(strict=True, ge=1, le=1_000_000_000)
+@app.get("/api/chat-models")
+def chat_models() -> dict[str, Any]:
+    from http.client import HTTPConnection, HTTPException as HTTPClientError
+
+    result: dict[str, Any] = {"selected": state.preferences.get("chat_model"), "models": [], "connected": False}
+    try:
+        connection = HTTPConnection("127.0.0.1", local_chat_port(), timeout=2)
+        try:
+            connection.request("GET", "/api/tags")
+            response = connection.getresponse()
+            if response.status != 200:
+                return result
+            models = json.loads(response.read(1_048_576))["models"]
+            result["models"] = sorted({item["name"] for item in models if valid_local_chat_model(item["name"])})
+            result["connected"] = True
+        finally:
+            connection.close()
+    except (OSError, ValueError, KeyError, TypeError, HTTPClientError):
+        pass
+    return result
+
+
+@app.put("/api/chat-models")
+def update_chat_model(payload: ChatModelRequest) -> dict[str, Any]:
+    if payload.model is not None and not valid_local_chat_model(payload.model):
+        raise HTTPException(422, "Choose a valid local Ollama model.")
+    previous = dict(state.preferences)
+    if payload.model is None:
+        state.preferences.pop("chat_model", None)
+    else:
+        state.preferences["chat_model"] = payload.model
+    try:
+        persist_workspace()
+    except OSError:
+        state.preferences = previous
+        raise
+    if previous.get("chat_model") != payload.model:
+        state.conversations.clear()
+    return {"selected": payload.model}
 
 
 @app.get("/api/token-quota")
 def token_quota() -> dict[str, Any]:
-    saved = read_json(state.root / "token-quota.json")
-    today = datetime.now().date().isoformat()
-    return {"day": today, "limit": saved.get("limit", 100_000),
-            "used": saved.get("used", 0) if saved.get("day") == today else 0}
-
-
-@app.put("/api/token-quota")
-def update_token_quota(payload: TokenQuotaRequest) -> dict[str, Any]:
-    quota = {**token_quota(), "limit": payload.limit}
-    write_json(state.root / "token-quota.json", quota)
-    return quota
-
-
-def record_chat_usage(count: int) -> None:
-    # Workspace middleware serializes chat calls and budget changes.
-    quota = token_quota()
-    quota["used"] += count
+    window = _current_token_window.get()
     try:
-        write_json(state.root / "token-quota.json", quota)
+        flush_token_usage(window)
+        try:
+            saved = json.loads(window.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            saved = {"used": 0, "reset_at": None}
+        if not isinstance(saved, dict):
+            raise ValueError("Invalid token window.")
+        used, reset_at = saved.get("used"), saved.get("reset_at")
+        if (type(used) is not int or used < 0
+                or (reset_at is None and used != 0)
+                or (reset_at is not None and (type(reset_at) is not int or reset_at <= 0))):
+            raise ValueError("Invalid token window.")
+    except (OSError, ValueError) as exc:
+        log.warning("Could not read the chat token window", exc_info=True)
+        raise HTTPException(503, "Token usage is temporarily unavailable.") from exc
+    server_now = token_clock_ms()
+    if reset_at is not None and server_now >= reset_at:
+        used, reset_at = 0, None
+    return {"used": used, "limit": TOKEN_WINDOW_LIMIT, "reset_at": reset_at,
+            "server_now": server_now, "exhausted": used >= TOKEN_WINDOW_LIMIT}
+
+
+def token_clock_ms() -> int:
+    return time_ns() // 1_000_000
+
+
+def flush_token_usage(window: TokenWindow) -> None:
+    if window.pending is not None:
+        write_json(window.path, window.pending)
+        window.pending = None
+
+
+def record_chat_usage(window: TokenWindow, quota: dict[str, Any], count: int) -> None:
+    if count <= 0:
+        return
+    server_now = token_clock_ms()
+    if quota["reset_at"] is None or server_now >= quota["reset_at"]:
+        quota["used"] = 0
+        quota["reset_at"] = server_now + TOKEN_WINDOW_MS
+    quota["used"] += count
+    window.pending = {"used": quota["used"], "reset_at": quota["reset_at"]}
+    try:
+        flush_token_usage(window)
     except OSError:
-        log.warning("Could not save chat token usage", exc_info=True)
+        # The provider may catch callback exceptions. Retain the debit and retry outside the call.
+        log.warning("Could not save chat token usage; will retry", exc_info=True)
 
 
 @app.get("/api/sessions")
@@ -2369,6 +2494,12 @@ def run_question(payload: AskRequest, *, retry_context: dict[str, Any] | None = 
         raise HTTPException(status_code=422, detail="Keep the question under 2,000 characters.")
     if not q:
         raise HTTPException(status_code=400, detail="Empty question provided.")
+    window = _current_token_window.get()
+    quota = token_quota()
+    if quota["exhausted"]:
+        retry_after = max(1, (quota["reset_at"] - quota["server_now"] + 999) // 1000)
+        raise HTTPException(429, "Token allowance reached. Try again when Token Core recharges.",
+                            headers={"Retry-After": str(retry_after)})
     initialize_default_dataset()
     if not state.warehouse:
         raise HTTPException(status_code=500, detail="Analytics session not initialized.")
@@ -2392,7 +2523,7 @@ def run_question(payload: AskRequest, *, retry_context: dict[str, Any] | None = 
         )):
             raise HTTPException(status_code=409, detail="Open the original dataset or start a new session.")
         try:
-            session = Session(state.warehouse, _get_model(state.warehouse) if payload.plan is None else client.KeywordModel(), state.active_snapshot_id)
+            session = Session(state.warehouse, _get_chat_model(state.warehouse) if payload.plan is None else client.KeywordModel(), state.active_snapshot_id)
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         last_plan = (retry_context.get("prior_plan") if retry_context is not None else next(
@@ -2420,7 +2551,7 @@ def run_question(payload: AskRequest, *, retry_context: dict[str, Any] | None = 
     if web:
         references.extend({"name": f"Web source: {source['title']}", "text": source["snippet"]}
                           for source in web["sources"] if source["snippet"])
-    meter = client.token_recorder.set(record_chat_usage)
+    meter = client.token_recorder.set(lambda count: record_chat_usage(window, quota, count))
     try:
         answer = (session.ask(q, references=references, reference_plan=reference_plan) if payload.plan is None
                   else session.run_plan(q, payload.plan))
@@ -2434,6 +2565,10 @@ def run_question(payload: AskRequest, *, retry_context: dict[str, Any] | None = 
                 log.warning("Web context summary failed", exc_info=True)
     finally:
         client.token_recorder.reset(meter)
+        try:
+            flush_token_usage(window)
+        except OSError as exc:
+            raise HTTPException(503, "Could not save token usage. Try again later.") from exc
     web_fields = {"web": web} if web is not None else {}
     answer_id = uuid4().hex
     session_title_str = q[:1].upper() + q[1:56]
@@ -2679,7 +2814,11 @@ def index() -> FileResponse:
 def frontend_asset(filename: str) -> FileResponse:
     if filename == "plotly.min.js":
         return FileResponse(Path(plotly.__file__).resolve().parent / "package_data" / filename)
-    if filename not in {"app.js", "style.css", "ocean-reflection.svg", "config.js", "index.html"}:
+    if filename in {"PublicSans-Variable-latin.woff2", "GeistMono-Variable.woff2"}:
+        return FileResponse(WEB_DIR / filename, media_type="font/woff2")
+    if filename in {"cipher-delimited.js", "cipher-match.mjs"}:
+        return FileResponse(WEB_DIR / filename, media_type="application/javascript")
+    if filename not in {"app.js", "style.css", "ocean-reflection.svg", "cipher-logo.svg", "config.js", "index.html"}:
         raise HTTPException(status_code=404, detail="File not found.")
     if filename == "index.html":
         return index()

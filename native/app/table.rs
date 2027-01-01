@@ -130,7 +130,13 @@ impl Table {
             let sep = if path.to_lowercase().ends_with(".tsv") {
                 b'\t'
             } else {
-                b','
+                match opts["delimiter"].as_str() {
+                    None | Some(",") => b',',
+                    Some(";") => b';',
+                    Some("tab") => b'\t',
+                    Some("pipe") => b'|',
+                    _ => return Err("Invalid CSV delimiter".into()),
+                }
             };
             let mut csv = csv::ReaderBuilder::new()
                 .has_headers(false)

@@ -8,25 +8,20 @@ struct H2o {
 }
 
 impl H2o {
-    fn connect() -> Res<Self> {
-        let base = env::var("CIPHER_H2O_URL").unwrap_or_else(|_| "http://127.0.0.1:54321".into());
-        let authority = base
-            .trim_end_matches('/')
-            .strip_prefix("http://")
-            .ok_or("CIPHER_H2O_URL must be a local HTTP address")?;
-        let (host, port) = authority.rsplit_once(':').ok_or("Specify the H2O port")?;
-        if !matches!(host, "localhost" | "127.0.0.1") {
-            return Err("Use a loopback H2O server".into());
-        }
-        Ok(Self {
-            base: format!("http://127.0.0.1:{}", port.parse::<u16>()?),
+    fn connect(workspace: &Workspace) -> Res<Self> {
+        Ok(Self::at(&settings_connections::local_endpoint(workspace, "h2o")?, 60))
+    }
+
+    fn at(base: &str, seconds: u64) -> Self {
+        Self {
+            base: base.to_owned(),
             agent: ureq::Agent::config_builder()
                 .max_redirects(0)
-                .timeout_global(Some(std::time::Duration::from_secs(60)))
+                .timeout_global(Some(std::time::Duration::from_secs(seconds)))
                 .build()
                 .into(),
             frames: Vec::new(),
-        })
+        }
     }
 
     fn form(&self, path: &str, fields: &[(&str, String)]) -> Res<V> {
@@ -205,6 +200,15 @@ impl Drop for H2o {
     }
 }
 
+pub(super) fn test_connection(base: &str, timeout: u64) -> Res<()> {
+    let health = H2o::at(base, timeout).get("/3/Cloud")?;
+    if health["cloud_healthy"] == true {
+        Ok(())
+    } else {
+        Err("H2O cluster is unavailable".into())
+    }
+}
+
 pub fn automl(w: &Workspace, t: &Table, options: &V) -> Res<V> {
     let target = string(&options["target"]);
     let target_index = t.index(target)?;
@@ -222,7 +226,7 @@ pub fn automl(w: &Workspace, t: &Table, options: &V) -> Res<V> {
         return Err("Choose zero or two to ten cross-validation folds".into());
     }
     let seconds = options["max_seconds"].as_u64().unwrap_or(90).clamp(10, 300);
-    let mut h2o = H2o::connect()?;
+    let mut h2o = H2o::connect(w)?;
     jobs::progress("Connecting to H2O AutoML")?;
     h2o.get("/3/Cloud")
         .map_err(|e| format!("H2O is unavailable at {}. {e}", h2o.base))?;
@@ -288,15 +292,15 @@ pub fn automl(w: &Workspace, t: &Table, options: &V) -> Res<V> {
     }))
 }
 
-pub fn predict(t: &Table, model: &str) -> Res<V> {
+pub fn predict(w: &Workspace, t: &Table, model: &str) -> Res<V> {
     if model.is_empty() || model.len() > 256 {
         return Err("Enter the H2O model ID from the leaderboard".into());
     }
-    score(&mut H2o::connect()?, t, model)
+    score(&mut H2o::connect(w)?, t, model)
 }
 
-pub fn predict_binary(t: &Table, binary: &[u8], expected_runtime: &str) -> Res<V> {
-    let mut h2o = H2o::connect()?;
+pub fn predict_binary(w: &Workspace, t: &Table, binary: &[u8], expected_runtime: &str) -> Res<V> {
+    let mut h2o = H2o::connect(w)?;
     let running = h2o.get("/3/Cloud")?;
     if !expected_runtime.is_empty() && running["version"].as_str() != Some(expected_runtime) {
         return Err(format!("This H2O model requires H2O {expected_runtime}").into());
